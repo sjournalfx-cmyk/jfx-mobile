@@ -1,0 +1,636 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: 'Inter', system-ui, sans-serif;
+  --font-serif: 'Playfair Display', Georgia, serif;
+  --font-sans-alt: 'DM Sans', sans-serif;
+  --font-mono: 'JetBrains Mono', monospace;
+
+  /* Landing Page Font Families */
+  --font-display: 'Inter', system-ui, sans-serif;
+  --font-label: 'Inter', system-ui, sans-serif;
+  --font-body-lg: 'Inter', system-ui, sans-serif;
+  --font-body-md: 'Inter', system-ui, sans-serif;
+  --font-h3: 'Inter', system-ui, sans-serif;
+
+  /* Landing Page Font Sizes */
+  --font-size-display: 3.5rem;
+  --font-size-h2: 2.25rem;
+  --font-size-h3: 1.5rem;
+  --font-size-label: 0.875rem;
+  --font-size-body-lg: 1.125rem;
+  --font-size-body-md: 0.875rem;
+
+  /* Landing Page Colors */
+  --color-page-bg: #000000;
+  --color-panel-bg: #000000;
+  --color-soft-card: #000000;
+  --color-text: #ffffff;
+  --color-muted: #a1a1aa;
+  --color-muted-light: #71717a;
+  --color-line: #27272a;
+  --color-jfx: #FF4F01;
+
+  /* Landing Page Spacing */
+  --spacing-margin: 3.5rem;
+  --spacing-xs: 0.5rem;
+  --spacing-sm: 1rem;
+  --spacing-md: 1.5rem;
+  --spacing-lg: 2rem;
+  --spacing-xl: 4rem;
+  --spacing-section: 6rem;
+
+  --color-obsidian: #000000;
+  --color-zinc-850: #1f1f22;
+  --color-zinc-950: #000000;
+
+  --grid-cols-15: repeat(15, minmax(0, 1fr));
+  --grid-cols-20: repeat(20, minmax(0, 1fr));
+  --grid-cols-24: repeat(24, minmax(0, 1fr));
+  --grid-cols-30: repeat(30, minmax(0, 1fr));
+
+  /* Standardized Spacing Scale for Compact UI */
+  --spacing-compact-xs: 0.25rem;
+  --spacing-compact-sm: 0.5rem;
+  --spacing-compact-md: 1rem;
+  --spacing-compact-lg: 1.5rem;
+  --spacing-compact-xl: 2rem;
+}
+
+/* Global Compact Scaling — scoped to .compact-scale so landing & auth pages are unaffected */
+.compact-scale {
+  font-size: 14px; /* Scaled down from 16px to fit more on screen */
+}
+
+@media (min-width: 1536px) {
+  .compact-scale {
+    font-size: 15px; /* Slightly larger for huge screens */
+  }
+}
+
+/* Tighten Layout Spacing (only inside the authenticated workspace) */
+.compact-scale body,
+body {
+  line-height: 1.4;
+  letter-spacing: -0.01em;
+  background-color: #000000;
+}
+
+/* Sidebar Width Scaling — app only */
+.compact-scale .w-64 { width: 14rem !important; }
+.compact-scale .w-80 { width: 18rem !important; }
+
+/* Dashboard Widget Scaling — app only */
+.compact-scale .p-8 { padding: 1.5rem !important; } /* Standard page padding */
+.compact-scale .p-10 { padding: 2rem !important; } /* Large page padding */
+.compact-scale .gap-8 { gap: 1.5rem !important; }
+.compact-scale .gap-6 { gap: 1rem !important; }
+
+/* Adjust header sizes — app only */
+.compact-scale h1 { font-size: 1.875rem !important; line-height: 2.25rem !important; } /* text-3xl */
+.compact-scale h2 { font-size: 1.5rem !important; line-height: 2rem !important; } /* text-2xl */
+
+/* Custom scrollbar improvements for smaller space */
+::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+/* Ensure Chart Grid stays legible — app only */
+.compact-scale .grid-cols-2 {
+  gap: 0.5rem !important;
+}
+
+/* Notes Editor Padding — app only */
+.compact-scale .mx-auto.py-12 {
+  padding-top: 1.5rem !important;
+  padding-bottom: 1.5rem !important;
+}
+
+/* Tailwind button scaling — app only */
+.compact-scale button.px-8 { padding-left: 1.5rem !important; padding-right: 1.5rem !important; }
+.compact-scale button.py-4 { padding-top: 0.75rem !important; padding-bottom: 0.75rem !important; }
+
+/* Landing page marquee animation */
+@keyframes marquee {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(-25%); }
+}
+
+.marquee-container {
+  overflow: hidden;
+  width: 100%;
+}
+
+.marquee-content {
+  display: flex;
+  width: max-content;
+  min-width: 100%;
+  animation: marquee 20s linear infinite;
+  will-change: transform;
+  white-space: nowrap;
+}
+
+/* Notebook Colors */
+:root {
+  --note-default-bg: #ffffff;
+  --note-default-border: #e2e8f0;
+  --note-red-bg: #fff5f5;
+  --note-red-border: #fee2e2;
+  --note-orange-bg: #fffaf0;
+  --note-orange-border: #ffedd5;
+  --note-yellow-bg: #fefcf0;
+  --note-yellow-border: #fef9c3;
+  --note-green-bg: #f0fdf4;
+  --note-green-border: #dcfce7;
+  --note-teal-bg: #f0fdfa;
+  --note-teal-border: #ccfbf1;
+  --note-blue-bg: #eff6ff;
+  --note-blue-border: #dbeafe;
+  --note-dark-blue-bg: #f5f7ff;
+  --note-dark-blue-border: #e0e7ff;
+  --note-purple-bg: #faf5ff;
+  --note-purple-border: #f3e8ff;
+  --note-pink-bg: #fdf2f8;
+  --note-pink-border: #fce7f3;
+  --note-brown-bg: #fafaf9;
+  --note-brown-border: #f5ebe0;
+  --note-gray-bg: #f8fafc;
+  --note-gray-border: #f1f5f9;
+
+  --chart-1: #6366f1;
+  --chart-2: #10b981;
+  --chart-3: #f59e0b;
+  --chart-4: #ef4444;
+  --chart-5: #8b5cf6;
+}
+
+.dark {
+  --note-default-bg: #000000;
+  --note-default-border: #27272a;
+  --note-red-bg: #2a1212;
+  --note-red-border: #421111;
+  --note-orange-bg: #2b140d;
+  --note-orange-border: #431407;
+  --note-yellow-bg: #2a1a0a;
+  --note-yellow-border: #422006;
+  --note-green-bg: #0a241a;
+  --note-green-border: #064e3b;
+  --note-teal-bg: #0d2422;
+  --note-teal-border: #134e4a;
+  --note-blue-bg: #0a202e;
+  --note-blue-border: #0c4a6e;
+  --note-dark-blue-bg: #121a3a;
+  --note-dark-blue-border: #1e3a8a;
+  --note-purple-bg: #1a123a;
+  --note-purple-border: #4c1d95;
+  --note-pink-bg: #2a122a;
+  --note-pink-border: #701a75;
+  --note-brown-bg: #24140a;
+  --note-brown-border: #451a03;
+  --note-gray-bg: #141b2b;
+  --note-gray-border: #1e293b;
+
+  --chart-1: #818cf8;
+  --chart-2: #34d399;
+  --chart-3: #fbbf24;
+  --chart-4: #f87171;
+  --chart-5: #a78bfa;
+}
+
+.theme-obsidian {
+  --note-default-bg: #000000;
+  --note-default-border: #27272a;
+  --note-red-bg: #2d0a0a;
+  --note-red-border: #450a0a;
+  --note-orange-bg: #2b140d;
+  --note-orange-border: #431407;
+  --note-yellow-bg: #2a1a0a;
+  --note-yellow-border: #422006;
+  --note-green-bg: #0a241a;
+  --note-green-border: #064e3b;
+  --note-teal-bg: #0d2422;
+  --note-teal-border: #115e59;
+  --note-blue-bg: #0a202e;
+  --note-blue-border: #075985;
+  --note-dark-blue-bg: #121a3a;
+  --note-dark-blue-border: #1e40af;
+  --note-purple-bg: #1a123a;
+  --note-purple-border: #5b21b6;
+  --note-pink-bg: #2a122a;
+  --note-pink-border: #86198f;
+  --note-brown-bg: #24140a;
+  --note-brown-border: #78350f;
+  --note-gray-bg: #141b2b;
+  --note-gray-border: #334155;
+}
+
+.theme-cosmic {
+  --note-default-bg: #121214;
+  --note-default-border: #27272a;
+  --note-red-bg: #3a1111;
+  --note-red-border: #7f1d1d;
+  --note-orange-bg: #3a1a0d;
+  --note-orange-border: #7c2d12;
+  --note-yellow-bg: #3a240a;
+  --note-yellow-border: #713f12;
+  --note-green-bg: #0a241a;
+  --note-green-border: #064e3b;
+  --note-teal-bg: #0d2422;
+  --note-teal-border: #115e59;
+  --note-blue-bg: #0a202e;
+  --note-blue-border: #075985;
+  --note-dark-blue-bg: #121a3a;
+  --note-dark-blue-border: #1e40af;
+  --note-purple-bg: #1a123a;
+  --note-purple-border: #5b21b6;
+  --note-pink-bg: #2a122a;
+  --note-pink-border: #86198f;
+  --note-brown-bg: #24140a;
+  --note-brown-border: #78350f;
+  --note-gray-bg: #111114;
+  --note-gray-border: #3f3f46;
+}
+
+/* Notebook UI Variables */
+:root {
+  --notebook-text: #0f172a;
+  --notebook-muted: #64748b;
+  --notebook-placeholder: #94a3b8;
+  --notebook-hover: rgba(0, 0, 0, 0.08);
+  --notebook-divider: #e2e8f0;
+}
+
+.dark {
+  --notebook-text: #e8eaed;
+  --notebook-muted: #9aa0a6;
+  --notebook-placeholder: #5f6368;
+  --notebook-hover: rgba(255, 255, 255, 0.08);
+  --notebook-divider: #27272a;
+}
+
+.theme-obsidian {
+  --notebook-text: #f1f5f9;
+  --notebook-muted: #94a3b8;
+  --notebook-placeholder: #475569;
+  --notebook-hover: rgba(255, 255, 255, 0.1);
+  --notebook-divider: #27272a;
+}
+
+.theme-cosmic {
+  --notebook-text: #fafafa;
+  --notebook-muted: #a1a1aa;
+  --notebook-placeholder: #52525b;
+  --notebook-hover: rgba(255, 255, 255, 0.08);
+  --notebook-divider: #27272a;
+}
+
+/* UI Focus Resets */
+*:focus {
+  outline: none !important;
+}
+
+canvas, svg {
+  outline: none !important;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Premium Lava Lamp Animation */
+@keyframes lava-lamp {
+  0%, 100% { border-radius: 60% 40% 30% 70% / 60% 30% 70% 40%; transform: translate(0, 0) rotate(0deg); }
+  33% { border-radius: 30% 60% 70% 40% / 50% 60% 30% 60%; transform: translate(10px, -10px) rotate(5deg); }
+  66% { border-radius: 50% 40% 30% 60% / 40% 50% 60% 30%; transform: translate(-5px, 5px) rotate(-2deg); }
+}
+
+.animate-lava {
+  animation: lava-lamp 15s ease-in-out infinite;
+}
+
+/* AI Chat Markdown */
+.ai-markdown {
+  max-width: none;
+  line-height: 1.7;
+  word-break: break-word;
+}
+
+.ai-markdown-standard,
+.ai-markdown-report,
+.ai-markdown-user {
+  font-size: 0.95rem;
+}
+
+.ai-markdown-dark {
+  color: #d4d4d8;
+}
+
+.ai-markdown-light {
+  color: #334155;
+}
+
+.ai-markdown-user {
+  color: inherit;
+}
+
+.ai-md-h1,
+.ai-md-h2,
+.ai-md-h3 {
+  margin: 1.1rem 0 0.6rem;
+  font-weight: 800;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+}
+
+.ai-md-h1 {
+  font-size: 1.25rem;
+}
+
+.ai-md-h2 {
+  font-size: 1.1rem;
+}
+
+.ai-md-h3 {
+  font-size: 1rem;
+}
+
+.ai-markdown-report .ai-md-h1,
+.ai-markdown-report .ai-md-h2,
+.ai-markdown-report .ai-md-h3 {
+  margin-top: 1.35rem;
+}
+
+.ai-md-p {
+  margin: 0.55rem 0;
+}
+
+.ai-md-ul,
+.ai-md-ol {
+  margin: 0.75rem 0;
+  padding-left: 1.2rem;
+}
+
+.ai-md-ul {
+  list-style: disc;
+}
+
+.ai-md-ol {
+  list-style: decimal;
+}
+
+.ai-md-li {
+  margin: 0.3rem 0;
+  padding-left: 0.2rem;
+}
+
+.ai-md-li > p {
+  margin: 0.2rem 0;
+}
+
+.ai-md-strong {
+  font-weight: 700;
+  color: inherit;
+}
+
+.ai-markdown-dark .ai-md-strong {
+  color: #f4f4f5;
+}
+
+.ai-markdown-light .ai-md-strong {
+  color: #0f172a;
+}
+
+.ai-md-em {
+  font-style: italic;
+}
+
+.ai-md-blockquote {
+  margin: 0.9rem 0;
+  padding: 0.7rem 0.9rem;
+  border-left: 3px solid #38bdf8;
+  background: rgba(56, 189, 248, 0.08);
+  border-radius: 0.75rem;
+}
+
+.ai-md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.92rem;
+}
+
+.ai-md-thead {
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.ai-md-th,
+.ai-md-td {
+  padding: 0.7rem 0.8rem;
+  text-align: left;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  vertical-align: top;
+}
+
+.ai-md-th {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  font-weight: 700;
+}
+
+.ai-markdown-dark .ai-md-th,
+.ai-markdown-dark .ai-md-td {
+  color: #e4e4e7;
+}
+
+.ai-markdown-light .ai-md-th,
+.ai-markdown-light .ai-md-td {
+  color: #0f172a;
+}
+
+.ai-md-tr:last-child .ai-md-td {
+  border-bottom: 0;
+}
+
+.ai-markdown-dark .ai-md-blockquote {
+  color: #e4e4e7;
+}
+
+.ai-md-code-inline {
+  padding: 0.15rem 0.4rem;
+  border-radius: 0.4rem;
+  font-size: 0.88em;
+  background: rgba(148, 163, 184, 0.14);
+}
+
+.ai-md-pre {
+  margin: 0.9rem 0;
+  padding: 0.9rem 1rem;
+  overflow-x: auto;
+  border-radius: 0.9rem;
+  background: rgba(15, 23, 42, 0.9);
+}
+
+.ai-md-code-block {
+  background: transparent;
+  color: #e2e8f0;
+  font-size: 0.9em;
+  line-height: 1.6;
+}
+
+.ai-md-link {
+  color: #38bdf8;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.ai-md-hr {
+  margin: 1rem 0;
+  border: 0;
+  border-top: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+/* Glassmorphism & UI Utilities */
+@layer components {
+  .glass {
+    @apply backdrop-blur-md bg-white/5 border border-white/10;
+  }
+
+  .glass-card {
+    @apply backdrop-blur-md bg-white/5 border border-white/10 rounded-xl;
+  }
+
+  .glass-panel {
+    @apply backdrop-blur-lg bg-black/40 border border-white/5;
+  }
+
+  .animate-in {
+    animation: fadeIn 0.3s ease-out, slideUp 0.3s ease-out;
+  }
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes slideUp {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* Custom Scrollbar Utility */
+.custom-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(120, 120, 120, 0.2);
+  border-radius: 10px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: rgba(120, 120, 120, 0.3);
+}
+
+/* Keep the settings navigation unchanged while making the tab content denser. */
+.settings-content-scale {
+  /* The settings UI is intentionally denser than the navigation rail. */
+  zoom: 0.78;
+}
+
+/* Developer Tools contains setup instructions and code samples; keep it at
+   readable, normal UI scale even when the surrounding Settings content is
+   compacted. */
+.settings-developer-tools {
+  zoom: 1.282;
+}
+
+/* Stable, high-contrast modal treatment for API-key actions. */
+.api-key-modal-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  overflow-y: auto;
+}
+
+.api-key-modal-card {
+  width: min(100%, 32rem);
+  max-height: calc(100vh - 2rem);
+  overflow-y: auto;
+  border-radius: 1.5rem;
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.52);
+}
+
+.api-key-modal-card h3 {
+  font-size: 1.25rem;
+  line-height: 1.35;
+}
+
+.api-key-modal-card p {
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+
+.api-key-modal-card label {
+  font-size: 0.875rem;
+}
+
+.api-key-modal-card input,
+.api-key-modal-card select {
+  min-height: 2.9rem;
+  font-size: 0.95rem;
+}
+
+.api-key-modal-card button {
+  min-height: 2.75rem;
+  font-size: 0.875rem;
+}
+
+/* AI Chat Demo Premium Animations */
+@keyframes chat-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
+}
+
+.chat-demo-cursor {
+  animation: chat-blink 0.9s step-end infinite;
+}
+
+@keyframes chat-bounce {
+  0%, 100% { transform: translateY(0); opacity: 0.4; }
+  50% { transform: translateY(-4px); opacity: 1; }
+}
+
+.chat-demo-dot {
+  display: inline-block;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  animation: chat-bounce 1s infinite ease-in-out;
+}
+
+@keyframes laser-sweep {
+  0% { top: 0%; opacity: 0; }
+  10% { opacity: 1; }
+  90% { opacity: 1; }
+  100% { top: 100%; opacity: 0; }
+}
+
+.animate-laser-sweep {
+  animation: laser-sweep 2.2s cubic-bezier(0.25, 1, 0.5, 1) forwards;
+}
+
+@keyframes pulse-fast {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 0.85; }
+}
+
+.animate-pulse-fast {
+  animation: pulse-fast 1.2s infinite ease-in-out;
+}
