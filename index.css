@@ -111,6 +111,13 @@ body {
 .compact-scale button.px-8 { padding-left: 1.5rem !important; padding-right: 1.5rem !important; }
 .compact-scale button.py-4 { padding-top: 0.75rem !important; padding-bottom: 0.75rem !important; }
 
+/* Mobile native feel — safe-area + tap */
+.safe-area-inset-bottom { padding-bottom: env(safe-area-inset-bottom); }
+.pb-nav { padding-bottom: calc(4.5rem + env(safe-area-inset-bottom)); }
+* { -webkit-tap-highlight-color: transparent; }
+button, a { touch-action: manipulation; }
+html { overscroll-behavior: contain; }
+
 /* Landing page marquee animation */
 @keyframes marquee {
   0% { transform: translateX(0); }

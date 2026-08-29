@@ -24,6 +24,7 @@ import { modalResearchService } from './services/nvidiaAiService';
 import { ToastProvider, useToast } from './components/ui/Toast';
 import { BrandedLoader } from './components/ui/BrandedLoader';
 import { MobileBlocker } from './components/ui/MobileBlocker';
+import { MobileNav } from './components/ui/MobileNav';
 import { MOBILE_ENABLED, IS_CAPACITOR } from './lib/featureFlags';
 import { isDesktopOnlyRoute } from './lib/mobileFeatureFlags';
 import { DesktopOnlyStub } from './components/ui/DesktopOnlyStub';
@@ -1064,7 +1065,7 @@ const onLogout = async () => {
       )}
       <div className={`compact-scale flex h-screen w-full transition-colors duration-300 ${isDemoMode ? 'pt-16' : ''} ${isDarkMode ? 'text-zinc-100' : 'bg-slate-50 text-slate-900'}`} style={isDarkMode ? { background: '#000000' } : {}}>
 
-        {!isFocusMode && (
+        {!isFocusMode && !isMobile && (
             <Sidebar
               currentView={currentView}
               onViewChange={setCurrentView}
@@ -1094,7 +1095,7 @@ const onLogout = async () => {
             />
         )}
 
-        <main className="flex-1 h-full overflow-hidden relative">
+        <main className={`flex-1 h-full overflow-hidden relative ${isMobile ? 'pb-[72px]' : ''}`}>
           <Suspense fallback={<BrandedLoader />}>
             {currentView === 'dashboard' && (
               <Dashboard
@@ -1143,7 +1144,7 @@ const onLogout = async () => {
               />
             )}
             {currentView === 'backtest-lab' && activeUserProfile && (
-              <BacktestLab isDarkMode={isDarkMode} userProfile={activeUserProfile} onUpdateProfile={handleUpdateProfile} />
+              isMobile ? <DesktopOnlyStub viewId="backtest-lab" /> : <BacktestLab isDarkMode={isDarkMode} userProfile={activeUserProfile} onUpdateProfile={handleUpdateProfile} />
             )}
             {currentView === 'history' && (
               <Journal
@@ -1248,6 +1249,7 @@ const onLogout = async () => {
               />
             )}
             {currentView === 'settings' && activeUserProfile && (
+              isMobile ? <DesktopOnlyStub viewId="settings" /> : (
               <Settings
                 isDarkMode={isDarkMode}
                 userProfile={activeUserProfile}
@@ -1263,9 +1265,14 @@ const onLogout = async () => {
                 migrationVersion={currentMigrationVersion}
                 eaSession={activeEaSession}
               />
+              )
             )}
           </Suspense>
         </main>
+
+        {!isFocusMode && isMobile && (
+          <MobileNav isDarkMode={isDarkMode} currentView={currentView} onViewChange={setCurrentView} />
+        )}
 
         <QuickLogModal
           isOpen={isQuickLogOpen}
