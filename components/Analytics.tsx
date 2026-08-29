@@ -807,7 +807,7 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
             : 'bg-[#000000] text-zinc-200';
 
     return (
-        <div className={`w-full h-full overflow-y-auto custom-scrollbar p-6 lg:p-10 font-sans ${pageBackgroundClass}`}>
+        <div className={`w-full h-full overflow-y-auto custom-scrollbar p-4 sm:p-6 lg:p-10 pb-24 sm:pb-8 font-sans ${pageBackgroundClass}`}>
             <header className="mb-8 flex flex-col gap-6">
                 <div className="flex items-center justify-between">
                     <div>

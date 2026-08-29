@@ -707,7 +707,7 @@ const Notes: React.FC<NotesProps> = ({
             </aside>
 
             {/* Right Side: Workspace Canvas */}
-            <main className={`flex-1 overflow-y-auto custom-scrollbar flex flex-col items-center py-12 px-8 relative bg-[var(--note-default-bg)]`}>
+            <main className={`flex-1 overflow-y-auto custom-scrollbar flex flex-col items-center py-6 sm:py-12 px-4 sm:px-8 pb-24 sm:pb-12 relative bg-[var(--note-default-bg)]`}>
 
               <div
                 ref={canvasPaneRef}

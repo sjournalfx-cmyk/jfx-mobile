@@ -265,7 +265,7 @@ const CalendarView = ({ isDarkMode, trades, userProfile }: { isDarkMode: boolean
                 )}
             </div>
 
-            <div className={`flex-1 overflow-y-auto custom-scrollbar p-3 sm:p-4 ${isDarkMode ? 'bg-[#000000]' : 'bg-slate-50/50'}`}>
+            <div className={`flex-1 overflow-y-auto custom-scrollbar p-3 sm:p-4 pb-24 sm:pb-4 ${isDarkMode ? 'bg-[#000000]' : 'bg-slate-50/50'}`}>
                 {mode === 'month' && (
                     <div className={`mb-3 border-t border-l border-r rounded-xl overflow-hidden transition-all duration-300 ${isDarkMode ? 'bg-[#000000] border-[#27272a]' : 'bg-white border-slate-200 shadow-sm'}`}>
                         <button 

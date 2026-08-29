@@ -2423,7 +2423,7 @@ ${strategyProfile.whyITrade}`;
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 20 }}
-            className={`flex-1 overflow-y-auto p-6 ${isDarkMode ? 'bg-[#000000]' : 'bg-white'}`}
+            className={`flex-1 overflow-y-auto p-4 sm:p-6 pb-24 sm:pb-6 ${isDarkMode ? 'bg-[#000000]' : 'bg-white'}`}
           >
             {/* Progress Bar */}
             <div className="max-w-2xl mx-auto mb-8">
@@ -2896,7 +2896,7 @@ ${strategyProfile.whyITrade}`;
 
       {/* Main Chat Area - Simple ChatGPT-style */}
       {!showWizard && (
-      <main ref={chatContainerRef} className="flex-1 overflow-y-auto custom-scrollbar relative">
+      <main ref={chatContainerRef} className="flex-1 overflow-y-auto custom-scrollbar relative pb-24 sm:pb-0">
         <AnimatePresence mode="popLayout">
           {messages.length === 0 && !showWizard ? (
             <motion.div 
