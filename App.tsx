@@ -28,6 +28,7 @@ import { MobileNav } from './components/ui/MobileNav';
 import { MOBILE_ENABLED, IS_CAPACITOR } from './lib/featureFlags';
 import { isDesktopOnlyRoute } from './lib/mobileFeatureFlags';
 import { DesktopOnlyStub } from './components/ui/DesktopOnlyStub';
+import { initCapacitor } from './lib/capacitor';
 import { useAuth } from './hooks/useAuth';
 import { useData } from './hooks/useData';
 import { authService } from './services/authService';
@@ -911,6 +912,12 @@ const onLogout = async () => {
     handleResize();
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  useEffect(() => {
+    if (IS_CAPACITOR) {
+      void initCapacitor();
+    }
   }, []);
 
   if (isInitialLoading) {
