@@ -602,7 +602,7 @@ const Dashboard: React.FC<DashboardProps> = ({ isDarkMode, trades, dailyBias, on
 
     if (isLoading) {
         return (
-            <div className={`w-full h-full overflow-y-auto p-8 font-sans ${isDarkMode ? 'bg-black text-zinc-200' : 'bg-slate-50 text-slate-900'}`}>
+            <div className={`w-full h-full overflow-y-auto p-4 sm:p-8 pb-24 sm:pb-8 font-sans ${isDarkMode ? 'bg-black text-zinc-200' : 'bg-slate-50 text-slate-900'}`}>
                 <header className="mb-6 flex flex-col md:flex-row md:items-center justify-between gap-6">
                     <div className="space-y-2">
                         <Skeleton className="w-64 h-10" />
@@ -746,7 +746,7 @@ const Dashboard: React.FC<DashboardProps> = ({ isDarkMode, trades, dailyBias, on
     };
 
     return (
-        <div className={`w-full h-full overflow-y-auto p-8 font-sans ${isDarkMode ? 'bg-[#000000] text-zinc-200' : 'bg-slate-50 text-slate-900'}`}>
+        <div className={`w-full h-full overflow-y-auto p-4 sm:p-8 pb-24 sm:pb-8 font-sans ${isDarkMode ? 'bg-[#000000] text-zinc-200' : 'bg-slate-50 text-slate-900'}`}>
             <header className="mb-6 flex flex-col md:flex-row md:items-center justify-start gap-6">
                 <div>
                     <div className="flex items-center gap-3 mb-1">
