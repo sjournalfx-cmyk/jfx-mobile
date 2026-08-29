@@ -24,6 +24,9 @@ import { modalResearchService } from './services/nvidiaAiService';
 import { ToastProvider, useToast } from './components/ui/Toast';
 import { BrandedLoader } from './components/ui/BrandedLoader';
 import { MobileBlocker } from './components/ui/MobileBlocker';
+import { MOBILE_ENABLED, IS_CAPACITOR } from './lib/featureFlags';
+import { isDesktopOnlyRoute } from './lib/mobileFeatureFlags';
+import { DesktopOnlyStub } from './components/ui/DesktopOnlyStub';
 import { useAuth } from './hooks/useAuth';
 import { useData } from './hooks/useData';
 import { authService } from './services/authService';
@@ -913,7 +916,7 @@ const onLogout = async () => {
     return <BrandedLoader />;
   }
 
-  if (isMobile) {
+  if (isMobile && !IS_CAPACITOR && !MOBILE_ENABLED) {
     return <MobileBlocker isDarkMode={isDarkMode} />;
   }
 
@@ -1190,6 +1193,24 @@ const onLogout = async () => {
             {activeUserProfile?.keepChartsAlive ? (
               <div className={currentView === 'charts' ? 'h-full w-full' : 'hidden'}>
                 {activeUserProfile && (
+                  isMobile ? (
+                    currentView === 'charts' ? <DesktopOnlyStub viewId="charts" /> : null
+                  ) : (
+                    <ChartGrid
+                      isDarkMode={isDarkMode}
+                      isFocusMode={isFocusMode}
+                      onToggleFocus={() => setIsFocusMode(!isFocusMode)}
+                      userProfile={activeUserProfile}
+                      onUpdateProfile={handleUpdateProfile}
+                    />
+                  )
+                )}
+              </div>
+            ) : (
+              currentView === 'charts' && activeUserProfile && (
+                isMobile ? (
+                  <DesktopOnlyStub viewId="charts" />
+                ) : (
                   <ChartGrid
                     isDarkMode={isDarkMode}
                     isFocusMode={isFocusMode}
@@ -1197,17 +1218,7 @@ const onLogout = async () => {
                     userProfile={activeUserProfile}
                     onUpdateProfile={handleUpdateProfile}
                   />
-                )}
-              </div>
-            ) : (
-              currentView === 'charts' && activeUserProfile && (
-                <ChartGrid
-                  isDarkMode={isDarkMode}
-                  isFocusMode={isFocusMode}
-                  onToggleFocus={() => setIsFocusMode(!isFocusMode)}
-                  userProfile={activeUserProfile}
-                  onUpdateProfile={handleUpdateProfile}
-                />
+                )
               )
             )}
 
