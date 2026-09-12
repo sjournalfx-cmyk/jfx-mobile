@@ -54,3 +54,4 @@ __pycache__/
 *.pyc
 scripts/.cache_calendar.json
 .cache/
+.git.bak/
