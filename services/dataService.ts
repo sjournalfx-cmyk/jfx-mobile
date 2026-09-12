@@ -1,5 +1,5 @@
 import { supabase } from '../lib/supabase';
-import { Trade, Note, DailyBias, UserProfile, Goal, StrategyDiagram, DBTrade, DBGoal, BacktestSession, CashTransaction, DBCashTransaction } from '../types';
+import { Trade, Note, DailyBias, UserProfile, Goal, StrategyDiagram, DBTrade, DBGoal, BacktestSession, CashTransaction, DBCashTransaction, Portfolio } from '../types';
 import { APP_CONSTANTS, PLAN_FEATURES, normalizePlan } from '../lib/constants';
 import { normalizeTrade } from '../lib/trade-normalization';
 
@@ -686,6 +686,38 @@ const deleteVoiceNoteFile = async (voiceUrl: string | undefined) => {
   } catch (err) {
     console.error('Error deleting voice note file:', err);
   }
+};
+
+// ─── Portfolios: server sync stubs (localStorage mode until a portfolios
+// table + RLS lands in Supabase; every caller already try/catches) ───────────
+const portfolioOffline = () => {
+  const err = new Error('Portfolio server sync not configured (PORTFOLIO_OFFLINE)');
+  (err as any).code = 'PORTFOLIO_OFFLINE';
+  throw err;
+};
+
+export const fetchPortfolios = async (_userId: string): Promise<Portfolio[]> => {
+  return portfolioOffline();
+};
+
+export const insertPortfolio = async (_userId: string, draft: Portfolio): Promise<Portfolio> => {
+  return portfolioOffline();
+};
+
+export const patchPortfolio = async (_id: string, _patch: Partial<Portfolio>): Promise<void> => {
+  return portfolioOffline();
+};
+
+export const deletePortfolioRow = async (_id: string): Promise<void> => {
+  return portfolioOffline();
+};
+
+export const reassignTradesPortfolio = async (_userId: string, _fromId: string, _toId: string): Promise<void> => {
+  return portfolioOffline();
+};
+
+export const backfillNullTradesToPortfolio = async (_userId: string, _portfolioId: string): Promise<void> => {
+  return portfolioOffline();
 };
 
 export const dataService = {

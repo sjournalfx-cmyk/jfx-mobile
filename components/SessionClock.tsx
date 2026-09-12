@@ -95,7 +95,7 @@ const SessionClock: React.FC<SessionClockProps> = ({ isDarkMode }) => {
   const sessionsToShow = ALL_SESSIONS.filter(s => visibleSessions.includes(s.id));
 
   return (
-    <div className={`w-full p-6 rounded-2xl border mb-6 flex flex-col xl:flex-row items-start xl:items-center justify-between gap-6 relative ${isDarkMode ? 'bg-[#000000] border-[#27272a]' : 'bg-white border-slate-100 shadow-md'}`}>
+    <div className="w-full p-6 rounded-2xl border-0 mb-6 flex flex-col xl:flex-row items-start xl:items-center justify-between gap-6 relative bg-[#0a0a0a] text-white">
       
       {/* Settings Action */}
       <div className="absolute top-4 right-4" ref={settingsRef}>
@@ -132,9 +132,6 @@ const SessionClock: React.FC<SessionClockProps> = ({ isDarkMode }) => {
       {/* Main UTC Clock */}
       <div className="flex flex-col gap-4 min-w-[200px]">
         <div className="flex items-center gap-4">
-           <div className={`w-12 h-12 rounded-xl flex items-center justify-center ${isDarkMode ? 'bg-black text-zinc-400' : 'bg-slate-100 text-slate-500'}`}>
-              <Globe size={24} className="animate-[spin_60s_linear_infinite]" />
-           </div>
            <div>
                <h3 className="text-2xl font-mono font-bold tracking-tight">
                    {utcTime.toLocaleTimeString('en-GB', { timeZone: getDefaultTimezone(), hour12: false })}
@@ -153,7 +150,7 @@ const SessionClock: React.FC<SessionClockProps> = ({ isDarkMode }) => {
               const isOpen = status.state === 'Open';
 
               return (
-                  <div key={session.name} className={`relative p-3 rounded-xl border overflow-hidden ${isDarkMode ? 'bg-black/50 border-zinc-800' : 'bg-slate-50 border-slate-200'}`}>
+                  <div key={session.name} className="relative p-3 rounded-xl border-0 overflow-hidden bg-white/[0.06] text-white">
                       {/* Progress Background */}
                       {isOpen && (
                           <div 
@@ -170,7 +167,6 @@ const SessionClock: React.FC<SessionClockProps> = ({ isDarkMode }) => {
                       </div>
                       
                       <div className="flex items-center gap-2">
-                          <Clock size={12} className={isOpen ? session.color : 'text-zinc-500'} />
                           <span className={`text-xs font-medium ${isOpen ? 'text-white' : 'opacity-50'}`}>
                               {isOpen ? 'Active Now' : status.label}
                           </span>

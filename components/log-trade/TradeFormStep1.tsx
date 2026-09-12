@@ -189,7 +189,7 @@ export const TradeFormStep1: React.FC<TradeFormStep1Props> = ({
     };
 
     return (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 animate-in fade-in slide-in-from-bottom-4 duration-500">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6 animate-in fade-in slide-in-from-bottom-4 duration-500">
             <div className="col-span-2 md:col-span-1">
                 <Input
                     label="Asset Pair"
@@ -237,7 +237,7 @@ export const TradeFormStep1: React.FC<TradeFormStep1Props> = ({
                 />
             </div>
 
-            <div className="col-span-2 grid grid-cols-1 md:grid-cols-2 gap-6 items-start">
+            <div className="col-span-2 grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6 items-start">
                 <div className="space-y-4">
                     <Input
                         label="Entry Date"

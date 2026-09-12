@@ -11,20 +11,10 @@ const DailyQuote: React.FC<DailyQuoteProps> = ({ isDarkMode }) => {
   const quote = useMemo(() => getQuoteOfDay(), []);
 
   return (
-    <div className={`w-full p-6 rounded-2xl border mb-8 flex flex-col md:flex-row items-center gap-6 relative overflow-hidden transition-all ${
-      isDarkMode 
-        ? 'bg-[#000000] border-[#27272a] shadow-2xl' 
-        : 'bg-white border-slate-100 shadow-md'
-    }`}>
+    <div className="w-full p-3.5 sm:p-6 rounded-2xl border-0 mb-4 sm:mb-8 flex flex-col md:flex-row items-center gap-3 sm:gap-6 relative overflow-hidden transition-all bg-[#0a0a0a] text-white">
       {/* Decorative Background Icon */}
       <div className={`absolute -right-4 -bottom-4 opacity-[0.03] ${isDarkMode ? 'text-white' : 'text-black'}`}>
         <Quote size={120} />
-      </div>
-
-      <div className={`flex items-center justify-center w-12 h-12 rounded-xl shrink-0 ${
-        isDarkMode ? 'bg-indigo-500/10 text-indigo-400' : 'bg-indigo-50 text-indigo-600'
-      }`}>
-        <Quote size={24} />
       </div>
 
       <div className="flex-1 text-center md:text-left">

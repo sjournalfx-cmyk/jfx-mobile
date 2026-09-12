@@ -1,4 +1,5 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
+import { applyCorsHeaders } from '../_lib/cors.js';
 
 const CTRADER_TOKEN_URL = 'https://openapi.ctrader.com/apps/token';
 const REFRESH_COOKIE = 'jfx_ctrader_refresh';
@@ -36,9 +37,43 @@ async function updateStoredRefreshToken(
   }
 }
 
+function decodeSubFromAuthHeader(authHeader: unknown): string | undefined {
+  try {
+    const raw = Array.isArray(authHeader) ? authHeader[0] : authHeader;
+    const jwt = String(raw || '').replace(/^Bearer\s+/i, '').trim();
+    const part = jwt.split('.')[1] || '';
+    const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
+    const payload = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+    return typeof payload.sub === 'string' ? payload.sub : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function getStoredRefreshTokenForRequest(authHeader: unknown): Promise<string> {
+  const userId = decodeSubFromAuthHeader(authHeader);
+  const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+  if (!userId || !supabaseUrl || !serviceKey) return '';
+  try {
+    const r = await fetch(
+      `${supabaseUrl}/rest/v1/user_ctrader_tokens?user_id=eq.${encodeURIComponent(userId)}&select=refresh_token`,
+      { headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` } },
+    );
+    if (!r.ok) return '';
+    const rows = await r.json().catch(() => []);
+    const tok = Array.isArray(rows) ? rows[0]?.refresh_token : (rows as any)?.refresh_token;
+    return typeof tok === 'string' ? tok : '';
+  } catch {
+    return '';
+  }
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  // Native app shell (https://localhost origin) needs an explicit ACAO echo.
+  applyCorsHeaders(res, req.headers);
 
   if (req.method === 'OPTIONS') {
     res.status(204).end();
@@ -50,10 +85,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return;
   }
 
-  const refreshToken = (req.cookies?.[REFRESH_COOKIE] || '') as string;
+  let refreshToken = (req.cookies?.[REFRESH_COOKIE] || '') as string;
   if (!refreshToken) {
-    res.status(401).json({ error: 'Missing cTrader session' });
-    return;
+    // Native-app fallback: the Capacitor WebView cannot persist third-party
+    // httpOnly cookies, so resolve the server-stored refresh token for the
+    // authenticated Supabase user instead.
+    refreshToken = await getStoredRefreshTokenForRequest(req.headers['authorization']);
+    if (!refreshToken) {
+      res.status(401).json({ error: 'Missing cTrader session' });
+      return;
+    }
   }
 
   const { clientId, clientSecret } = getCredentials();

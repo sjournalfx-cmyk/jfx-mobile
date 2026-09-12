@@ -24,16 +24,24 @@ import { modalResearchService } from './services/nvidiaAiService';
 import { ToastProvider, useToast } from './components/ui/Toast';
 import { BrandedLoader } from './components/ui/BrandedLoader';
 import { MobileBlocker } from './components/ui/MobileBlocker';
-import { MobileNav } from './components/ui/MobileNav';
+import { MobileNav, MobileQuickActions } from './components/ui/MobileNav';
+import { MobileLayout } from './components/mobile/MobileLayout';
 import { MOBILE_ENABLED, IS_CAPACITOR } from './lib/featureFlags';
 import { isDesktopOnlyRoute } from './lib/mobileFeatureFlags';
 import { DesktopOnlyStub } from './components/ui/DesktopOnlyStub';
 import { initCapacitor } from './lib/capacitor';
 import { useAuth } from './hooks/useAuth';
 import { useData } from './hooks/useData';
+import { usePortfolios } from './hooks/usePortfolios';
 import { authService } from './services/authService';
-import posthog from 'posthog-js';
-import { Agentation, type Annotation } from "agentation";
+// TODO: Re-enable PostHog in near future - disabled for now to avoid ERR_BLOCKED_BY_CLIENT noise
+// import posthog from 'posthog-js';
+const posthog = {
+  init: (..._args: any[]) => {},
+  capture: (..._args: any[]) => {},
+  identify: (..._args: any[]) => {},
+  reset: (..._args: any[]) => {},
+};
 import { getSafePnL } from './lib/trade-normalization';
 import { normalizeThemePreference } from './lib/theme';
 import { demoDailyBias, demoEASession, demoNotes, demoTrades, getDemoProfile } from './lib/demoData';
@@ -82,31 +90,27 @@ const AppContent: React.FC = () => {
     setUserEmail
   } = useAuth();
 
-  // PostHog analytics initialization
-  useEffect(() => {
-    posthog.init('phc_afcj9r3oxhjFLVOZq2hUbcbkWBYM0mPxgNpiYYYjlSw', {
-      api_host: 'https://us.i.posthog.com',
-      autocapture: true,
-      capture_pageview: false,
-    });
-  }, []);
+  // PostHog analytics initialization — DISABLED for now, will implement in near future
+  // useEffect(() => {
+  //   posthog.init('phc_afcj9r3oxhjFLVOZq2hUbcbkWBYM0mPxgNpiYYYjlSw', {
+  //     api_host: 'https://us.i.posthog.com',
+  //     autocapture: true,
+  //     capture_pageview: false,
+  //   });
+  // }, []);
 
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const code = params.get('code');
-    if (!code || params.has('ctrader_ready')) return;
-
-    // ─── CRITICAL: clear the URL synchronously BEFORE the async import ───────
-    // React 18 StrictMode runs effects twice in dev (mount → unmount → mount).
-    // Clearing the URL here means the second invocation finds no ?code= and
-    // exits via the guard above, so the single-use OAuth code is only sent once.
-    window.history.replaceState({}, '', window.location.pathname);
+  // Shared OAuth-code handler: used by the web ?code= return AND the native
+  // deep-link return (jfxjournal://ctrader-callback?code= via appUrlOpen).
+  const seenOAuthCodes = React.useRef(new Set<string>());
+  const handleOAuthCode = React.useCallback(async (code: string) => {
+    if (!code || seenOAuthCodes.current.has(code)) return;
+    seenOAuthCodes.current.add(code);
 
     // Ensure splash is hidden immediately
     setShowBetaSplash(false);
 
-    import('./services/ctraderService').then(async ({ exchangeCode }) => {
-      let ok = false;
+    const { exchangeCode } = await import('./services/ctraderService');
+    let ok = false;
       let errDetail = '';
       try {
         const result = await exchangeCode(code);
@@ -142,17 +146,52 @@ const AppContent: React.FC = () => {
           duration: 8000,
         });
         setCurrentView('ea-setup');
-      }
-    });
+    }
   }, []);
 
-
-  // Track view changes as pageviews
+  // Web OAuth return (?code= in URL).
   useEffect(() => {
-    if (isAuthenticated) {
-      posthog.capture('$pageview', { view: currentView });
-    }
-  }, [currentView, isAuthenticated]);
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('code');
+    if (!code || params.has('ctrader_ready')) return;
+
+    // ─── CRITICAL: clear the URL synchronously BEFORE the async exchange ───
+    // React 18 StrictMode runs effects twice in dev (mount → unmount → mount).
+    // Clearing the URL here means the second invocation finds no ?code= and
+    // exits via the guard above, so the single-use OAuth code is only sent once.
+    window.history.replaceState({}, '', window.location.pathname);
+    void handleOAuthCode(code);
+  }, [handleOAuthCode]);
+
+  // Native deep-link OAuth return (jfxjournal://ctrader-callback?code=...).
+  // Fired when the system browser bounces back into the installed app.
+  useEffect(() => {
+    let listener: { remove: () => void } | null = null;
+    (async () => {
+      try {
+        const { App: CapApp } = await import('@capacitor/app');
+        listener = await CapApp.addListener('appUrlOpen', (data: { url: string }) => {
+          try {
+            const url = data?.url || '';
+            const query = url.includes('?') ? url.split('?').slice(1).join('?') : '';
+            const deepCode = new URLSearchParams(query).get('code');
+            if (deepCode) void handleOAuthCode(deepCode);
+          } catch { /* ignore malformed deep links */ }
+          // Close the Custom Tab opened via Browser.open so the user returns to the app WebView
+          void import('@capacitor/browser').then(({ Browser }) => Browser.close().catch(() => {})).catch(() => {});
+        });
+      } catch { /* @capacitor/app unavailable on web */ }
+    })();
+    return () => { try { listener?.remove(); } catch { /* ignore */ } };
+  }, [handleOAuthCode]);
+
+
+  // Track view changes as pageviews — DISABLED with PostHog
+  // useEffect(() => {
+  //   if (isAuthenticated) {
+  //     posthog.capture('$pageview', { view: currentView });
+  //   }
+  // }, [currentView, isAuthenticated]);
 
 const {
     trades,
@@ -174,7 +213,51 @@ const {
   } = useData(userId, userProfile);
 
   const activeUserProfile = isDemoMode ? getDemoProfile(userProfile) : userProfile;
-  const activeTrades = isDemoMode ? demoTrades : trades;
+  const {
+    portfolios,
+    activePortfolio,
+    activePortfolioId,
+    defaultId: defaultPortfolioId,
+    canAdd: canAddPortfolio,
+    setActiveId: setActivePortfolioId,
+    addPortfolio,
+    updatePortfolio,
+    removePortfolio,
+  } = usePortfolios(isDemoMode ? null : userId);
+  // Portfolio scoping: legacy trades without a portfolio live in Default.
+  // Fail open (show all) while the store is still resolving ids.
+  const portfolioTrades = useMemo(() => {
+    if (!activePortfolioId || !defaultPortfolioId) return trades;
+    return trades.filter(t => (t.portfolio_id || defaultPortfolioId) === activePortfolioId);
+  }, [trades, activePortfolioId, defaultPortfolioId]);
+  const tradeCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const t of trades) {
+      const pid = t.portfolio_id || defaultPortfolioId || 'default';
+      counts[pid] = (counts[pid] || 0) + 1;
+    }
+    return counts;
+  }, [trades, defaultPortfolioId]);
+  // Live balance per portfolio: starting balance + realized PnL of its completed trades.
+  const portfolioBalances = useMemo(() => {
+    const out: Record<string, number> = {};
+    for (const p of portfolios) {
+      const start = p.startingBalance ?? (((p.isDefault || p.id === defaultPortfolioId) ? activeUserProfile?.initialBalance : undefined) ?? 0);
+      let pnl = 0;
+      for (const t of trades) {
+        if ((t.portfolio_id || defaultPortfolioId) !== p.id) continue;
+        if (t.result === 'Pending') continue;
+        pnl += t.pnl || 0;
+      }
+      out[p.id] = start + pnl;
+    }
+    return out;
+  }, [trades, portfolios, defaultPortfolioId, activeUserProfile]);
+  const handleRemovePortfolio = useCallback(async (id: string) => {
+    const { from, to } = await removePortfolio(id);
+    if (to) setTrades(prev => prev.map(t => (t.portfolio_id === from ? { ...t, portfolio_id: to } : t)));
+  }, [removePortfolio, setTrades]);
+  const activeTrades = isDemoMode ? demoTrades : portfolioTrades;
   const activeNotes = isDemoMode ? demoNotes : notes;
   const activeDailyBias = isDemoMode ? demoDailyBias : dailyBias;
   const activeEaSession = isDemoMode ? demoEASession : eaSession;
@@ -481,7 +564,7 @@ const {
           }
         }
 
-        const newTrade = await dataService.addTrade(trade);
+        const newTrade = await dataService.addTrade({ ...trade, portfolio_id: trade.portfolio_id || activePortfolioId || defaultPortfolioId || undefined });
         setTrades(prev => [newTrade, ...prev.filter(t => t.id !== newTrade.id)]);
         dataService.logActivity('ADD_TRADE', { pair: newTrade.pair, pnl: newTrade.pnl });
       }
@@ -534,7 +617,10 @@ const {
       return;
     }
     try {
-      const addedTrades = await dataService.batchAddTrades(newTrades);
+      // Imports land in the active portfolio unless the file already stamps one.
+      const stamped = newTrades.map(t => ({ ...t, portfolio_id: t.portfolio_id || activePortfolioId || defaultPortfolioId || undefined }));
+      const addedTrades = await dataService.batchAddTrades(stamped);
+      const skipped = newTrades.length - addedTrades.length;
       setTrades(prev => {
         const existingIds = new Set(prev.map(t => t.id));
         return [...addedTrades.filter(t => !existingIds.has(t.id)), ...prev];
@@ -542,7 +628,9 @@ const {
       addToast({
         type: 'success',
         title: 'Import Successful',
-        message: `Successfully imported ${addedTrades.length} trades from file.`,
+        message: skipped > 0
+          ? `Imported ${addedTrades.length} trade${addedTrades.length === 1 ? '' : 's'} into ${activePortfolio?.name || 'portfolio'} (${skipped} duplicate${skipped === 1 ? '' : 's'} skipped).`
+          : `Successfully imported ${addedTrades.length} trades from file into ${activePortfolio?.name || 'portfolio'}.`,
         duration: 5000
       });
       setCurrentView('history');
@@ -882,6 +970,15 @@ const onLogout = async () => {
   });
 };
 
+const onDirectLogout = async () => {
+  await handleLogout();
+  setIsDemoMode(false);
+  setTrades([]);
+  setNotes([]);
+  setDailyBias([]);
+  setEASession(null);
+};
+
   useEffect(() => {
     const themeClasses = ['theme-obsidian', 'theme-cosmic'];
     document.documentElement.classList.remove(...themeClasses);
@@ -907,7 +1004,10 @@ const onLogout = async () => {
 
   useEffect(() => {
     const handleResize = () => {
-      setIsMobile(window.innerWidth < 768);
+      // APK: always stay in the mobile shell — rotating to landscape only
+      // widens the chart, it must never flip to the desktop Sidebar layout.
+      // Web: width-based as before.
+      setIsMobile(IS_CAPACITOR ? true : window.innerWidth < 768);
     };
     handleResize();
     window.addEventListener('resize', handleResize);
@@ -1070,9 +1170,71 @@ const onLogout = async () => {
           </div>
         </div>
       )}
-      <div className={`compact-scale flex h-screen w-full transition-colors duration-300 ${isDemoMode ? 'pt-16' : ''} ${isDarkMode ? 'text-zinc-100' : 'bg-slate-50 text-slate-900'}`} style={isDarkMode ? { background: '#000000' } : {}}>
-
-        {!isFocusMode && !isMobile && (
+      {isMobile && activeUserProfile ? (
+        <MobileLayout
+          currentView={currentView}
+          onViewChange={setCurrentView}
+          trades={activeTrades}
+          notes={activeNotes}
+          dailyBias={activeDailyBias}
+          userProfile={activeUserProfile}
+          userEmail={userEmail}
+          eaSession={activeEaSession}
+          lastKnownBridgeBalance={lastKnownBridgeBalance}
+          isBridgeOnline={isBridgeOnline}
+          isDemoMode={isDemoMode}
+          onToggleDemoMode={() => {
+            const nextDemo = !isDemoMode;
+            setIsDemoMode(nextDemo);
+            setCurrentView('dashboard');
+            setEditingTrade(null);
+            setIsQuickLogOpen(false);
+            addToast({
+              type: 'info',
+              title: nextDemo ? 'Demo Mode Enabled' : 'Demo Mode Disabled',
+              message: nextDemo
+                ? 'Sample trades, notes, and analytics are now visible.'
+                : 'Your live journal data is visible again.',
+              duration: 4000,
+            });
+          }}
+          onLogout={onDirectLogout}
+          onAddTrade={handleAddTrade}
+          onUpdateTrade={handleUpdateTrade}
+          onBatchUpdateTrades={handleBatchUpdateTrades}
+          onDeleteTrades={handleDeleteTrades}
+          onEditTrade={handleEditTrade}
+          onAddNote={handleAddNote}
+          onUpdateNote={handleUpdateNote}
+          onDeleteNote={handleDeleteNote}
+          onRestoreNote={handleRestoreNote}
+          onUpdateProfile={handleUpdateProfile}
+          userId={userId}
+          offlineQueue={offlineQueue}
+          onAddOffline={addToOfflineQueue}
+          onBatchAddTrades={handleBatchAddTrades}
+          editingTrade={editingTrade}
+          onClearEditingTrade={() => setEditingTrade(null)}
+          portfolios={portfolios}
+          activePortfolioId={activePortfolioId}
+          defaultPortfolioId={defaultPortfolioId}
+          canAddPortfolio={canAddPortfolio}
+          tradeCounts={tradeCounts}
+          onSelectPortfolioId={setActivePortfolioId}
+          onAddPortfolio={addPortfolio}
+          onRemovePortfolio={handleRemovePortfolio}
+          portfolioBalances={portfolioBalances}
+          settingsInitialTab={settingsTab}
+          tradesThisMonth={tradesThisMonth}
+          totalNotes={totalNotes}
+          totalImages={totalImages}
+          tradesCount={activeTrades.length}
+          onDeduplicate={handleDeduplicate}
+          migrationVersion={currentMigrationVersion}
+        />
+      ) : (
+        <div className={`compact-scale flex h-screen w-full transition-colors duration-300 ${isDemoMode ? 'pt-16' : ''} ${isDarkMode ? 'text-zinc-100' : 'bg-[#000000] text-zinc-100'}`} style={{ background: '#000000' }}>
+          {!isFocusMode && (
             <Sidebar
               currentView={currentView}
               onViewChange={setCurrentView}
@@ -1100,110 +1262,108 @@ const onLogout = async () => {
                 });
               }}
             />
-        )}
+          )}
 
-        <main className={`flex-1 h-full overflow-hidden relative ${isMobile ? 'pb-[72px]' : ''}`}>
-          <Suspense fallback={<BrandedLoader />}>
-            {currentView === 'dashboard' && (
-              <Dashboard
-                isDarkMode={isDarkMode}
-                trades={activeTrades}
-                dailyBias={activeDailyBias}
-                onUpdateBias={handleUpdateBias}
-                userProfile={activeUserProfile}
-                onViewChange={setCurrentView}
-                eaSession={activeEaSession}
-                lastKnownBridgeBalance={lastKnownBridgeBalance}
-                isBridgeOnline={isBridgeOnline}
-                isLoading={isDataLoading}
-                offlineQueue={offlineQueue}
-                isDemoMode={isDemoMode}
-              />
-            )}
-            {currentView === 'ai-chat' && (
-            <AIChat
-                isDarkMode={isDarkMode}
-                trades={activeTrades}
-                userProfile={activeUserProfile}
-                dailyBias={activeDailyBias}
-                onAddNote={handleAddNote}
-                eaSession={activeEaSession}
-                lastKnownBridgeBalance={lastKnownBridgeBalance}
-                isBridgeOnline={isBridgeOnline}
-                onOpenSettings={() => setCurrentView('settings')}
-              />
-            )}
-            {currentView === 'log-trade' && activeUserProfile && (
-              <LogTrade
-                key={editingTrade?.id || 'new-trade'}
-                isDarkMode={isDarkMode}
-                onSave={handleAddTrade}
-                onBatchSave={handleBatchAddTrades}
-                onCancel={() => {
-                  setEditingTrade(null);
-                  setCurrentView(editingTrade ? 'history' : 'dashboard');
-                }}
-                initialTrade={editingTrade}
-                currencySymbol={activeUserProfile.currencySymbol}
-                trades={activeTrades}
-                userProfile={activeUserProfile}
-                isReadOnly={isDemoMode}
-              />
-            )}
-            {currentView === 'backtest-lab' && activeUserProfile && (
-              isMobile ? <DesktopOnlyStub viewId="backtest-lab" /> : <BacktestLab isDarkMode={isDarkMode} userProfile={activeUserProfile} onUpdateProfile={handleUpdateProfile} />
-            )}
-            {currentView === 'history' && (
-              <Journal
-                isDarkMode={isDarkMode}
-                trades={activeTrades}
-                onUpdateTrade={handleUpdateTrade}
-                onBatchUpdateTrades={handleBatchUpdateTrades}
-                onDeleteTrades={handleDeleteTrades}
-                onEditTrade={handleEditTrade}
-                userProfile={activeUserProfile}
-                onViewChange={setCurrentView}
-                offlineQueue={offlineQueue}
-                isDemoMode={isDemoMode}
-              />
-            )}
-{currentView === 'analytics' && activeUserProfile && (
-          <Analytics
-            isDarkMode={isDarkMode}
-            trades={activeTrades}
-            userProfile={activeUserProfile}
-            eaSession={activeEaSession}
-            lastKnownBridgeBalance={lastKnownBridgeBalance}
-            isBridgeOnline={isBridgeOnline}
-            onViewChange={setCurrentView}
-            cashTransactions={cashTransactions}
-            dailyPsychologyInsights={dailyPsychologyInsights}
-            onRefreshPsychologyInsights={() => refreshPsychologyInsights(true)}
-            isRefreshingPsychologyInsights={isRefreshingPsychologyInsights}
-            psychologyAnalyzeLimitReached={psychologyAnalyzeLimitReached}
-            isDemoMode={isDemoMode}
-          />
-        )}
-            {currentView === 'notes' && (
-              <Notes
-                isDarkMode={isDarkMode}
-                notes={activeNotes}
-                onAddNote={handleAddNote}
-                onUpdateNote={handleUpdateNote}
-                onDeleteNote={handleDeleteNote}
-                onRestoreNote={handleRestoreNote}
-                userProfile={activeUserProfile}
-                onViewChange={setCurrentView}
-                isDemoMode={isDemoMode}
-              />
-            )}
+          <main className="flex-1 h-full overflow-hidden relative">
+            <Suspense fallback={<BrandedLoader />}>
+              {currentView === 'dashboard' && (
+                <Dashboard
+                  isDarkMode={isDarkMode}
+                  trades={activeTrades}
+                  dailyBias={activeDailyBias}
+                  onUpdateBias={handleUpdateBias}
+                  userProfile={activeUserProfile}
+                  onViewChange={setCurrentView}
+                  eaSession={activeEaSession}
+                  lastKnownBridgeBalance={lastKnownBridgeBalance}
+                  isBridgeOnline={isBridgeOnline}
+                  isLoading={isDataLoading}
+                  offlineQueue={offlineQueue}
+                  isDemoMode={isDemoMode}
+                />
+              )}
+              {currentView === 'ai-chat' && (
+                <AIChat
+                  isDarkMode={isDarkMode}
+                  trades={activeTrades}
+                  userProfile={activeUserProfile}
+                  dailyBias={activeDailyBias}
+                  onAddNote={handleAddNote}
+                  eaSession={activeEaSession}
+                  lastKnownBridgeBalance={lastKnownBridgeBalance}
+                  isBridgeOnline={isBridgeOnline}
+                  onOpenSettings={() => setCurrentView('settings')}
+                />
+              )}
+              {currentView === 'log-trade' && activeUserProfile && (
+                <LogTrade
+                  key={editingTrade?.id || 'new-trade'}
+                  isDarkMode={isDarkMode}
+                  onSave={handleAddTrade}
+                  onBatchSave={handleBatchAddTrades}
+                  onCancel={() => {
+                    setEditingTrade(null);
+                    setCurrentView(editingTrade ? 'history' : 'dashboard');
+                  }}
+                  initialTrade={editingTrade}
+                  currencySymbol={activeUserProfile.currencySymbol}
+                  trades={activeTrades}
+                  userProfile={activeUserProfile}
+                  isReadOnly={isDemoMode}
+                  portfolioName={activePortfolio?.name}
+                />
+              )}
+              {currentView === 'backtest-lab' && activeUserProfile && (
+                <BacktestLab isDarkMode={isDarkMode} userProfile={activeUserProfile} onUpdateProfile={handleUpdateProfile} />
+              )}
+              {currentView === 'history' && (
+                <Journal
+                  isDarkMode={isDarkMode}
+                  trades={activeTrades}
+                  onUpdateTrade={handleUpdateTrade}
+                  onBatchUpdateTrades={handleBatchUpdateTrades}
+                  onDeleteTrades={handleDeleteTrades}
+                  onEditTrade={handleEditTrade}
+                  userProfile={activeUserProfile}
+                  onViewChange={setCurrentView}
+                  offlineQueue={offlineQueue}
+                  isDemoMode={isDemoMode}
+                />
+              )}
+              {currentView === 'analytics' && activeUserProfile && (
+                <Analytics
+                  isDarkMode={isDarkMode}
+                  trades={activeTrades}
+                  userProfile={activeUserProfile}
+                  eaSession={activeEaSession}
+                  lastKnownBridgeBalance={lastKnownBridgeBalance}
+                  isBridgeOnline={isBridgeOnline}
+                  onViewChange={setCurrentView}
+                  cashTransactions={cashTransactions}
+                  dailyPsychologyInsights={dailyPsychologyInsights}
+                  onRefreshPsychologyInsights={() => refreshPsychologyInsights(true)}
+                  isRefreshingPsychologyInsights={isRefreshingPsychologyInsights}
+                  psychologyAnalyzeLimitReached={psychologyAnalyzeLimitReached}
+                  isDemoMode={isDemoMode}
+                />
+              )}
+              {currentView === 'notes' && (
+                <Notes
+                  isDarkMode={isDarkMode}
+                  notes={activeNotes}
+                  onAddNote={handleAddNote}
+                  onUpdateNote={handleUpdateNote}
+                  onDeleteNote={handleDeleteNote}
+                  onRestoreNote={handleRestoreNote}
+                  userProfile={activeUserProfile}
+                  onViewChange={setCurrentView}
+                  isDemoMode={isDemoMode}
+                />
+              )}
 
-            {activeUserProfile?.keepChartsAlive ? (
-              <div className={currentView === 'charts' ? 'h-full w-full' : 'hidden'}>
-                {activeUserProfile && (
-                  isMobile ? (
-                    currentView === 'charts' ? <DesktopOnlyStub viewId="charts" /> : null
-                  ) : (
+              {activeUserProfile?.keepChartsAlive ? (
+                <div className={currentView === 'charts' ? 'h-full w-full' : 'hidden'}>
+                  {activeUserProfile && (
                     <ChartGrid
                       isDarkMode={isDarkMode}
                       isFocusMode={isFocusMode}
@@ -1211,14 +1371,10 @@ const onLogout = async () => {
                       userProfile={activeUserProfile}
                       onUpdateProfile={handleUpdateProfile}
                     />
-                  )
-                )}
-              </div>
-            ) : (
-              currentView === 'charts' && activeUserProfile && (
-                isMobile ? (
-                  <DesktopOnlyStub viewId="charts" />
-                ) : (
+                  )}
+                </div>
+              ) : (
+                currentView === 'charts' && activeUserProfile && (
                   <ChartGrid
                     isDarkMode={isDarkMode}
                     isFocusMode={isFocusMode}
@@ -1227,98 +1383,91 @@ const onLogout = async () => {
                     onUpdateProfile={handleUpdateProfile}
                   />
                 )
-              )
-            )}
+              )}
 
-            {currentView === 'ea-setup' && activeUserProfile && userId && (
-              <EASetup
-                isDarkMode={isDarkMode}
-                userProfile={activeUserProfile}
-                onUpdateProfile={handleUpdateProfile}
-                eaSession={activeEaSession}
-                isDemoMode={isDemoMode}
-                onTradeAdded={(newTrade) => {
-                  if (isDemoMode) { blockDemoAction('Cannot save trade'); return; }
-                  setTrades(prev => [newTrade, ...prev]);
-                }}
-                onEditTrade={handleEditTrade}
-                onAddOffline={(trade) => {
-                  if (isDemoMode) { blockDemoAction('Cannot queue trade'); return; }
-                  addToOfflineQueue(trade);
-                }}
-                onImportTrades={handleBatchAddTrades}
-                trades={activeTrades}
-                userId={userId}
-                onNavigateToJournal={() => {
-                  setEditingTrade(null);
-                  setCurrentView('history');
-                }}
-              />
-            )}
-            {currentView === 'settings' && activeUserProfile && (
-              isMobile ? <DesktopOnlyStub viewId="settings" /> : (
-              <Settings
-                isDarkMode={isDarkMode}
-                userProfile={activeUserProfile}
-                userEmail={userEmail}
-                onUpdateProfile={handleUpdateProfile}
-                onLogout={onLogout}
-                tradesThisMonth={tradesThisMonth}
-                totalNotes={totalNotes}
-                totalImages={totalImages}
-                tradesCount={activeTrades.length}
-                onDeduplicate={handleDeduplicate}
-                initialTab={settingsTab}
-                migrationVersion={currentMigrationVersion}
-                eaSession={activeEaSession}
-              />
-              )
-            )}
-          </Suspense>
-        </main>
+              {currentView === 'ea-setup' && activeUserProfile && userId && (
+                <EASetup
+                  isDarkMode={isDarkMode}
+                  userProfile={activeUserProfile}
+                  onUpdateProfile={handleUpdateProfile}
+                  eaSession={activeEaSession}
+                  isDemoMode={isDemoMode}
+                  onTradeAdded={(newTrade) => {
+                    if (isDemoMode) { blockDemoAction('Cannot save trade'); return; }
+                    setTrades(prev => [newTrade, ...prev]);
+                  }}
+                  onEditTrade={handleEditTrade}
+                  onAddOffline={(trade) => {
+                    if (isDemoMode) { blockDemoAction('Cannot queue trade'); return; }
+                    addToOfflineQueue(trade);
+                  }}
+                  onImportTrades={handleBatchAddTrades}
+                  trades={activeTrades}
+                  userId={userId}
+                  onNavigateToJournal={() => {
+                    setEditingTrade(null);
+                    setCurrentView('history');
+                  }}
+                />
+              )}
+              {currentView === 'settings' && activeUserProfile && (
+                <Settings
+                  isDarkMode={isDarkMode}
+                  userProfile={activeUserProfile}
+                  userEmail={userEmail}
+                  onUpdateProfile={handleUpdateProfile}
+                  onLogout={onLogout}
+                  tradesThisMonth={tradesThisMonth}
+                  totalNotes={totalNotes}
+                  totalImages={totalImages}
+                  tradesCount={activeTrades.length}
+                  onDeduplicate={handleDeduplicate}
+                  initialTab={settingsTab}
+                  migrationVersion={currentMigrationVersion}
+                  eaSession={activeEaSession}
+                  portfolios={portfolios}
+                  activePortfolioId={activePortfolioId}
+                  defaultPortfolioId={defaultPortfolioId}
+                  canAddPortfolio={canAddPortfolio}
+                  tradeCounts={tradeCounts}
+                  onSelectPortfolioId={setActivePortfolioId}
+                  onAddPortfolio={addPortfolio}
+                  onRemovePortfolio={handleRemovePortfolio}
+                />
+              )}
+            </Suspense>
+          </main>
 
-        {!isFocusMode && isMobile && (
-          <MobileNav isDarkMode={isDarkMode} currentView={currentView} onViewChange={setCurrentView} />
-        )}
+          <QuickLogModal
+            isOpen={isQuickLogOpen}
+            onClose={() => setIsQuickLogOpen(false)}
+            onSave={handleAddTrade}
+            isDarkMode={isDarkMode}
+            currencySymbol={activeUserProfile?.currencySymbol || '$'}
+          />
 
-        <QuickLogModal
-          isOpen={isQuickLogOpen}
-          onClose={() => setIsQuickLogOpen(false)}
-          onSave={handleAddTrade}
-          isDarkMode={isDarkMode}
-          currencySymbol={activeUserProfile?.currencySymbol || '$'}
-        />
-
-        <ConfirmationModal
-          isOpen={confirmModal.isOpen}
-          title={confirmModal.title}
-          description={confirmModal.description}
-          confirmText={confirmModal.confirmText}
-      cancelText={confirmModal.cancelText}
-          variant={confirmModal.variant}
-          showCancel={confirmModal.showCancel}
-          onConfirm={confirmModal.onConfirm}
-          onCancel={() => setConfirmModal(prev => ({ ...prev, isOpen: false }))}
-          isDarkMode={isDarkMode}
-        />
-      </div>
+          <ConfirmationModal
+            isOpen={confirmModal.isOpen}
+            title={confirmModal.title}
+            description={confirmModal.description}
+            confirmText={confirmModal.confirmText}
+            cancelText={confirmModal.cancelText}
+            variant={confirmModal.variant}
+            showCancel={confirmModal.showCancel}
+            onConfirm={confirmModal.onConfirm}
+            onCancel={() => setConfirmModal(prev => ({ ...prev, isOpen: false }))}
+            isDarkMode={isDarkMode}
+          />
+        </div>
+      )}
     </ErrorBoundary>
   );
 };
 
 const App: React.FC = () => {
-  const handleAnnotationAdd = (_annotation: Annotation) => {};
-
   return (
     <ToastProvider>
       <AppContent />
-      {import.meta.env.DEV && (
-        <Agentation 
-          onAnnotationAdd={handleAnnotationAdd}
-          onAnnotationUpdate={() => {}}
-          onAnnotationDelete={() => {}}
-        />
-      )}
     </ToastProvider>
   );
 };

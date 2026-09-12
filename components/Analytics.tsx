@@ -1,8 +1,8 @@
 import React, { useMemo, useState, useEffect } from 'react';
 import { Trade, UserProfile, EASession, CashTransaction } from '../types';
 import {
-    TrendingUp, Info, Activity,
-    Target, LineChart, Shield, X, Printer, Gauge, Zap, TrendingDown, LayoutDashboard, LayoutGrid, Coins, AlertTriangle, Lightbulb, CircleCheck, RotateCcw, HelpCircle
+    Info, Activity,
+    Target, LineChart, Shield, X, Printer, Gauge, Zap, LayoutDashboard, LayoutGrid, Coins, AlertTriangle, Lightbulb, CircleCheck, RotateCcw, HelpCircle
 } from 'lucide-react';
 import { Tooltip } from './ui/Tooltip';
 import { normalizePlan } from '../lib/constants';
@@ -27,49 +27,27 @@ import { PLByMindsetWidget } from './analytics/PLByMindsetWidget';
 
 import { PerformanceBySession } from './analytics/PerformanceBySession';
 import { ReportView } from './analytics/ReportView';
-import { PerformanceByPairWidget } from './analytics/PerformanceByPairWidget';
 import { CurrencyStrengthMeter } from './analytics/CurrencyStrengthMeter';
 import { PairDistributionTreemapWidget } from './analytics/PairDistributionTreemapWidget';
 import { EquityCurveWidget } from './analytics/EquityCurveWidget';
-import { LargestWinLossWidget } from './analytics/LargestWinLossWidget';
 import { MomentumStreakWidget } from './analytics/MomentumStreakWidget';
 import { SymbolPerformanceWidget } from './analytics/SymbolPerformanceWidget';
 import { DrawdownOverTimeWidget } from './analytics/DrawdownOverTimeWidget';
 import { StrategyPerformancePieChart } from './analytics/StrategyPerformancePieChart';
 import { TradingMistakesBarChartWidget } from './analytics/TradingMistakesBarChartWidget';
-import { RevenueMatrixWidget } from './analytics/RevenueMatrixWidget';
-import { OutcomeDistributionWidget } from './analytics/OutcomeDistributionWidget';
-import { RobustnessLab } from './analytics/RobustnessLab';
 import { ComparisonView } from './analytics/ComparisonView';
 import { TradeGradeDistributionWidget } from './analytics/TradeGradeDistributionWidget';
-import { PsychologicalSlipWidget } from './analytics/PsychologicalSlipWidget';
 import { PsychologyAnalyzeLoader, PsychologyAnalyzeEmptyState } from './analytics/PsychologyAnalyzeState';
 import { TimeAnalysisMatrixWidget } from './analytics/TimeAnalysisMatrixWidget';
 import { DetailedStatistics } from './analytics/DetailedStatistics';
 import { PLByPlanAdherenceWidget } from './analytics/PLByPlanAdherenceWidget';
 import { CashTransactionsView } from './analytics/CashTransactionsView';
+import { useLocalStorage } from '../hooks/useLocalStorage';
 import { WidgetHelpDrawer } from './ui/WidgetHelpDrawer';
 import { resolveBridgeBackedInitialBalance } from '../lib/bridgeBalance';
 import { calculateDisciplineScore } from '../lib/disciplineScore';
 import { type PsychologyInsightsEntry } from '../lib/psychologyInsights';
 
-import {
-    DndContext,
-    closestCenter,
-    KeyboardSensor,
-    PointerSensor,
-    useSensor,
-    useSensors,
-    DragEndEvent
-} from '@dnd-kit/core';
-import {
-    arrayMove,
-    SortableContext,
-    sortableKeyboardCoordinates,
-    rectSortingStrategy,
-} from '@dnd-kit/sortable';
-import { SortableWidget } from './ui/SortableWidget';
-import { useLocalStorage } from '../hooks/useLocalStorage';
 import { calculateStats } from '../lib/statsUtils';
 import { getCompletedTrades, sortTradesChronologically } from '../lib/analyticsUtils';
 
@@ -126,12 +104,17 @@ const parsePsychologyBrief = (content: string): PsychologyBriefSection[] => {
             continue;
         }
 
-        const cleanedLine = rawLine.replace(/^[-*•]\s+/, '').trim();
+        const cleanedLine = stripLocalFilePaths(rawLine.replace(/^[-*•]\s+/, '').trim());
         if (!cleanedLine) continue;
+        if (isLocalFilePathText(cleanedLine)) continue;
 
         const colonIndex = cleanedLine.indexOf(':');
-        const title = colonIndex > 0 ? cleanedLine.slice(0, colonIndex).trim() : cleanedLine;
-        const body = colonIndex > 0 ? cleanedLine.slice(colonIndex + 1).trim() : '';
+        const rawTitle = colonIndex > 0 ? cleanedLine.slice(0, colonIndex).trim() : cleanedLine;
+        const rawBody = colonIndex > 0 ? cleanedLine.slice(colonIndex + 1).trim() : '';
+        if (isLocalFilePathText(rawTitle) && !rawBody) continue;
+        const title = stripLocalFilePaths(rawTitle);
+        const body = stripLocalFilePaths(rawBody);
+        if (!title && !body) continue;
 
         currentSection.items.push({
             title,
@@ -146,25 +129,77 @@ const parsePsychologyBrief = (content: string): PsychologyBriefSection[] => {
 
 const psychologyCardToneClasses: Record<PsychologyBriefTone, { shell: string; stripe: string; icon: string; title: string }> = {
     insight: {
-        shell: 'border-[#19371f] bg-[#0e1711]',
+        shell: 'border-[#19371f] bg-[#000000]',
         stripe: 'bg-emerald-500',
         icon: 'text-emerald-400',
         title: 'text-white',
     },
     warning: {
-        shell: 'border-[#4a201f] bg-[#170e0f]',
+        shell: 'border-[#4a201f] bg-[#000000]',
         stripe: 'bg-rose-500',
         icon: 'text-rose-400',
         title: 'text-white',
     },
     action: {
-        shell: 'border-[#19412b] bg-[#0d1612]',
+        shell: 'border-[#19412b] bg-[#000000]',
         stripe: 'bg-sky-500',
         icon: 'text-sky-400',
         title: 'text-white',
     },
 };
 
+
+const LOCAL_FILE_PATH_PATTERNS = [
+    /[A-Za-z]:[\\/][^\s)'"`\]]*/g,
+    /file:\/\/[^\s)'"`\]]+/gi,
+    /(?:\/tmp\/|\/var\/folders\/|\\Temp\\|AppData[\\/]Local[\\/]Temp[\\/])[^\s)'"`\]]*/gi,
+    /pi-clipboard-[A-Za-z0-9-]+\.(png|jpe?g|webp|gif|bmp)/gi,
+];
+
+const isLocalFilePathText = (value: string): boolean => {
+    const trimmed = value.trim();
+    if (!trimmed) return false;
+    return (
+        /[A-Za-z]:[\\/]/.test(trimmed) ||
+        /pi-clipboard-/i.test(trimmed) ||
+        /AppData[\\/]Local[\\/]Temp/i.test(trimmed) ||
+        /\\Temp\\/i.test(trimmed) ||
+        /^file:\/\//i.test(trimmed) ||
+        /^[^\s]+\.(png|jpe?g|webp|gif|bmp)$/i.test(trimmed)
+    );
+};
+
+const stripLocalFilePaths = (value: string): string => {
+    if (!value) return '';
+    let out = value;
+    out = out.replace(/!\[[^\]]*\]\([^)]+\)/g, '');
+    for (const pattern of LOCAL_FILE_PATH_PATTERNS) {
+        pattern.lastIndex = 0;
+        out = out.replace(pattern, '');
+    }
+    return out.replace(/[ \t]{2,}/g, ' ').replace(/\s+([.,;:!?])/g, '$1').trim();
+};
+
+const sanitizePsychologyContent = (content: string): string => {
+    if (!content) return '';
+    const lines = content.split(/\r?\n/);
+    const cleanedLines: string[] = [];
+    for (let line of lines) {
+        line = stripLocalFilePaths(line);
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        if (/^#{1,6}\s*(.+)$/.test(trimmed)) {
+            cleanedLines.push(trimmed);
+            continue;
+        }
+        const bulletMatch = trimmed.match(/^([-*•]\s+)(.*)$/);
+        const body = (bulletMatch?.[2] ?? trimmed).trim();
+        if (!body || /^[:\-–—\s]*$/.test(body)) continue;
+        if (isLocalFilePathText(body)) continue;
+        cleanedLines.push(bulletMatch ? `${bulletMatch[1]}${body}` : body);
+    }
+    return cleanedLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+};
 
 const renderRadarAngleTick = ({ x, y, payload }: any) => {
     const label = payload?.value;
@@ -222,7 +257,7 @@ function DonutChart({ value }: { value: number }) {
 
     return (
         <div className="relative flex w-full justify-center">
-            <svg className="h-[220px] w-[220px]" viewBox="0 0 140 140" aria-hidden="true">
+            <svg className="h-[150px] w-[150px]" viewBox="0 0 140 140" aria-hidden="true">
                 <circle
                     cx="70"
                     cy="70"
@@ -248,10 +283,10 @@ function DonutChart({ value }: { value: number }) {
             </svg>
             <div className="absolute inset-0 flex flex-col items-center justify-center">
                 <div className="flex items-end justify-center gap-1 leading-none">
-                    <span className="text-[46px] font-bold text-[#2563eb]">{value}</span>
-                    <span className="pb-1 text-[20px] font-semibold text-[#cbd5e1]">/100</span>
+                    <span className="text-[34px] font-bold text-[#2563eb]">{value}</span>
+                    <span className="pb-1 text-[16px] font-semibold text-[#cbd5e1]">/100</span>
                 </div>
-                <div className="mt-2 text-[13px] font-semibold text-[#cbd5e1]">
+                <div className="mt-1.5 text-[12px] font-semibold text-[#cbd5e1]">
                     {value >= 90 ? 'Excellent' : value >= 75 ? 'Good' : value >= 60 ? 'Developing' : 'Needs Work'}
                 </div>
             </div>
@@ -273,9 +308,11 @@ interface AnalyticsProps {
   isRefreshingPsychologyInsights?: boolean;
   psychologyAnalyzeLimitReached?: boolean;
   isDemoMode?: boolean;
+  activeTabOverride?: 'overview' | 'trades' | 'psychology' | 'advanced' | 'comparison' | 'cash' | 'reports' | 'session';
+  hideTopChrome?: boolean;
 }
 
-const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [], userProfile, eaSession, lastKnownBridgeBalance, isBridgeOnline = false, cashTransactions = [], dailyPsychologyInsights = null, onRefreshPsychologyInsights, isRefreshingPsychologyInsights = false, psychologyAnalyzeLimitReached = false, isDemoMode = false }) => {
+const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [], userProfile, eaSession, lastKnownBridgeBalance, isBridgeOnline = false, cashTransactions = [], dailyPsychologyInsights = null, onRefreshPsychologyInsights, isRefreshingPsychologyInsights = false, psychologyAnalyzeLimitReached = false, isDemoMode = false, activeTabOverride, hideTopChrome = false }) => {
     const trades = useMemo(() => {
         return sortTradesChronologically(rawTrades);
     }, [rawTrades]);
@@ -284,19 +321,27 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
 
     const [activeInfo, setActiveInfo] = useState<{ title: string, content: string } | null>(null);
     const [isReportModalOpen, setIsReportModalOpen] = useState(false);
-    const psychologyBriefSections = useMemo(
-        () => (dailyPsychologyInsights?.content ? parsePsychologyBrief(dailyPsychologyInsights.content) : []),
+    const sanitizedPsychologyContent = useMemo(
+        () => (dailyPsychologyInsights?.content ? sanitizePsychologyContent(dailyPsychologyInsights.content) : ''),
         [dailyPsychologyInsights]
     );
+    const psychologyBriefSections = useMemo(
+        () => (sanitizedPsychologyContent ? parsePsychologyBrief(sanitizedPsychologyContent) : []),
+        [sanitizedPsychologyContent]
+    );
     const [scoreToggled, setScoreToggled] = useState(false);
+    const [expandedBriefItems, setExpandedBriefItems] = useState<Record<string, boolean>>({});
+    const toggleBriefItem = (key: string) => {
+        setExpandedBriefItems((prev) => ({ ...prev, [key]: !prev[key] }));
+    };
     
     const currencySymbol = userProfile?.currencySymbol || '$';
 
     const [allWidgetsOrder, setAllWidgetsOrder] = useLocalStorage('analytics_bento_order', [
       'winRate', 'profitFactor', 'grossProfit', 'grossLoss',
       'equityCurve', 'drawdown',
-      'streakMomentum', 'symbolPerformance', 'largestWinLoss', 'currencyStrength',
-      'outcomeDist', 'riskReward', 'tradeGrade', 'psychSlip', 'timeMatrix'
+      'streakMomentum', 'symbolPerformance', 'currencyStrength',
+      'riskReward', 'tradeGrade', 'psychSlip', 'timeMatrix'
     ]);
 
     const reportWidgets = useMemo(() => {
@@ -461,10 +506,10 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
     const renderPsychologyLayout = () => (
         <div className="space-y-6 pb-20">
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,0.95fr)_minmax(0,2.05fr)]">
-                <section className="flex min-h-[380px] flex-col rounded-[20px] border border-[#1f1f1f] bg-[#000000] px-7 py-7 shadow-[0_1px_2px_rgba(0,0,0,0.35)]">
+                <section className="flex min-h-[380px] flex-col rounded-[20px] border-0 bg-[#0a0a0a] text-white px-7 py-7">
                     <div className="flex items-center justify-between">
                         <div className="flex items-center gap-2">
-                            <h2 className="text-[18px] font-bold text-white">{scoreToggled ? 'Performance Radar' : 'Tilt Score'}</h2>
+                            <h2 className="text-[15px] font-semibold tracking-tight text-left text-white">{scoreToggled ? 'Performance Radar' : 'Tilt Score'}</h2>
                             <Tooltip
                                 content={scoreToggled ? radarTooltipContent : 'Your discipline score based on plan adherence across all trades. Higher is better.'}
                                 isDarkMode={true}
@@ -475,7 +520,7 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                             </Tooltip>
                         </div>
                         <div
-                            className="inline-flex rounded-[8px] border border-[#2a2a2a] bg-[#0a0a0a] p-1 shadow-[0_1px_0_rgba(255,255,255,0.03)]"
+                            className="inline-flex rounded-[7px] border border-[#2a2a2a] bg-[#000000] p-0.5 shadow-[0_1px_0_rgba(255,255,255,0.03)]"
                             role="tablist"
                             aria-label="Tilt score display mode"
                         >
@@ -483,7 +528,7 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                                 type="button"
                                 onClick={() => setScoreToggled(false)}
                                 aria-pressed={!scoreToggled}
-                                className={`rounded-[6px] px-4 py-1.5 text-[10px] font-semibold uppercase tracking-[0.22em] transition-all ${
+                                className={`rounded-[5px] px-2.5 py-1 text-[9px] font-semibold uppercase tracking-[0.14em] transition-all ${
                                     !scoreToggled
                                         ? 'bg-[#FF4F00] text-white shadow-sm'
                                         : 'text-[#94a3b8] hover:text-white'
@@ -495,7 +540,7 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                                 type="button"
                                 onClick={() => setScoreToggled(true)}
                                 aria-pressed={scoreToggled}
-                                className={`rounded-[6px] px-4 py-1.5 text-[10px] font-semibold uppercase tracking-[0.22em] transition-all ${
+                                className={`rounded-[5px] px-2.5 py-1 text-[9px] font-semibold uppercase tracking-[0.14em] transition-all ${
                                     scoreToggled
                                         ? 'bg-[#FF4F00] text-white shadow-sm'
                                         : 'text-[#94a3b8] hover:text-white'
@@ -554,10 +599,10 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                     </div>
                 </section>
 
-                <section className="flex min-h-[380px] flex-col rounded-[14px] border border-[#1f1f1f] bg-[#000000] p-[18px] shadow-[0_1px_2px_rgba(0,0,0,0.35)]">
+                <section className="flex h-[380px] max-h-[380px] min-h-[380px] flex-col overflow-hidden rounded-[14px] border-0 bg-[#0a0a0a] text-white p-[18px]">
                     <div className="mb-3.5 flex items-start justify-between gap-4">
                         <div className="flex items-center gap-2">
-                            <h2 className="text-[18px] font-bold text-white">Key Insights & Warnings</h2>
+                            <h2 className="text-[15px] font-semibold tracking-tight text-left text-white">Key Insights & Warnings</h2>
                             <Tooltip content="AI-generated breakdown of your cognitive strengths, warning patterns, and suggested improvements based on your trade psychology." isDarkMode={true} onInfoClick={() => handleOpenHelp('psychSlip')}>
                                 <HelpCircle size={14} className="opacity-40 cursor-help hover:opacity-100 text-white" />
                             </Tooltip>
@@ -568,6 +613,7 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                                     Last sync: {new Date(dailyPsychologyInsights.generatedAt).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
                                 </span>
                             ) : null}
+                            {sanitizedPsychologyContent || isRefreshingPsychologyInsights ? (
                             <button
                                 type="button"
                                 onClick={onRefreshPsychologyInsights}
@@ -578,36 +624,54 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                             >
                                 <RotateCcw size={14} className={isRefreshingPsychologyInsights ? 'animate-spin text-white' : 'transition-transform duration-200 group-hover:rotate-12'} />
                             </button>
+                            ) : null}
                         </div>
                     </div>
 
-                    {dailyPsychologyInsights?.content ? (
+                    {sanitizedPsychologyContent ? (
                         psychologyBriefSections.length > 0 ? (
-                            <div className="max-h-[280px] space-y-2 overflow-y-auto pr-1">
+                            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1 custom-scrollbar">
                                 {psychologyBriefSections.flatMap((section, sectionIndex) =>
                                     section.items.map((item, itemIndex) => {
                                         const tone = item.tone;
                                         const toneClasses = psychologyCardToneClasses[tone];
                                         const Icon = tone === 'warning' ? AlertTriangle : tone === 'action' ? CircleCheck : Lightbulb;
+                                        const itemKey = `${section.title}-${itemIndex}-${sectionIndex}`;
+                                        const isExpanded = !!expandedBriefItems[itemKey];
+                                        const isLong = (item.body?.length ?? 0) > 110;
 
                                         return (
                                             <article
-                                                key={`${section.title}-${itemIndex}-${sectionIndex}`}
-                                                className={`relative overflow-hidden rounded-[8px] border px-4 py-3.5 ${toneClasses.shell} shadow-[0_1px_0_rgba(255,255,255,0.03)]`}
+                                                key={itemKey}
+                                                className={`relative overflow-hidden rounded-[8px] border px-3 py-2.5 ${toneClasses.shell} shadow-[0_1px_0_rgba(255,255,255,0.03)]`}
                                             >
                                                 <div className={`absolute left-0 top-0 h-full w-[4px] ${toneClasses.stripe}`} />
                                                 <div className="flex items-start gap-2.5 pl-1">
                                                     <div className={`mt-0.5 shrink-0 ${toneClasses.icon}`}>
-                                                        <Icon size={16} strokeWidth={2.35} />
+                                                        <Icon size={15} strokeWidth={2.35} />
                                                     </div>
                                                     <div className="min-w-0 flex-1">
-                                                        <h3 className={`text-[14px] font-semibold leading-5 ${toneClasses.title}`}>
+                                                        <h3 className={`truncate text-[13px] font-semibold leading-5 ${toneClasses.title}`} title={item.title}>
                                                             {item.title}
                                                         </h3>
                                                         {item.body ? (
-                                                            <p className="mt-1 text-[12px] leading-5 text-white/82">
-                                                                {item.body}
-                                                            </p>
+                                                            <>
+                                                                <p
+                                                                    className={`mt-0.5 break-words text-[12px] leading-5 text-white/75 ${isExpanded ? '' : 'line-clamp-2'}`}
+                                                                    title={isExpanded ? undefined : item.body}
+                                                                >
+                                                                    {item.body}
+                                                                </p>
+                                                                {isLong ? (
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => toggleBriefItem(itemKey)}
+                                                                        className="mt-0.5 text-[11px] font-semibold text-sky-400/90 transition-colors hover:text-sky-300"
+                                                                    >
+                                                                        {isExpanded ? 'Show less' : 'Show more'}
+                                                                    </button>
+                                                                ) : null}
+                                                            </>
                                                         ) : null}
                                                     </div>
                                                 </div>
@@ -617,16 +681,21 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                                 )}
                             </div>
                         ) : (
-                            <div className="rounded-[14px] border border-[#1f1f1f] bg-[#080808] px-5 py-5">
-                                <pre className="whitespace-pre-wrap text-[15px] leading-7 text-white">
-                                    {dailyPsychologyInsights.content}
+                            <div className="min-h-0 flex-1 overflow-hidden rounded-[14px] border border-[#1f1f1f] bg-[#000000] px-5 py-4">
+                                <pre className="h-full overflow-y-auto whitespace-pre-wrap break-words text-[13px] leading-6 text-white/85 custom-scrollbar">
+                                    {sanitizedPsychologyContent}
                                 </pre>
                             </div>
                         )
                     ) : isRefreshingPsychologyInsights ? (
                         <PsychologyAnalyzeLoader />
                     ) : (
-                        <PsychologyAnalyzeEmptyState />
+                        <PsychologyAnalyzeEmptyState
+                            onAnalyze={onRefreshPsychologyInsights}
+                            isRefreshing={isRefreshingPsychologyInsights}
+                            disabled={!onRefreshPsychologyInsights || psychologyAnalyzeLimitReached}
+                            limitReached={psychologyAnalyzeLimitReached}
+                        />
                     )}
                 </section>
             </div>
@@ -641,36 +710,36 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
     const renderWidget = (id: string) => {
         switch (id) {
             case 'winRate': return (
-                <div className={`h-full p-6 rounded-[24px] border flex flex-col justify-between ${isDarkMode ? 'bg-[#000000] border-zinc-800' : 'bg-white border-slate-200 shadow-md'}`}>
+                <div className="h-full p-6 rounded-[24px] border-0 flex flex-col justify-between bg-[#0a0a0a] text-white">
                     <span className="text-[10px] font-bold uppercase tracking-widest opacity-40 flex items-center justify-between w-full">
-                        <span className="flex items-center gap-2"><Target size={14} className="text-indigo-500" /> Win Rate</span>
+                        <span>Win Rate</span>
                         <Tooltip content="The percentage of closed trades that resulted in a profit." isDarkMode={isDarkMode} onInfoClick={() => handleOpenHelp('winRate')}><HelpCircle size={12} className="cursor-help hover:opacity-100 text-[#FF4F00]" /></Tooltip>
                     </span>
                     <div className="text-2xl font-black">{Number(stats.winRate).toFixed(1)}%</div>
                 </div>
             );
             case 'profitFactor': return (
-                <div className={`h-full p-6 rounded-[24px] border flex flex-col justify-between ${isDarkMode ? 'bg-[#000000] border-zinc-800' : 'bg-white border-slate-200 shadow-md'}`}>
+                <div className="h-full p-6 rounded-[24px] border-0 flex flex-col justify-between bg-[#0a0a0a] text-white">
                     <span className="text-[10px] font-bold uppercase tracking-widest opacity-40 flex items-center justify-between w-full">
-                        <span className="flex items-center gap-2"><Gauge size={14} className="text-indigo-500" /> Profit Factor</span>
+                        <span>Profit Factor</span>
                         <Tooltip content="Gross Profit divided by Gross Loss. A value above 1.0 means the system is profitable." isDarkMode={isDarkMode} onInfoClick={() => handleOpenHelp('profitFactor')}><HelpCircle size={12} className="cursor-help hover:opacity-100 text-[#FF4F00]" /></Tooltip>
                     </span>
                     <div className="text-2xl font-black">{Number(stats.profitFactor).toFixed(1)}</div>
                 </div>
             );
             case 'grossProfit': return (
-                <div className={`h-full p-6 rounded-[24px] border flex flex-col justify-between ${isDarkMode ? 'bg-[#000000] border-zinc-800' : 'bg-white border-slate-200 shadow-md'}`}>
+                <div className="h-full p-6 rounded-[24px] border-0 flex flex-col justify-between bg-[#0a0a0a] text-white">
                     <span className="text-[10px] font-bold uppercase tracking-widest opacity-40 flex items-center justify-between w-full">
-                        <span className="flex items-center gap-2"><TrendingUp size={14} className="text-emerald-500" /> Gross Profit</span>
+                        <span>Gross Profit</span>
                         <Tooltip content="Total profit summed from all winning closed trades." isDarkMode={isDarkMode} onInfoClick={() => handleOpenHelp('grossProfit')}><HelpCircle size={12} className="cursor-help hover:opacity-100 text-[#FF4F00]" /></Tooltip>
                     </span>
                     <div className="text-2xl font-black text-emerald-500">+{currencySymbol}{stats.grossProfit.toLocaleString()}</div>
                 </div>
             );
             case 'grossLoss': return (
-                <div className={`h-full p-6 rounded-[24px] border flex flex-col justify-between ${isDarkMode ? 'bg-[#000000] border-zinc-800' : 'bg-white border-slate-200 shadow-md'}`}>
+                <div className="h-full p-6 rounded-[24px] border-0 flex flex-col justify-between bg-[#0a0a0a] text-white">
                     <span className="text-[10px] font-bold uppercase tracking-widest opacity-40 flex items-center justify-between w-full">
-                        <span className="flex items-center gap-2"><TrendingDown size={14} className="text-rose-500" /> Gross Loss</span>
+                        <span>Gross Loss</span>
                         <Tooltip content="Total loss summed from all losing closed trades." isDarkMode={isDarkMode} onInfoClick={() => handleOpenHelp('grossLoss')}><HelpCircle size={12} className="cursor-help hover:opacity-100 text-[#FF4F00]" /></Tooltip>
                     </span>
                     <div className="text-2xl font-black text-rose-500">-{currencySymbol}{stats.grossLoss.toLocaleString()}</div>
@@ -678,54 +747,19 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
             );
             case 'equityCurve': return <EquityCurveWidget trades={completedTrades} equityData={equityData} isDarkMode={isDarkMode} currencySymbol={currencySymbol} hideCurrentValue={normalizePlan(userProfile?.plan) !== 'FREE' && completedTrades.length === 0} onInfoClick={() => handleOpenHelp('equityCurve')} />;
             case 'drawdown': return <DrawdownOverTimeWidget trades={completedTrades} isDarkMode={isDarkMode} userProfile={userProfile} startingBalance={effectiveInitialBalance} onInfoClick={() => handleOpenHelp('drawdown')} />;
-            case 'streakMomentum': return <MomentumStreakWidget trades={completedTrades} isDarkMode={isDarkMode} onInfoClick={() => handleOpenHelp('momentumStreak')} />;
-            case 'symbolPerformance': return <SymbolPerformanceWidget trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('symbolPerformance')} />;
-            case 'largestWinLoss': return <LargestWinLossWidget trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('largestWinLoss')} />;
             case 'currencyStrength': return <CurrencyStrengthMeter isDarkMode={isDarkMode} trades={completedTrades} onInfoClick={() => handleOpenHelp('currencyStrength')} />;
-            case 'outcomeDist': return <OutcomeDistributionWidget trades={completedTrades} isDarkMode={isDarkMode} onInfoClick={() => handleOpenHelp('outcomeDistribution')} />;
-            case 'riskReward': return (
-                <div className={`h-full p-8 rounded-[32px] border ${isDarkMode ? 'bg-[#000000] border-zinc-800' : 'bg-white border-slate-200 shadow-md'}`}>
-                    <h3 className="font-bold text-lg mb-6 flex items-center justify-between">
-                        <span className="flex items-center gap-2"><Activity size={20} className="text-indigo-500" /> Risk/Reward</span>
-                        <Tooltip content="Compares average winning trade size vs average losing trade size. Higher is better." isDarkMode={isDarkMode} onInfoClick={() => handleOpenHelp('riskReward')}><HelpCircle size={14} className="opacity-40 cursor-help hover:opacity-100 text-[#FF4F00]" /></Tooltip>
-                    </h3>
-                    <div className="space-y-6"><div className="flex justify-between items-end"><span className="text-sm opacity-60">Avg Win</span><span className="text-xl font-black text-emerald-500">{currencySymbol}{Math.round(stats.avgWin).toLocaleString()}</span></div><div className="flex justify-between items-end"><span className="text-sm opacity-60">Avg Loss</span><span className="text-xl font-black text-rose-500">{currencySymbol}{Math.round(stats.avgLoss).toLocaleString()}</span></div></div>
-                </div>
-            );
             case 'tradeGrade': return <TradeGradeDistributionWidget trades={completedTrades} isDarkMode={isDarkMode} onInfoClick={() => handleOpenHelp('tradeGrade')} />;
-            case 'psychSlip': return <PsychologicalSlipWidget trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('psychSlip')} />;
-            case 'timeMatrix': return <TimeAnalysisMatrixWidget trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('timeAnalysis')} />;
             default: return null;
         }
     };
 
-    const getColSpan = (id: string) => {
-        switch (id) {
-            case 'equityCurve': return 'col-span-12 lg:col-span-8';
-            case 'drawdown': return 'col-span-12 lg:col-span-4';
-            case 'winRate': case 'profitFactor': case 'grossProfit': case 'grossLoss': return 'col-span-12 sm:col-span-6 lg:col-span-3';
-            case 'riskReward': case 'tradeGrade': return 'col-span-12 md:col-span-6 lg:col-span-4';
-            case 'psychSlip': case 'timeMatrix': return 'col-span-12';
-            default: return 'col-span-12 md:col-span-6 lg:col-span-4';
+    const [activeTab, setActiveTab] = useState<'overview' | 'trades' | 'psychology' | 'advanced' | 'comparison' | 'cash' | 'reports' | 'session'>(activeTabOverride ?? 'overview');
+    // Sync when Home top bar drives the tab externally (e.g. Overview/Trades/… at Home level)
+    useEffect(() => {
+        if (activeTabOverride && activeTabOverride !== activeTab) {
+            setActiveTab(activeTabOverride);
         }
-    };
-
-    const sensors = useSensors(
-        useSensor(PointerSensor, { activationConstraint: { distance: 8 } }),
-        useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
-    );
-
-    const handleDragEnd = (event: DragEndEvent) => {
-        const { active, over } = event;
-        if (!active || !over || active.id === over.id) return;
-        setAllWidgetsOrder((items) => {
-            const oldIndex = items.indexOf(String(active.id));
-            const newIndex = items.indexOf(String(over.id));
-            return arrayMove(items, oldIndex, newIndex);
-        });
-    };
-
-    const [activeTab, setActiveTab] = useState<'overview' | 'trades' | 'psychology' | 'advanced' | 'comparison' | 'cash' | 'reports' | 'session'>('overview');
+    }, [activeTabOverride]);
     const [isHelpDrawerOpen, setIsHelpDrawerOpen] = useState(false);
     const [helpWidgetId, setHelpWidgetId] = useState<string | null>(null);
 
@@ -754,18 +788,18 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                     </div>
                 ))}
                 <div className="min-h-[90px]">
-                    <div className={`h-full p-5 rounded-[20px] border flex flex-col justify-between ${isDarkMode ? 'bg-[#000000] border-zinc-800' : 'bg-white border-slate-200 shadow-md'}`}>
+                    <div className="h-full p-5 rounded-[20px] border-0 flex flex-col justify-between bg-[#0a0a0a] text-white">
                         <span className="text-[9px] font-bold uppercase tracking-widest opacity-40 flex items-center justify-between w-full">
-                            <span className="flex items-center gap-1.5"><TrendingUp size={12} className="text-emerald-500" /> Total P&L</span>
+                            <span>Total P&L</span>
                             <Tooltip content="Net realized profit or loss from all closed trades." isDarkMode={isDarkMode} onInfoClick={() => handleOpenHelp('netProfit')}><HelpCircle size={10} className="cursor-help hover:opacity-100 text-[#FF4F00]" /></Tooltip>
                         </span>
                         <div className="text-xl font-black text-emerald-500">{currencySymbol}{stats.netProfit.toLocaleString()}</div>
                     </div>
                 </div>
                 <div className="min-h-[90px]">
-                    <div className={`h-full p-5 rounded-[20px] border flex flex-col justify-between ${isDarkMode ? 'bg-[#000000] border-zinc-800' : 'bg-white border-slate-200 shadow-md'}`}>
+                    <div className="h-full p-5 rounded-[20px] border-0 flex flex-col justify-between bg-[#0a0a0a] text-white">
                         <span className="text-[9px] font-bold uppercase tracking-widest opacity-40 flex items-center justify-between w-full">
-                            <span className="flex items-center gap-1.5"><Activity size={12} className="text-indigo-500" /> Risk/Reward</span>
+                            <span>Risk/Reward</span>
                             <Tooltip content="Average winning trade amount divided by average losing trade amount." isDarkMode={isDarkMode} onInfoClick={() => handleOpenHelp('riskReward')}><HelpCircle size={10} className="cursor-help hover:opacity-100 text-[#FF4F00]" /></Tooltip>
                         </span>
                         <div className="text-xl font-black">{stats.avgWin > 0 && stats.avgLoss < 0 ? (Math.abs(stats.avgWin) / Math.abs(stats.avgLoss)).toFixed(2) : '0.00'}</div>
@@ -807,8 +841,9 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
             : 'bg-[#000000] text-zinc-200';
 
     return (
-        <div className={`w-full h-full overflow-y-auto custom-scrollbar p-4 sm:p-6 lg:p-10 pb-24 sm:pb-8 font-sans ${pageBackgroundClass}`}>
-            <header className="mb-8 flex flex-col gap-6">
+        <div className={`w-full h-full overflow-y-auto custom-scrollbar p-4 sm:p-6 lg:p-10 pb-nav font-sans ${pageBackgroundClass}`}>
+            {!hideTopChrome && (
+            <header className="mb-4 flex flex-col gap-4">
                 <div className="flex items-center justify-between">
                     <div>
                         <div className="flex items-center gap-2 mb-2">
@@ -821,21 +856,30 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                         </div>
                     </div>
                 </div>
-                <div className={`grid grid-cols-2 gap-1.5 p-1.5 rounded-xl border sm:grid-cols-4 md:grid-cols-8 ${pageIsLight ? 'bg-slate-100 border-slate-200' : 'bg-[#111] border-zinc-800'}`}>
-                    {tabDefinitions.map(tab => (
-                        <button
-                            key={tab.id}
-                            onClick={() => setActiveTab(tab.id as any)}
-                            className={`w-full justify-center px-3 py-2.5 rounded-lg text-xs font-bold uppercase tracking-widest whitespace-nowrap flex items-center gap-2 ${activeTab === tab.id 
-                                ? (pageIsLight ? 'bg-white text-black shadow-sm' : 'bg-[#FF4F00] text-white shadow-lg') 
-                                : (pageIsLight ? 'text-slate-500 hover:text-slate-700' : 'text-zinc-500 hover:text-zinc-300')}`}
-                        >
-                            <tab.icon size={14} />
-                            {tab.label}
-                        </button>
-                    ))}
-                </div>
             </header>
+            )}
+            {!hideTopChrome && (
+            <nav
+                role="tablist"
+                aria-label="Analytics sections"
+                className={`sticky top-0 z-20 -mx-4 sm:-mx-6 lg:-mx-10 px-4 sm:px-6 lg:px-10 py-2 flex overflow-x-auto no-scrollbar snap-x snap-mandatory gap-2 border-b backdrop-blur-xl overscroll-x-contain touch-pan-x scroll-smooth ${pageIsLight ? 'bg-white/90 border-slate-200' : 'bg-black/80 border-zinc-800'}`}
+            >
+                {tabDefinitions.map(tab => (
+                    <button
+                        key={tab.id}
+                        role="tab"
+                        aria-selected={activeTab === tab.id}
+                        onClick={() => setActiveTab(tab.id as any)}
+                        className={`shrink-0 snap-center justify-center px-4 py-2.5 rounded-lg text-xs font-bold uppercase tracking-widest whitespace-nowrap flex items-center gap-2 min-h-[44px] ${activeTab === tab.id
+                            ? (pageIsLight ? 'bg-white text-black shadow-sm' : 'bg-[#FF4F00] text-white shadow-lg')
+                            : (pageIsLight ? 'text-slate-500 hover:text-slate-700' : 'text-zinc-500 hover:text-zinc-300')}`}
+                    >
+                        <tab.icon size={14} />
+                        {tab.label}
+                    </button>
+                ))}
+            </nav>
+            )}
 
             {activeTab === 'overview' && renderOverviewLayout()}
             
@@ -858,21 +902,18 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                         <div className="min-h-[280px]">
                             <StrategyPerformancePieChart trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('strategyPerformance')} />
                         </div>
-                        <div className="min-h-[280px]">
+                        <div className="min-h-[280px] xl:col-span-2">
                             <TradingMistakesBarChartWidget trades={completedTrades} isDarkMode={isDarkMode} onInfoClick={() => handleOpenHelp('tradingMistakes')} />
                         </div>
-                    </div>
-                    <div className="w-full min-h-[320px]">
-                        <RevenueMatrixWidget trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('revenueMatrix')} />
                     </div>
                 </div>
             )}
 
             {activeTab === 'comparison' && (
-                <div className="space-y-8 pb-20">
-                    <div className="flex justify-between items-center">
-                        <div className="flex items-center gap-2">
-                            <h2 className="text-xl font-bold">Detailed Performance Report</h2>
+                <div className="space-y-8 pb-20 [zoom:0.88] origin-top">
+                    <div className="flex justify-between items-center gap-3">
+                        <div className="flex items-center gap-2 min-w-0">
+                            <h2 className="text-sm sm:text-base font-bold whitespace-nowrap truncate">Detailed Performance Report</h2>
                             <Tooltip content="A comprehensive breakdown of all key performance metrics, trading days, and drawdowns." isDarkMode={isDarkMode} onInfoClick={() => handleOpenHelp('detailedReport')}>
                                 <HelpCircle size={16} className="opacity-40 cursor-help hover:opacity-100" />
                             </Tooltip>
@@ -881,10 +922,10 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                             disabled
                             aria-disabled="true"
                             onClick={(e) => e.preventDefault()}
-                            className={`px-6 py-3 rounded-xl font-bold flex items-center gap-2 cursor-not-allowed opacity-50 ${isDarkMode ? 'bg-black text-white' : 'bg-black text-white'}`}
+                            className={`px-4 sm:px-6 py-3 rounded-xl font-bold flex items-center gap-2 shrink-0 cursor-not-allowed opacity-50 ${isDarkMode ? 'bg-black text-white' : 'bg-black text-white'}`}
                         >
                             <Printer size={18} />
-                            Generate PDF Report
+                            <span className="hidden min-[420px]:inline">Generate PDF Report</span>
                         </button>
                     </div>
 
@@ -931,10 +972,10 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                         onDailyActivityInfoClick={() => handleOpenHelp('dailyActivity')}
                     />
 
-                    <TimeAnalysisMatrixWidget 
-                        trades={completedTrades} 
-                        isDarkMode={isDarkMode} 
-                        currencySymbol={currencySymbol} 
+                    <TimeAnalysisMatrixWidget
+                        trades={completedTrades}
+                        isDarkMode={isDarkMode}
+                        currencySymbol={currencySymbol}
                         onInfoClick={() => handleOpenHelp('timeAnalysis')}
                     />
                 </div>

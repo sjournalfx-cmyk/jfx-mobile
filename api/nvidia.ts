@@ -71,15 +71,35 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return;
   }
 
+  // Bound the upstream call so a hung NVIDIA request returns a clear 504
+  // instead of hanging until Vercel kills the function (default 10s on
+  // Hobby) while the client keeps waiting for its own 90/120s timeout.
+  // Keep this just under maxDuration (see vercel.json) to always respond.
+  const UPSTREAM_TIMEOUT_MS = 55000;
+
   try {
-    const upstream = await fetch(NVIDIA_CHAT_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify(body),
-    });
+    const upstreamController = new AbortController();
+    const upstreamTimer = setTimeout(() => upstreamController.abort(), UPSTREAM_TIMEOUT_MS);
+    let upstream: Response;
+    try {
+      upstream = await fetch(NVIDIA_CHAT_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(body),
+        signal: upstreamController.signal,
+      });
+    } catch (error) {
+      if (upstreamController.signal.aborted) {
+        res.status(504).json({ error: `NVIDIA request timeout after ${UPSTREAM_TIMEOUT_MS / 1000}s. Please try again with a shorter prompt.` });
+        return;
+      }
+      throw error;
+    } finally {
+      clearTimeout(upstreamTimer);
+    }
 
     res.status(upstream.status);
     upstream.headers.forEach((value, key) => {

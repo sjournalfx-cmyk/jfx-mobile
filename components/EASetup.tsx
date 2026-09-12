@@ -1928,7 +1928,8 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
         setErrorMsg('');
         try {
             const { getAuthorizeUrl } = await import('../services/ctraderService');
-            window.location.href = getAuthorizeUrl();
+            const { openExternalUrl } = await import('../lib/capacitor');
+            await openExternalUrl(getAuthorizeUrl());
         } catch (e: any) {
             setErrorMsg(e.message || 'Failed to initiate cTrader connection');
             setAuthState('error');

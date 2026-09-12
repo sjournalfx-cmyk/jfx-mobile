@@ -5,10 +5,15 @@
 
 export const MOBILE_ROUTES = new Set<string>([
   'dashboard',
+  'home',
+  'backtest-lab',
   'history',     // Journal
   'journal',
   'log-trade',
+  'add-trade',
   'analytics',
+  'time-metrics',
+  'calendar',
   'notes',
   'ai-chat',
   'ea-setup',    // keep broker connect reachable; stub on mobile if desired later
@@ -19,7 +24,6 @@ export const MOBILE_ROUTES = new Set<string>([
 export const DESKTOP_ONLY_ROUTES = new Set<string>([
   'charts',        // <-- Market Grid / ChartGrid
   'market-grid',   // alias if router ever uses this id
-  'backtest-lab',
   'playbook',
   'rules',
   'goals',

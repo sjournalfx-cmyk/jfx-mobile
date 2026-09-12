@@ -37,9 +37,9 @@ const OpenPositions: React.FC<OpenPositionsProps> = ({ positions, isDarkMode, cu
 
     if (!positions || positions.length === 0) {
         return (
-            <div className={`h-full flex flex-col items-center justify-center p-8 text-center rounded-[32px] border-2 border-dashed transition-all ${isDarkMode ? 'border-zinc-800 bg-black/20' : 'border-zinc-200 bg-zinc-50/50'}`}>
-                <div className={`w-16 h-16 rounded-3xl flex items-center justify-center mb-6 animate-pulse ${isDarkMode ? 'bg-black text-zinc-500' : 'bg-zinc-100 text-zinc-400'}`}>
-                    <Activity size={32} strokeWidth={1.5} />
+            <div className="h-full flex flex-col items-center justify-center p-8 text-center rounded-[32px] border-0 bg-white/[0.06] text-white">
+                <div className="w-16 h-16 rounded-3xl flex items-center justify-center mb-6 bg-white/[0.06] text-zinc-500">
+                    <Activity size={28} />
                 </div>
                 <div className="space-y-2">
                     <h3 className={`text-sm font-black uppercase tracking-widest ${isDarkMode ? 'text-zinc-400' : 'text-zinc-600'}`}>No Active Positions</h3>
@@ -75,10 +75,7 @@ const OpenPositions: React.FC<OpenPositionsProps> = ({ positions, isDarkMode, cu
                     return (
                         <div
                             key={pos.ticket}
-                            className={`p-4 rounded-2xl border-2 transition-all ${isRefreshing ? 'data-refresh' : ''} ${isDarkMode
-                                ? 'bg-[#000000] border-[#27272a] hover:border-zinc-700'
-                                : 'bg-white border-slate-100 shadow-sm hover:shadow-md'
-                                }`}
+                            className={`p-4 rounded-2xl border-0 transition-all bg-white/[0.06] text-white ${isRefreshing ? 'data-refresh' : ''}`}
                         >
                             <div className="flex items-center justify-between mb-3">
                                 <div className="flex items-center gap-3">

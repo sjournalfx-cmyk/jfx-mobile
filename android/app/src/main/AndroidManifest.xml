@@ -22,6 +22,22 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
+            <!-- cTrader OAuth return: jfxjournal://ctrader-callback?code=... -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="jfxjournal" android:host="ctrader-callback" />
+            </intent-filter>
+
+            <!-- cTrader OAuth return via Custom Tab: site.jfxjournal.app://ctrader?code=... (302 from https://jfxjournal.site/api/ctrader/callback?state=jfx-native) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="site.jfxjournal.app" android:host="ctrader" />
+            </intent-filter>
+
         </activity>
 
         <provider

@@ -37,7 +37,7 @@ export const TradeFormStep3: React.FC<TradeFormStep3Props> = ({
 
     return (
         <div className="space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-500">
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
                 <div className="space-y-2">
                     <div className="flex items-center justify-between">
                         <label className="block text-[11px] font-bold uppercase tracking-widest text-zinc-500">Mindset/Psychology</label>
@@ -113,7 +113,7 @@ export const TradeFormStep3: React.FC<TradeFormStep3Props> = ({
                 />
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6 pt-2">
                 {(['before', 'after'] as const).map((type) => (
                     <div key={type} className="space-y-2">
                         <div className="flex items-center justify-between">

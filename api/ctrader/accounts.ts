@@ -1,5 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import WebSocket from 'ws';
+import { applyCorsHeaders } from '../_lib/cors.js';
 
 // Match the exchange route during the VITE_* → server-only variable migration.
 // New deployments should use CTRADER_*, but existing Vercel projects may only
@@ -130,6 +131,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // here so this Vercel Function can always initialize independently.
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  // Native app shell (https://localhost origin) needs an explicit ACAO echo.
+  applyCorsHeaders(res, req.headers);
 
   if (req.method === 'OPTIONS') {
     res.status(204).end();

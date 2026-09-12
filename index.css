@@ -41,7 +41,7 @@
   --spacing-section: 6rem;
 
   --color-obsidian: #000000;
-  --color-zinc-850: #1f1f22;
+  --color-zinc-850: #000000;
   --color-zinc-950: #000000;
 
   --grid-cols-15: repeat(15, minmax(0, 1fr));
@@ -111,12 +111,84 @@ body {
 .compact-scale button.px-8 { padding-left: 1.5rem !important; padding-right: 1.5rem !important; }
 .compact-scale button.py-4 { padding-top: 0.75rem !important; padding-bottom: 0.75rem !important; }
 
-/* Mobile native feel — safe-area + tap */
+/* ── Polished Mobile Design System — 60/30/10 + 8pt grid + tinted shadows ── */
+:root {
+  /* 60% neutral base, 30% zinc, 10% JFX accent */
+  --jfx-bg: #000000;
+  --jfx-surface: #000000;
+  --jfx-surface-2: #000000;
+  --jfx-border: rgba(39,39,42,0.9);
+  --jfx-border-soft: rgba(39,39,42,0.5);
+  --jfx-text: #ffffff;
+  --jfx-text-80: rgba(255,255,255,0.80);
+  --jfx-text-60: rgba(255,255,255,0.60);
+  --jfx-text-40: rgba(255,255,255,0.40);
+  --jfx-accent: #FF4F01;
+  --jfx-accent-soft: rgba(255,79,1,0.08);
+  --jfx-accent-border: rgba(255,79,1,0.18);
+  /* 8pt grid */
+  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px; --sp-6: 32px; --sp-7: 48px; --sp-8: 64px;
+  /* Tinted soft shadows — never pure gray on black */
+  --shadow-soft: 0 8px 24px rgba(0,0,0,0.45), 0 2px 8px rgba(0,0,0,0.35);
+  --shadow-card: 0 4px 16px rgba(0,0,0,0.40), 0 1px 4px rgba(0,0,0,0.30);
+  --shadow-accent: 0 8px 24px rgba(255,79,1,0.18), 0 2px 8px rgba(255,79,1,0.10);
+}
+
+/* Mobile native feel — safe-area + tap — 44pt minimum (research §4 Accessibility) */
 .safe-area-inset-bottom { padding-bottom: env(safe-area-inset-bottom); }
-.pb-nav { padding-bottom: calc(4.5rem + env(safe-area-inset-bottom)); }
+.pb-nav { padding-bottom: calc(5.25rem + env(safe-area-inset-bottom)); }
+.pb-nav-plus-fab { padding-bottom: calc(9rem + env(safe-area-inset-bottom)); }
 * { -webkit-tap-highlight-color: transparent; }
 button, a { touch-action: manipulation; }
-html { overscroll-behavior: contain; }
+button, [role="button"], a { min-height: 44px; }
+button.min-h-0, a.min-h-0 { min-height: 0; min-width: 0; }
+html { overscroll-behavior: contain; overscroll-behavior-y: contain; -webkit-text-size-adjust: 100%; }
+body { background: var(--jfx-bg); color: var(--jfx-text); font-family: 'Inter', system-ui, -apple-system, sans-serif; text-rendering: optimizeLegibility; -webkit-font-smoothing: antialiased; }
+/* Keep header/nav 60fps — promote to own layer */
+.jfx-nav-island, .jfx-thumb-zone, .jfx-fab, .jfx-card, .jfx-card-soft { will-change: transform; }
+/* Respect reduced motion (research: adaptive design) */
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; } }
+/* Horizontal scroll chips — hide scrollbar but keep scroll */
+.no-scrollbar { scrollbar-width: none; -ms-overflow-style: none; }
+.no-scrollbar::-webkit-scrollbar { display: none; }
+/* Shimmer skeleton — black-theme aware */
+@keyframes jfx-shimmer { 0% { background-position: -200% 0; } 100% { background-position: 200% 0; } }
+.jfx-skeleton { background: linear-gradient(90deg, rgba(39,39,42,0.9) 25%, rgba(63,63,70,0.6) 37%, rgba(39,39,42,0.9) 63%); background-size: 200% 100%; animation: jfx-shimmer 1.4s infinite linear; border-radius: 12px; }
+/* Focus ring — accessible on black */
+*:focus-visible { outline: 2px solid var(--jfx-accent); outline-offset: 2px; }
+
+/* Polished card — tinted shadow, 5% accent border on active */
+.jfx-card { background: #000000; border: 1px solid var(--jfx-border); border-radius: 16px; box-shadow: var(--shadow-card); }
+.jfx-card-soft { background: #000000; border: 1px solid var(--jfx-border-soft); border-radius: 20px; box-shadow: var(--shadow-soft); }
+.jfx-card-accent { border-color: var(--jfx-accent-border); background: linear-gradient(180deg, rgba(255,79,1,0.06) 0%, rgba(255,79,1,0) 100%), #000000; }
+
+/* Typography — max 4 sizes, 2 weights (700, 900), monospace for numbers */
+.jfx-label { font-size: 10px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--jfx-text-60); }
+.jfx-value-mono { font-family: 'JetBrains Mono', ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+.jfx-h1 { font-size: 22px; font-weight: 900; letter-spacing: -0.02em; line-height: 1.15; }
+.jfx-h2 { font-size: 15px; font-weight: 800; letter-spacing: -0.015em; line-height: 1.3; }
+.jfx-body { font-size: 13px; font-weight: 500; line-height: 1.5; color: var(--jfx-text-80); }
+.jfx-caption { font-size: 11px; font-weight: 700; color: var(--jfx-text-60); }
+
+/* Thumb zone — primary actions bottom 1/3, FAB */
+.jfx-thumb-zone { position: fixed; bottom: calc(5.25rem + env(safe-area-inset-bottom) + 16px); right: 16px; z-index: 45; }
+.jfx-fab { width: 56px; height: 56px; border-radius: 9999px; background: var(--jfx-accent); color: white; box-shadow: var(--shadow-accent), 0 0 0 1px rgba(255,255,255,0.08) inset; display:flex; align-items:center; justify-content:center; }
+.jfx-fab:active { transform: scale(0.96); }
+
+/* Bottom nav — rounded-2xl island, backdrop-blur, soft shadow */
+.jfx-nav-island { backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); box-shadow: 0 -8px 32px rgba(0,0,0,0.5), 0 -1px 0 rgba(255,255,255,0.06) inset; }
+
+/* Bottom sheet — slide up + backdrop fade */
+@keyframes sheet-up {
+  from { transform: translateY(100%); }
+  to { transform: translateY(0); }
+}
+.animate-sheet-up { animation: sheet-up 0.3s cubic-bezier(0.32, 0.72, 0, 1); }
+@keyframes sheet-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.animate-sheet-fade { animation: sheet-fade 0.2s ease-out; }
 
 /* Landing page marquee animation */
 @keyframes marquee {
@@ -640,4 +712,330 @@ canvas, svg {
 
 .animate-pulse-fast {
   animation: pulse-fast 1.2s infinite ease-in-out;
+}
+
+/* ── MOBILE SETTINGS REDESIGN ───────────────────────────────────────────
+   Finance-grade mobile UX: sticky nav owns the title, the desktop header
+   becomes a compact stat strip, sections ride a sticky chip rail, and the
+   primary Save action docks in the thumb zone above the island nav.
+   8pt grid · 60/30/10 · 44pt targets · 16px inputs (no iOS zoom). */
+.mobile-settings > div {
+  height: auto !important;
+  min-height: 0 !important;
+  overflow: visible !important;
+}
+.mobile-settings > div > div {
+  height: auto !important;
+  display: flex !important;
+  flex-direction: column !important;
+  padding: 0 12px 16px !important;
+  gap: 12px !important;
+}
+.mobile-settings .settings-content-scale {
+  zoom: 1 !important; /* desktop compacts to 0.78 — mobile stays readable */
+}
+
+/* Header card removed on mobile — nav bar owns the title, plan/sync/trades
+   already surface in the profile card, billing, and drawer. One less card. */
+.mobile-settings header {
+  display: none !important;
+}
+
+/* Desktop: full labels only */
+.tab-label-short { display: none; }
+
+/* Stack multi-col desktop grids — keep intentional 2/3-col tiles intact */
+.mobile-settings .grid[class*="lg:grid-cols"],
+.mobile-settings .grid[class*="md:grid-cols"],
+.mobile-settings .grid[class*="xl:grid-cols"] {
+  grid-template-columns: 1fr !important;
+}
+
+/* Section rail → minimal segmented control: one quiet bar, three equal
+   text-only segments, active segment filled orange. No float, no scroll. */
+.mobile-settings aside {
+  flex-direction: row !important;
+  overflow-x: visible !important;
+  margin: 0 !important;
+  padding: 4px !important;
+  gap: 4px !important;
+  position: static !important;
+  background: rgba(255, 255, 255, 0.06) !important;
+  border: none !important;
+  border-radius: 16px !important;
+  box-shadow: none !important;
+}
+.mobile-settings aside::-webkit-scrollbar { display: none; }
+.mobile-settings aside > div:first-child,  /* "Sections" label */
+.mobile-settings aside > div:last-child {  /* sign-out card (drawer owns logout) */
+  display: none;
+}
+.mobile-settings aside > button {
+  flex: 1 1 0 !important;
+  min-width: 0 !important;
+  align-items: center;
+  justify-content: center;
+  min-height: 0 !important;
+  padding: 9px 4px !important;
+  border-radius: 12px !important;
+  gap: 0 !important;
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+}
+/* Active segment keeps its orange fill */
+.mobile-settings aside > button[class*="bg-[#FF4F01]"] {
+  background: #FF4F01 !important;
+  box-shadow: 0 2px 10px rgba(255, 79, 1, 0.35) !important;
+}
+/* Text-only segments: icon tiles off */
+.mobile-settings aside > button > div:first-child {
+  display: none !important;
+}
+.mobile-settings aside > button > div:last-child > p:last-child {
+  display: none; /* chip shows label only */
+}
+.mobile-settings aside > button > div:last-child {
+  min-width: 0;
+  overflow: hidden;
+}
+.mobile-settings aside > button > div:last-child > p:first-child {
+  font-size: 12px !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Mobile chips use the short label */
+.mobile-settings aside .tab-label-full { display: none; }
+.mobile-settings aside .tab-label-short { display: inline; }
+.mobile-settings aside > button svg {
+  width: 14px !important;
+  height: 14px !important;
+  flex-shrink: 0;
+}
+
+/* Mobile: the floating action button above the island nav owns Save —
+   hide the inline bottom button. */
+.mobile-settings .settings-save-btn { display: none !important; }
+
+/* Content sits directly on black — no card-in-card */
+.mobile-settings main {
+  overflow: visible !important;
+  min-height: 0 !important;
+  padding: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+/* Section title block: one clear headline per screen */
+.mobile-settings main h2 {
+  font-size: 19px !important;
+  line-height: 1.25 !important;
+}
+/* Cards → home-widget surface: flat #0a0a0a, no borderlines */
+.mobile-settings section {
+  background: #0a0a0a !important;
+  border: none !important;
+  border-radius: 16px !important;
+  padding: 8px !important;
+  box-shadow: none !important;
+}
+/* Lower card height: compress vertical rhythm inside sections */
+.mobile-settings main .space-y-5 > :not([hidden]) ~ :not([hidden]),
+.mobile-settings main .space-y-4 > :not([hidden]) ~ :not([hidden]),
+.mobile-settings section .space-y-4 > :not([hidden]) ~ :not([hidden]) {
+  margin-top: 8px !important;
+}
+.mobile-settings section .mb-5 {
+  margin-bottom: 8px !important;
+}
+.mobile-settings section .mb-4 {
+  margin-bottom: 8px !important;
+}
+.mobile-settings section .mb-3\.5 {
+  margin-bottom: 8px !important;
+}
+.mobile-settings section .mb-2\.5 {
+  margin-bottom: 6px !important;
+}
+/* Persona avatar: 64px → 40px */
+.mobile-settings section div.h-16.w-16 {
+  height: 40px !important;
+  width: 40px !important;
+  border-radius: 12px !important;
+}
+/* Section title block: redundant on mobile (chips + card titles carry it) */
+.mobile-settings main > div > div:first-child {
+  display: none !important;
+}
+/* Plan rows + usage tiles: tighter */
+.mobile-settings section div.rounded-2xl {
+  padding: 8px !important;
+}
+/* All pills → square */
+.mobile-settings section .rounded-full {
+  border-radius: 6px !important;
+}
+/* Feature tags: no borderlines, flat whisper surface */
+.mobile-settings section div.rounded-2xl span.rounded-full {
+  border: none !important;
+  background: rgba(255, 255, 255, 0.05) !important;
+}
+/* Price + SWITCH/ACTIVE cluster docks bottom-right of each plan card */
+.mobile-settings section div.rounded-2xl > div > div:last-child {
+  align-self: flex-end;
+  margin-left: auto;
+}
+/* SWITCH / ACTIVE buttons: compact */
+.mobile-settings section div.rounded-2xl button {
+  min-height: 0 !important;
+  min-width: 0 !important;
+  padding: 6px 12px !important;
+  font-size: 10px !important;
+  border-radius: 6px !important;
+}
+.mobile-settings section div.rounded-xl[class*="min-w-"] {
+  padding: 6px 8px !important;
+}
+/* Active plan keeps its meaningful orange outline (selection state) */
+.mobile-settings section div[class*="border-[#FF4F01]"] {
+  border: 1px solid #FF4F01 !important;
+  background: #0a0a0a !important;
+}
+/* Icon wells → minimal bare glyphs (avatar imagery + active-plan dot untouched) */
+.mobile-settings section div.rounded-xl[class*="p-2"]:not([class*="min-w-"]):not([class*="rounded-\[20px\]"]),
+.mobile-settings section div.rounded-lg[class*="p-2"]:not([class*="bg-[#FF4F01]"]) {
+  background: transparent !important;
+  border: none !important;
+  padding: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  color: #a1a1aa !important;
+}
+/* Usage mini-tiles: borderless, whisper of separation on the flat surface */
+.mobile-settings section div.rounded-xl[class*="min-w-"] {
+  background: rgba(255, 255, 255, 0.03) !important;
+  border: none !important;
+}
+
+/* Inputs: 16px kills iOS auto-zoom, 48px hits the 44pt target */
+.mobile-settings input,
+.mobile-settings textarea {
+  min-height: 48px !important;
+  font-size: 16px !important;
+  border-radius: 14px !important;
+}
+/* Persona form card: aggressive compaction to match the avatar card height */
+.mobile-settings section input {
+  min-height: 30px !important;
+  padding-top: 2px !important;
+  padding-bottom: 2px !important;
+  border-radius: 10px !important;
+}
+.mobile-settings section label {
+  font-size: 8px !important;
+  margin-bottom: 2px !important;
+}
+.mobile-settings section .space-y-4 > :not([hidden]) ~ :not([hidden]) {
+  margin-top: 4px !important;
+}
+/* Trading Style + Experience Level side by side, compact like inputs */
+.mobile-settings section .grid.grid-cols-1[class*="sm:grid-cols-2"] {
+  grid-template-columns: 1fr 1fr !important;
+}
+.mobile-settings section .grid.grid-cols-1[class*="sm:grid-cols-2"] button {
+  min-height: 30px !important;
+  padding-top: 2px !important;
+  padding-bottom: 2px !important;
+  font-size: 13px !important;
+}
+/* Profile tab: persona + avatar library merge into ONE minimal card.
+   Scoped via :has() on the persona avatar box — desktop untouched. */
+.mobile-settings main div.grid:has(> section div.h-16.w-16) {
+  gap: 0 !important;
+}
+.mobile-settings main div.grid:has(> section div.h-16.w-16) > section:first-child {
+  border-radius: 16px 16px 0 0 !important;
+  padding-bottom: 4px !important;
+}
+.mobile-settings main div.grid:has(> section div.h-16.w-16) > section:last-child {
+  border-radius: 0 0 16px 16px !important;
+  padding-top: 4px !important;
+}
+/* Drop read-only rows (email, timezone) — display-only, nothing to edit */
+.mobile-settings main div.grid:has(> section div.h-16.w-16) .space-y-4 > div:has(input:read-only) {
+  display: none !important;
+}
+/* Drop redundant eyebrows ("Current Persona", "Avatar Library") — titles carry it */
+.mobile-settings main div.grid:has(> section div.h-16.w-16) p[class*="tracking-[0.22em]"] {
+  display: none !important;
+}
+/* Persona identity row: smaller avatar + name */
+.mobile-settings section div.h-16.w-16 {
+  height: 30px !important;
+  width: 30px !important;
+  border-radius: 10px !important;
+}
+.mobile-settings section h3 {
+  font-size: 15px !important;
+}
+
+/* Security sign-out: full-width, thumb-reachable */
+.mobile-settings button.bg-rose-500 {
+  width: 100%;
+  min-height: 52px;
+  border-radius: 16px;
+}
+
+/* Save bar → sticky thumb-zone dock above the island nav */
+.mobile-settings main > div > div.border-t {
+  position: sticky;
+  bottom: calc(5.25rem + env(safe-area-inset-bottom) + 12px);
+  z-index: 20;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  background: rgba(0, 0, 0, 0.9) !important;
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(255, 255, 255, 0.1) !important;
+  border-radius: 16px;
+  padding: 10px !important;
+  margin-top: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.mobile-settings main > div > div.border-t > div:first-child {
+  min-height: 0; /* success slot collapses when empty */
+}
+.mobile-settings main > div > div.border-t > div:first-child:empty {
+  display: none;
+}
+.mobile-settings main > div > div.border-t > button {
+  width: 100%;
+  min-height: 48px;
+  border-radius: 14px;
+  font-size: 14px;
+  box-shadow: 0 8px 24px rgba(255, 79, 1, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.15);
+}
+
+/* Mobile: the sticky save-bar dock is obsolete (FAB owns Save) — without its
+   button it renders as an empty bordered rectangle, so hide the whole dock. */
+.mobile-settings main > div > div.border-t { display: none !important; }
+
+/* ── PURE BLACK ENFORCEMENT — every page + every card = #000000 ── */
+html, body, #root {
+  background: #000000 !important;
+  background-color: #000000 !important;
+}
+.compact-scale,
+.compact-scale body {
+  background: #000000 !important;
+  background-color: #000000 !important;
+}
+/* Force all common surfaces to pure black — overrides any lingering zinc/slate/white cards */
+.jfx-card, .jfx-card-soft, .jfx-card-accent,
+.glass, .glass-card, .glass-panel {
+  background: #000000;
+  background-color: #000000;
 }

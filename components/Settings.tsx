@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useEffect, useState, useMemo, useRef } from 'react';
 import {
   User,
   Globe,
@@ -6,7 +6,6 @@ import {
   Save,
   Trash2,
   CreditCard,
-  Lock,
   Mail,
   CheckCircle2,
   Copy,
@@ -26,7 +25,7 @@ import {
   Clock,
   Code2,
 } from 'lucide-react';
-import { UserProfile, EASession } from '../types';
+import { UserProfile, EASession, Portfolio } from '../types';
 import { APP_CONSTANTS, normalizePlan } from '../lib/constants';
 import { Select } from './Select';
 import { normalizeThemePreference } from '../lib/theme';
@@ -74,19 +73,35 @@ interface SettingsProps {
   tradesCount?: number;
   onDeduplicate?: () => Promise<void>;
   initialTab?: SettingsTab;
+  /** Tabs hidden from the section nav (e.g. mobile hides Appearance, Developer Tools, Help). */
+  hiddenTabs?: SettingsTab[];
+  /** Mobile: increment to trigger handleSave from the floating save button. Desktop never passes this. */
+  saveSignal?: number;
+  /** Mobile: notified whenever the effective settings tab changes (to hide the save FAB on tabs with nothing to save). */
+  onSettingsTabChange?: (tab: SettingsTab) => void;
   migrationVersion?: string;
   eaSession?: EASession | null;
+  portfolios?: Portfolio[];
+  activePortfolioId?: string | null;
+  defaultPortfolioId?: string | null;
+  canAddPortfolio?: boolean;
+  tradeCounts?: Record<string, number>;
+  onSelectPortfolioId?: (id: string) => void;
+  onAddPortfolio?: (input: { name: string; description?: string; purpose?: Portfolio['purpose']; source?: Portfolio['source']; startingBalance?: number; currency?: string }) => Promise<Portfolio>;
+  onRemovePortfolio?: (id: string) => Promise<void>;
 }
 
-const tabs: Array<{ id: SettingsTab; label: string; icon: React.ElementType; desc: string }> = [
-  { id: 'profile', label: 'Trading Persona', icon: User, desc: 'Identity and style' },
-  { id: 'account', label: 'Account Config', icon: Briefcase, desc: 'Sync and balance' },
-  { id: 'appearance', label: 'Appearance', icon: Palette, desc: 'Theme and motion' },
-  { id: 'billing', label: 'Plan & Billing', icon: CreditCard, desc: 'Usage and plan' },
-  { id: 'security', label: 'Security', icon: Shield, desc: 'Access and session' },
-  { id: 'developer-tools', label: 'Developer Tools', icon: Code2, desc: 'API keys and integrations' },
-  { id: 'help', label: 'Help & Feedback', icon: HelpCircle, desc: 'Docs and support' },
+const tabs: Array<{ id: SettingsTab; label: string; shortLabel: string; icon: React.ElementType; desc: string }> = [
+  { id: 'profile', label: 'Trading Persona', shortLabel: 'Profile', icon: User, desc: 'Identity and style' },
+  { id: 'account', label: 'Account Config', shortLabel: 'Account', icon: Briefcase, desc: 'Sync and balance' },
+  { id: 'appearance', label: 'Appearance', shortLabel: 'Looks', icon: Palette, desc: 'Theme and motion' },
+  { id: 'billing', label: 'Plan & Billing', shortLabel: 'Billing', icon: CreditCard, desc: 'Usage and plan' },
+  { id: 'security', label: 'Security', shortLabel: 'Security', icon: Shield, desc: 'Access and session' },
+  { id: 'developer-tools', label: 'Developer Tools', shortLabel: 'Dev Tools', icon: Code2, desc: 'API keys and integrations' },
+  { id: 'help', label: 'Help & Feedback', shortLabel: 'Help', icon: HelpCircle, desc: 'Docs and support' },
 ];
+
+import { PortfolioSwitcher } from './PortfolioSwitcher';
 
 const profileOptions = {
   tradingStyle: ['Scalper', 'Day Trader', 'Swing Trader', 'Investor'],
@@ -119,9 +134,22 @@ const Settings: React.FC<SettingsProps> = ({
   tradesCount = 0,
   onDeduplicate,
   initialTab = 'profile',
+  hiddenTabs = [],
+  saveSignal = 0,
+  onSettingsTabChange,
   eaSession,
+  portfolios = [],
+  activePortfolioId = null,
+  defaultPortfolioId = null,
+  canAddPortfolio = true,
+  tradeCounts,
+  onSelectPortfolioId,
+  onAddPortfolio,
+  onRemovePortfolio,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const visibleTabs = tabs.filter((t) => !hiddenTabs.includes(t.id));
+  const effectiveTab = hiddenTabs.includes(activeTab) ? (visibleTabs[0]?.id ?? 'profile') : activeTab;
   const [formData, setFormData] = useState<UserProfile>({ ...userProfile, plan: normalizePlan(userProfile.plan) });
 
   const currentPlan = normalizePlan(formData.plan);
@@ -149,7 +177,8 @@ const Settings: React.FC<SettingsProps> = ({
 
 
   useEffect(() => {
-    setActiveTab(initialTab);
+    setActiveTab(hiddenTabs.includes(initialTab) ? (visibleTabs[0]?.id ?? 'profile') : initialTab);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialTab]);
 
   useEffect(() => {
@@ -182,6 +211,22 @@ const Settings: React.FC<SettingsProps> = ({
       setIsSaving(false);
     }
   };
+
+  // Mobile floating save button: each saveSignal bump triggers a save
+  // (security tab owns its own actions, so it opts out).
+  const seenSaveSignal = useRef(saveSignal);
+  useEffect(() => {
+    if (seenSaveSignal.current === saveSignal) return;
+    seenSaveSignal.current = saveSignal;
+    if (effectiveTab === 'security') return;
+    void handleSave();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [saveSignal]);
+
+  // Mobile: report tab switches so the FAB can hide where nothing saves.
+  useEffect(() => {
+    onSettingsTabChange?.(effectiveTab);
+  }, [effectiveTab]);
 
   const handleCopyKey = async () => {
     if (!formData.syncKey) return;
@@ -236,7 +281,7 @@ const Settings: React.FC<SettingsProps> = ({
 
   const compactLabelClass = 'text-[10px] font-black uppercase tracking-[0.2em] opacity-50 block mb-1.5';
 
-  const currentTab = tabs.find((tab) => tab.id === activeTab) ?? tabs[0];
+  const currentTab = tabs.find((tab) => tab.id === effectiveTab) ?? visibleTabs[0] ?? tabs[0];
 
   const renderPlanProgress = (value: number, limit: number) => (
     <div className={`h-1.5 w-full rounded-full overflow-hidden ${isDarkMode ? 'bg-white/[0.08]' : 'bg-slate-200'}`}>
@@ -304,9 +349,9 @@ const Settings: React.FC<SettingsProps> = ({
               <p className="text-[10px] font-black uppercase tracking-[0.28em] opacity-40">Sections</p>
             </div>
 
-            {tabs.map((tab) => {
+            {visibleTabs.map((tab) => {
               const Icon = tab.icon;
-              const active = activeTab === tab.id;
+              const active = effectiveTab === tab.id;
 
               return (
                 <button
@@ -324,7 +369,10 @@ const Settings: React.FC<SettingsProps> = ({
                     <Icon size={16} />
                   </div>
                   <div className="min-w-0 flex-1">
-                    <p className="text-[13px] font-bold">{tab.label}</p>
+                    <p className="text-[13px] font-bold">
+                      <span className="tab-label-full">{tab.label}</span>
+                      <span className="tab-label-short">{tab.shortLabel}</span>
+                    </p>
                     <p className={`text-[10px] ${active ? 'text-white/75' : 'opacity-45'}`}>{tab.desc}</p>
                   </div>
                 </button>
@@ -363,7 +411,7 @@ const Settings: React.FC<SettingsProps> = ({
                   <p className="text-[10px] font-black uppercase tracking-[0.28em] text-[#FF4F01]">{currentTab.label}</p>
                   <h2 className="mt-1 text-xl font-black tracking-tight">{currentTab.label}</h2>
                 </div>
-                {activeTab === 'help' ? (
+                {effectiveTab === 'help' ? (
                   <a
                     href="https://t.me/+w_KvKM5HESYyMTdk"
                     target="_blank"
@@ -389,7 +437,7 @@ const Settings: React.FC<SettingsProps> = ({
               </div>
             </div>
 
-            {activeTab === 'profile' && (
+            {effectiveTab === 'profile' && (
               <div className="grid gap-5 xl:grid-cols-[340px_minmax(0,1fr)]">
                 <section className={`rounded-3xl border p-5 ${isDarkMode ? 'border-white/[0.08] bg-black/20' : 'border-slate-200 bg-slate-50'}`}>
                   <div className="mb-5 flex items-center gap-3.5">
@@ -519,8 +567,24 @@ const Settings: React.FC<SettingsProps> = ({
               </div>
             )}
 
-            {activeTab === 'account' && (
+            {effectiveTab === 'account' && (
               <div className="space-y-5">
+                <section className={`rounded-3xl border p-5 ${isDarkMode ? 'border-white/[0.08] bg-black/20' : 'border-slate-200 bg-slate-50'}`}>
+                  <h3 className={`text-sm font-black uppercase tracking-widest mb-1 ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>Portfolios</h3>
+                  <p className={`text-xs mb-4 ${isDarkMode ? 'text-zinc-400' : 'text-slate-500'}`}>Each portfolio keeps its own journal, connection and stats. Imports and new trades land in the active one.</p>
+                  <PortfolioSwitcher
+                    portfolios={portfolios}
+                    activeId={activePortfolioId}
+                    defaultId={defaultPortfolioId}
+                    canAdd={canAddPortfolio}
+                    isDarkMode={isDarkMode}
+                    variant="settings"
+                    tradeCounts={tradeCounts}
+                    onSelect={(id) => onSelectPortfolioId?.(id)}
+                    onAdd={onAddPortfolio || (async () => { throw new Error('Portfolios unavailable right now.'); })}
+                    onRemove={onRemovePortfolio || (async () => { throw new Error('Portfolios unavailable right now.'); })}
+                  />
+                </section>
                 <section className={`rounded-3xl border p-5 ${isDarkMode ? 'border-white/[0.08] bg-black/20' : 'border-slate-200 bg-slate-50'}`}>
                   <div className="grid gap-4 md:grid-cols-2">
                     <div>
@@ -740,7 +804,7 @@ const Settings: React.FC<SettingsProps> = ({
               </div>
             )}
 
-            {activeTab === 'appearance' && (
+            {effectiveTab === 'appearance' && (
               <div className="space-y-4">
                 <section className={`rounded-3xl border p-4 ${isDarkMode ? 'border-white/[0.08] bg-black/20' : 'border-slate-200 bg-slate-50'}`}>
                   <div className="flex items-start justify-between gap-4">
@@ -836,7 +900,7 @@ const Settings: React.FC<SettingsProps> = ({
               </div>
             )}
 
-            {activeTab === 'billing' && (
+            {effectiveTab === 'billing' && (
               <div className="space-y-4">
                 <section className="rounded-3xl border border-[#FF4F01]/25 bg-[#FF4F01]/6 p-4">
                   <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
@@ -956,49 +1020,17 @@ const Settings: React.FC<SettingsProps> = ({
               </div>
             )}
 
-            {activeTab === 'security' && (
-              <div className="space-y-5">
-                <section className={`rounded-3xl border p-5 ${isDarkMode ? 'border-white/[0.08] bg-black/20' : 'border-slate-200 bg-slate-50'}`}>
-                  <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-                    <div className="flex items-start gap-3.5">
-                      <div className="rounded-xl bg-amber-500/10 p-2.5 text-amber-500">
-                        <Lock size={18} />
-                      </div>
-                      <div>
-                        <p className="text-sm font-bold">Two-factor authentication</p>
-                        <p className="mt-1 text-sm opacity-60">Account-level protection is handled through your login provider.</p>
-                      </div>
-                    </div>
-                    <div className="rounded-full border px-2.5 py-0.5 text-[9px] font-black uppercase tracking-[0.18em] opacity-60">
-                      Enabled
-                    </div>
-                  </div>
-                </section>
-
-                <section className={`rounded-xl border p-3.5 ${isDarkMode ? 'border-white/[0.08] bg-black' : 'border-slate-200 bg-white'}`}>
-                  <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-                    <div>
-                      <p className="text-sm font-bold">Session control</p>
-                      <p className="mt-1 text-sm opacity-60">Use sign out to end this device session immediately.</p>
-                    </div>
-                    <button
-                      onClick={onLogout}
-                      className="rounded-xl bg-rose-500 px-4 py-2.5 text-sm font-bold text-white transition-colors hover:bg-rose-400"
-                    >
-                      Sign Out Now
-                    </button>
-                  </div>
-                </section>
-              </div>
+            {effectiveTab === 'security' && (
+              <div className="space-y-5" />
             )}
 
-            {activeTab === 'developer-tools' && (
+            {effectiveTab === 'developer-tools' && (
               <div className="settings-developer-tools space-y-5">
                 <ApiKeysPanel isDarkMode={isDarkMode} />
               </div>
             )}
 
-            {activeTab === 'help' && (
+            {effectiveTab === 'help' && (
               <div className="space-y-4">
                 <section className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
                   {supportLinks.map((item) => {
@@ -1204,6 +1236,7 @@ const Settings: React.FC<SettingsProps> = ({
               </div>
             )}
 
+            {effectiveTab !== 'security' && (
             <div className={`mt-6 flex flex-col gap-4 border-t pt-5 md:flex-row md:items-center md:justify-between ${isDarkMode ? 'border-white/[0.08]' : 'border-slate-200'}`}>
               <div className="min-h-[24px]">
                 {saveMessage && (
@@ -1216,12 +1249,13 @@ const Settings: React.FC<SettingsProps> = ({
               <button
                 onClick={handleSave}
                 disabled={isSaving}
-                className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#FF4F01] px-5 py-3 text-sm font-black text-white transition-all hover:scale-[1.01] disabled:cursor-not-allowed disabled:opacity-60"
+                className="settings-save-btn inline-flex items-center justify-center gap-2 rounded-xl bg-[#FF4F01] px-5 py-3 text-sm font-black text-white transition-all hover:scale-[1.01] disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {isSaving ? 'Saving...' : 'Save Settings'}
                 <Save size={15} />
               </button>
             </div>
+            )}
             </div>
           </main>
         </div>

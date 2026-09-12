@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Calendar, Clock, Target, Hash, Image as ImageIcon, Save, ChevronRight, ChevronLeft, TrendingUp, TrendingDown, Layout, Type, CheckCircle2, XCircle, MinusCircle, Upload, FileText, ArrowRight, Brain, AlertTriangle, ShieldCheck, Check, ChevronDown, X, Star, Eye, Trash2, Square, Lock } from 'lucide-react';
+import { Calendar, Clock, Target, Hash, Image as ImageIcon, Save, ChevronRight, ChevronLeft, TrendingUp, TrendingDown, Layout, Type, CheckCircle2, XCircle, MinusCircle, Upload, ArrowRight, Brain, AlertTriangle, ShieldCheck, Check, ChevronDown, X, Star, Eye, Trash2, Square, Lock, Layers } from 'lucide-react';
 import { Trade, AssetType, UserProfile } from '../types';
 import { useLocalStorage } from '../hooks/useLocalStorage';
 import { getSASTDateTime } from '../lib/timeUtils';
@@ -30,6 +30,7 @@ interface LogTradeProps {
     userProfile?: UserProfile | null;
     trades: Trade[];
     isReadOnly?: boolean;
+    portfolioName?: string;
 }
 
 const STEPS = [
@@ -39,7 +40,7 @@ const STEPS = [
 ];
 
 const StepIndicator = ({ current, total, isDarkMode }: { current: number, total: number, isDarkMode: boolean }) => (
-    <div className="flex items-center gap-3 mb-10">
+    <div className="flex items-center gap-2 md:gap-3 mb-10 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-1">
         {Array.from({ length: total }).map((_, i) => {
             const isActive = i + 1 === current;
             const isCompleted = i + 1 < current;
@@ -76,7 +77,7 @@ const StepIndicator = ({ current, total, isDarkMode }: { current: number, total:
     </div>
 );
 
-const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, initialTrade, onCancel, currencySymbol, userProfile, trades, isReadOnly = false }) => {
+const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, initialTrade, onCancel, currencySymbol, userProfile, trades, isReadOnly = false, portfolioName }) => {
     const [step, setStep] = useState(1);
     const [isSaving, setIsSaving] = useState(false);
     const { addToast } = useToast();
@@ -302,22 +303,36 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
 
     return (
         <div className={cn("w-full h-full overflow-hidden flex flex-col font-sans", isDarkMode ? 'bg-[#000000] text-zinc-200' : 'bg-[#F8FAFC] text-slate-900')}>
-            <div className={cn("h-18 shrink-0 flex items-center justify-between px-8 py-4 z-20 relative", isDarkMode ? 'bg-[#000000]' : 'bg-white')}>
-                <div className={cn("absolute bottom-0 left-8 right-8 h-px", isDarkMode ? "bg-[#27272a]" : "bg-slate-200")} />
-                <div className="flex items-center gap-4">
-                    <div className={cn("p-2 rounded-lg", isDarkMode ? 'bg-violet-500/10 text-violet-400' : 'bg-violet-50 text-violet-600')}>
-                        <FileText size={20} />
-                    </div>
-                    <div>
-                        <h1 className="text-lg font-bold tracking-tight leading-none">{initialTrade?.id ? 'Edit Trade Entry' : 'Log New Trade'}</h1>
-                        <p className="text-xs text-zinc-500 font-medium mt-1">{initialTrade?.id ? `ID: ${initialTrade.id}` : `Entry #${Date.now().toString().slice(-4)}`}</p>
-                    </div>
+            <div className={cn("h-[60px] sm:h-[72px] shrink-0 flex items-center gap-2 px-3 sm:px-8 py-2 sm:py-4 z-20 relative", isDarkMode ? 'bg-[#000000]' : 'bg-white')}>
+                <div className={cn("absolute bottom-0 left-3 sm:left-8 right-3 sm:right-8 h-px", isDarkMode ? "bg-zinc-800/80" : "bg-slate-200")} />
+                <div className="shrink-0 min-w-[56px] flex items-center md:hidden">
+                    {step === 1 ? (
+                        onCancel ? (
+                            <button onClick={onCancel} aria-label="Cancel" className="flex items-center gap-1 min-h-[44px] px-2 -ml-2 rounded-xl text-[13px] font-bold text-zinc-400 active:scale-95 transition-all touch-manipulation">
+                                <X size={16} strokeWidth={2.5} /> Cancel
+                            </button>
+                        ) : <div className="w-[72px]" />
+                    ) : (
+                        <button onClick={prevStep} aria-label="Back" className="flex items-center gap-1 min-h-[44px] px-2 -ml-2 rounded-xl text-[13px] font-bold text-zinc-400 active:scale-95 transition-all touch-manipulation">
+                            <ChevronLeft size={16} strokeWidth={2.5} /> Back
+                        </button>
+                    )}
                 </div>
-                <div className="flex items-center gap-3">
-                    {initialTrade && onCancel && <Button variant="destructive" size="sm" onClick={onCancel} leftIcon={<X size={14} />}>Cancel</Button>}
+                <div className="hidden md:block md:w-[220px] shrink-0" aria-hidden />
+                <div className="flex-1 min-w-0 text-center px-1 sm:px-4">
+                    <h1 className="text-[14px] sm:text-lg font-bold tracking-tight leading-tight truncate">{initialTrade?.id ? 'Edit Trade Entry' : 'Log New Trade'}</h1>
+                    {!initialTrade?.id && portfolioName && (
+                        <span className="mt-1 inline-flex items-center justify-center gap-1 rounded-full bg-[#FF4F01]/10 border border-[#FF4F01]/30 px-2 py-0.5 text-[10px] font-black uppercase tracking-widest text-[#FF4F01] max-w-full truncate">
+                            <Layers size={10} className="shrink-0" /> <span className="truncate">{portfolioName}</span>
+                        </span>
+                    )}
+                    <p className="text-[10px] sm:text-xs text-zinc-500 font-medium mt-0.5 truncate font-mono">{initialTrade?.id ? `#${initialTrade.id.slice(0, 8)}` : `Entry #${Date.now().toString().slice(-4)}`}</p>
+                </div>
+                <div className="shrink-0 flex items-center gap-2 sm:gap-3">
+                    {initialTrade && onCancel && <Button variant="destructive" size="sm" onClick={onCancel} leftIcon={<X size={14} />} className="hidden md:inline-flex">Cancel</Button>}
                     <Button variant="secondary" size="sm" disabled={isRestricted || isReadOnly} onClick={() => !isReadOnly && importTradesInputRef.current?.click()} leftIcon={isRestricted || isReadOnly ? <Lock size={14} /> : <Upload size={14} />} className="hidden sm:flex">Import</Button>
                     <input type="file" ref={importTradesInputRef} className="hidden" accept=".csv,.txt" onChange={handleImportMT4MT5} />
-                    <Button variant="primary" size="sm" onClick={finalizeSave} isLoading={isSaving} disabled={isReadOnly} leftIcon={!isSaving && <Save size={16} />}>{initialTrade?.id ? 'Update' : 'Save'}</Button>
+                    <Button variant="primary" size="sm" onClick={finalizeSave} isLoading={isSaving} disabled={isReadOnly} leftIcon={!isSaving && <Save size={16} />} className="!min-h-[36px] sm:!min-h-[44px] !px-3 shrink-0 whitespace-nowrap">{initialTrade?.id ? 'Update' : 'Save'}</Button>
                 </div>
             </div>
 
@@ -331,18 +346,25 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
 
 
             <div className="flex flex-1 overflow-hidden relative">
-                <div className="flex-1 overflow-y-auto custom-scrollbar pb-24 sm:pb-0">
-                    <div className="max-w-4xl mx-auto px-8 py-10 pb-32">
+                <div className="flex-1 overflow-y-auto custom-scrollbar pb-4 md:pb-8">
+                    <div className="max-w-4xl mx-auto px-4 md:px-8 py-6 md:py-10 pb-2">
                         <StepIndicator current={step} total={3} isDarkMode={isDarkMode} />
                         {step === 1 ? <TradeFormStep1 formData={formData} handleInputChange={handleInputChange} pairError={pairError} isDarkMode={isDarkMode} userProfile={userProfile} isDesktopBridgeTrade={isDesktopBridgeTrade} /> : step === 2 ? <TradeFormStep2 formData={formData} handleInputChange={handleInputChange} isDarkMode={isDarkMode} isDesktopBridgeTrade={isDesktopBridgeTrade} /> : <TradeFormStep3 formData={formData} handleInputChange={handleInputChange} screenshots={screenshots} handleFileUpload={handleFileUpload} handleDeleteScreenshot={handleDeleteScreenshot} setPreviewImage={setPreviewImage} beforeInputRef={beforeInputRef} afterInputRef={afterInputRef} isDarkMode={isDarkMode} userProfile={userProfile} />}
+                        {/* Mobile inline actions — below Entry Comment, scrolls with content so AI button + island nav don't cover it */}
+                        <div className={cn("mt-8 pt-6 flex justify-start items-center gap-4 border-t md:hidden", isDarkMode ? "border-zinc-800/80" : "border-slate-200")}>  
+                            {step < 3 ? <Button variant="primary" onClick={nextStep} rightIcon={<ChevronRight size={16} />} className="px-8 min-h-[44px] rounded-xl shadow-[0_8px_24px_rgba(255,79,1,0.18)]">Continue</Button> : <div className="w-24" />}
+                        </div>
+                        {/* clearance for island nav only — Continue sits left, clear of the right-side AI button */}
+                        <div className="h-[calc(108px+env(safe-area-inset-bottom))] md:hidden" aria-hidden />
+
                     </div>
                 </div>
             </div>
 
-            <div className={cn("p-6 shrink-0 flex justify-between items-center z-20 relative", isDarkMode ? "bg-[#000000]" : "bg-white border-slate-200")}>
-                <div className={cn("absolute top-0 left-8 right-8 h-px", isDarkMode ? "bg-[#27272a]" : "bg-slate-200")} />
-                <Button variant="ghost" onClick={prevStep} disabled={step === 1} leftIcon={<ChevronLeft size={16} />} className={cn(step === 1 && "opacity-0")}>Back</Button>
-                {step < 3 ? <Button variant="primary" onClick={nextStep} rightIcon={<ChevronRight size={16} />} className="px-8">Continue</Button> : <div className="w-24" />}
+            <div className={cn("hidden md:flex p-4 md:p-6 shrink-0 justify-between items-center z-20 relative gap-4", isDarkMode ? "bg-[#000000]" : "bg-white border-slate-200")}>
+                <div className={cn("absolute top-0 left-4 md:left-8 right-4 md:right-8 h-px", isDarkMode ? "bg-zinc-800/80" : "bg-slate-200")} />
+                <Button variant="ghost" onClick={prevStep} disabled={step === 1} leftIcon={<ChevronLeft size={16} />} className={cn(step === 1 ? "opacity-0 pointer-events-none" : "", "min-h-[44px] rounded-xl")}>Back</Button>
+                {step < 3 ? <Button variant="primary" onClick={nextStep} rightIcon={<ChevronRight size={16} />} className="px-8 min-h-[44px] rounded-xl shadow-[0_8px_24px_rgba(255,79,1,0.18)]">Continue</Button> : <div className="w-24" />}
             </div>
             {confirmModal.isOpen && <ConfirmationModal {...confirmModal} onCancel={() => setConfirmModal(p => ({ ...p, isOpen: false }))} isDarkMode={isDarkMode} />}
 

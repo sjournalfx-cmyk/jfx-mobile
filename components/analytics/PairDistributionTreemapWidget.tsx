@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Trade } from '../../types';
 import { Tooltip } from '../ui/Tooltip';
-import { LayoutGrid, HelpCircle } from 'lucide-react';
+import { HelpCircle } from 'lucide-react';
 
 interface BoxData {
     pair: string;
@@ -118,10 +118,9 @@ const getColor = (pnl: number) => {
 
     if (!boxes.length) {
         return (
-            <div className={`py-4 px-0 sm:p-8 rounded-none sm:rounded-[32px] border flex flex-col items-center min-h-[400px] h-full bg-[#000000] border-zinc-800 shadow-2xl`}>
+            <div className="p-4 sm:p-8 rounded-2xl sm:rounded-[32px] border-0 flex flex-col items-center min-h-[400px] h-full bg-[#0a0a0a] text-white overflow-hidden">
                 <div className="flex items-center gap-3 mb-4">
-                    <div className={`p-2 rounded-xl ${isDarkMode ? 'bg-zinc-800' : 'bg-slate-100'} text-emerald-500`}><LayoutGrid size={20} /></div>
-                    <h3 className="text-xl font-bold tracking-tight">Pair Distribution</h3>
+                    <h3 className="text-[15px] font-semibold tracking-tight text-left">Pair Distribution</h3>
                     <Tooltip content="Portfolio composition by total P/L" isDarkMode={isDarkMode} onInfoClick={onInfoClick}><HelpCircle size={14} className="opacity-40 cursor-help hover:opacity-100" /></Tooltip>
                 </div>
                 <div className="flex-1 flex items-center justify-center text-xs opacity-40 w-full h-full">No trade data</div>
@@ -130,14 +129,13 @@ const getColor = (pnl: number) => {
     }
 
     return (
-        <div className={`py-4 px-0 sm:p-8 rounded-none sm:rounded-[32px] border flex flex-col min-h-[400px] h-full bg-[#000000] border-zinc-800 shadow-2xl`}>
-            <div className="flex items-center gap-3 mb-4">
-                <div className={`p-2 rounded-xl ${isDarkMode ? 'bg-zinc-800' : 'bg-slate-100'} text-emerald-500`}><LayoutGrid size={20} /></div>
-                <h3 className="text-xl font-bold tracking-tight">Pair Distribution</h3>
+        <div className="py-4 sm:py-8 rounded-2xl sm:rounded-[32px] border-0 flex flex-col min-h-[400px] h-full bg-[#0a0a0a] text-white overflow-hidden">
+            <div className="flex items-center gap-3 mb-4 min-w-0 w-full px-4 sm:px-8">
+                <h3 className="text-[15px] font-semibold tracking-tight text-left truncate">Pair Distribution</h3>
                 <Tooltip content="Portfolio composition by total P/L" isDarkMode={isDarkMode} onInfoClick={onInfoClick}><HelpCircle size={14} className="opacity-40 cursor-help hover:opacity-100" /></Tooltip>
             </div>
             <div className="flex-1 flex flex-col w-full">
-                <div ref={plotRef} className="flex-1 flex items-stretch relative w-full h-full min-h-[320px]">
+                <div ref={plotRef} className="flex-1 flex items-stretch relative w-full h-full min-h-[240px] sm:min-h-[320px] mx-0">
                     <svg viewBox={`0 0 ${plotSize.width} ${plotSize.height}`} className="w-full h-full block" preserveAspectRatio="none">
                         {boxes.map((box, i) => (
                             <g key={i}>
@@ -204,7 +202,7 @@ const getColor = (pnl: number) => {
                         ))}
                     </svg>
                 </div>
-                <div className="flex flex-row items-center gap-6 mt-4 pt-4 border-t border-zinc-800/50">
+                <div className="flex flex-row flex-wrap items-center gap-x-6 gap-y-2 mt-4 pt-4 border-0 px-4 sm:px-8">
                     <div className="flex items-center gap-2 text-xs">
                         <div className="w-4 h-4 rounded-sm" style={{ background: 'rgba(5, 150, 105, 0.8)' }}></div>
                         <span className={isDarkMode ? 'text-zinc-400' : 'text-slate-600'}>Profitable</span>

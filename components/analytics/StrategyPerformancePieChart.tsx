@@ -191,7 +191,7 @@ export function StrategyPerformancePieChart({ trades = [], isDarkMode, currencyS
 
   if (strategyData.length === 0) {
     return (
-      <Card className="flex h-[320px] flex-col items-center justify-center" isDarkMode={isDarkMode}>
+      <Card className="flex h-[320px] flex-col items-center justify-center !bg-[#0a0a0a] !border-0 text-white" isDarkMode={isDarkMode}>
         <CardHeader className="text-center">
           <CardTitle>Strategy Distribution</CardTitle>
           <CardDescription>No strategy data available. Tag your trades to see performance.</CardDescription>
@@ -201,18 +201,18 @@ export function StrategyPerformancePieChart({ trades = [], isDarkMode, currencyS
   }
 
   return (
-    <Card data-chart={id} className="flex h-full min-h-[320px] flex-col border border-zinc-900 bg-[#000000]" isDarkMode={isDarkMode}>
-      <CardHeader className="flex-row items-start space-y-0 pb-0">
-        <div className="grid gap-1">
-          <div className="flex items-center gap-2">
-            <CardTitle>Strategy Distribution</CardTitle>
+    <Card data-chart={id} className="relative flex h-full min-h-[320px] flex-col !border-0 !bg-[#0a0a0a] !shadow-none text-white rounded-[20px] overflow-hidden" isDarkMode={isDarkMode}>
+      <CardHeader className="flex-row items-center space-y-0 pb-1 pt-1 px-4 !justify-between pr-[132px]">
+        <div className="flex flex-col gap-0.5 justify-center justify-items-start text-left">
+          <div className="flex items-center gap-1.5">
+            <CardTitle className="text-[13px] font-semibold tracking-tight text-left leading-none">Strategy Distribution</CardTitle>
             <Tooltip content="Breaks down your trade count and cumulative P/L by trading strategy tag. Click a slice or use the dropdown to focus." isDarkMode={isDarkMode} onInfoClick={onInfoClick}>
-              <HelpCircle size={14} className="opacity-40 cursor-help hover:opacity-100" />
+              <HelpCircle size={12} className="opacity-40 cursor-help hover:opacity-100" />
             </Tooltip>
           </div>
-          <CardDescription>Performance by Strategy</CardDescription>
+          <CardDescription className="text-[11px] leading-none opacity-70">Performance by Strategy</CardDescription>
         </div>
-        <div className="ml-auto w-[150px]">
+        <div className="absolute top-2 right-3 w-[118px] scale-[0.88] origin-top-right z-10">
           <Select 
             value={activeStrategy} 
             onChange={setActiveStrategy}

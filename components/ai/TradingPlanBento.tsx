@@ -284,13 +284,13 @@ const TradingPlanBento: React.FC<Props> = ({ isDarkMode, message, onClose, onTog
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       className={`fixed inset-0 z-[100] flex flex-col overflow-hidden ${
-        isDarkMode ? 'bg-[#0a0a0f]' : 'bg-slate-50'
+        isDarkMode ? 'bg-[#000000]' : 'bg-slate-50'
       }`}
       style={{ backgroundImage: isDarkMode ? 'radial-gradient(#ffffff03_1px,transparent_1px)' : 'radial-gradient(#00000003_1px,transparent_1px)', backgroundSize: '24px 24px' }}
     >
       {/* Header */}
       <header className={`flex items-center justify-between px-6 py-4 border-b shrink-0 backdrop-blur-xl ${
-        isDarkMode ? 'bg-[#0a0a0f]/80 border-zinc-800/50' : 'bg-white/80 border-slate-200/50'
+        isDarkMode ? 'bg-[#000000]/80 border-zinc-800/50' : 'bg-white/80 border-slate-200/50'
       }`}>
         <div className="flex items-center gap-6">
           <button
@@ -349,7 +349,7 @@ const TradingPlanBento: React.FC<Props> = ({ isDarkMode, message, onClose, onTog
 
       {/* Tab Navigation */}
       <div className={`flex items-center gap-1 px-6 py-3 border-b overflow-x-auto ${
-        isDarkMode ? 'bg-[#0a0a0f]/50 border-zinc-800/50' : 'bg-white/50 border-slate-200/50'
+        isDarkMode ? 'bg-[#000000]/50 border-zinc-800/50' : 'bg-white/50 border-slate-200/50'
       }`}>
         {TABS.map((tab) => (
           <button

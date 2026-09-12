@@ -181,7 +181,7 @@ const AIChatDemo: React.FC = () => {
     );
 
     return (
-      <div className="w-full h-full flex flex-col bg-[#101013] text-white overflow-hidden relative font-sans">
+      <div className="w-full h-full flex flex-col bg-[#000000] text-white overflow-hidden relative font-sans">
         <div className="absolute top-1/4 left-1/4 w-[180px] h-[180px] rounded-full bg-[#FF4F01]/5 blur-[60px] pointer-events-none" />
         <div className="absolute bottom-1/4 right-1/4 w-[180px] h-[180px] rounded-full bg-[#22D3EE]/5 blur-[60px] pointer-events-none" />
 
@@ -193,7 +193,7 @@ const AIChatDemo: React.FC = () => {
         </div>
 
         <div className="relative flex-1 px-4 py-4">
-          <div className="relative h-full rounded-[28px] border border-white/[0.06] bg-[#121217] overflow-hidden">
+          <div className="relative h-full rounded-[28px] border border-white/[0.06] bg-[#000000] overflow-hidden">
             <Cursor />
 
             <div className="absolute inset-0 p-4 sm:p-5">
@@ -375,7 +375,7 @@ const AIChatDemo: React.FC = () => {
   );
 
   return (
-    <div className="w-full h-full flex flex-col bg-[#0C0C0F] text-white overflow-hidden relative font-sans">
+    <div className="w-full h-full flex flex-col bg-[#000000] text-white overflow-hidden relative font-sans">
       {/* Ambient glow */}
       <div className="absolute top-0 left-1/2 -translate-x-1/2 w-[300px] h-[180px] rounded-full blur-[80px] pointer-events-none transition-colors duration-1000" style={{ background: `${accentColor}08` }} />
 
@@ -510,7 +510,7 @@ const AIChatDemo: React.FC = () => {
       </div>
 
       {/* Frosted input bar */}
-      <div className="shrink-0 px-4 py-3 border-t border-white/[0.05] bg-[#0C0C0F]/80 backdrop-blur-md">
+      <div className="shrink-0 px-4 py-3 border-t border-white/[0.05] bg-[#000000]/80 backdrop-blur-md">
         <div className="flex items-center gap-2.5 rounded-xl bg-white/[0.04] border border-white/[0.07] px-3.5 py-2.5">
           <span className="flex-1 text-[12px] text-zinc-600 font-medium">Reply to {isResearch ? 'JFX Research' : 'JFX Mentor'}…</span>
           <div className="flex items-center gap-2">
@@ -567,7 +567,7 @@ const MiniTradeHistory: React.FC = () => {
   };
 
   return (
-    <div className="w-full h-full flex flex-col text-zinc-200 font-sans overflow-hidden bg-[#0D0D10]">
+    <div className="w-full h-full flex flex-col text-zinc-200 font-sans overflow-hidden bg-[#000000]">
       <div className="flex items-center gap-4 px-5 py-3.5 border-b border-white/[0.08] shrink-0 bg-gradient-to-r from-white/[0.02] to-transparent">
         <div className="flex items-center gap-2">
           <span className="text-[11px] text-zinc-500 font-medium">Trades</span>
@@ -632,7 +632,7 @@ const MiniTradeHistory: React.FC = () => {
             </div>
 
             {expandedTradeId === trade.id && (
-              <div className="mx-3 mt-0.5 mb-3 rounded-[22px] overflow-hidden border border-white/[0.08] bg-[#111114] shadow-xl">
+              <div className="mx-3 mt-0.5 mb-3 rounded-[22px] overflow-hidden border border-white/[0.08] bg-[#000000] shadow-xl">
                 <div className="px-5 py-3.5 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-3 bg-white/[0.02]">
                   <div className="flex items-center gap-4">
                     <div>
@@ -1004,8 +1004,8 @@ export const PerformanceSequence: React.FC = () => {
   const renderPerformanceCanvas = () => {
     if (activePerformanceState === 2) {
       return (
-        <div key="performance-intelligence-canvas" className="w-full h-full rounded-[34px] overflow-hidden shadow-[0_24px_60px_rgba(17,17,17,0.16)] border border-[#1B1B1B]/10 bg-[#141419] flex flex-col transition-all duration-500 animate-in fade-in zoom-in-95">
-          <div className="flex-1 bg-[#101013] min-h-0 relative">
+        <div key="performance-intelligence-canvas" className="w-full h-full rounded-[34px] overflow-hidden shadow-[0_24px_60px_rgba(17,17,17,0.16)] border border-[#27272a]/10 bg-[#000000] flex flex-col transition-all duration-500 animate-in fade-in zoom-in-95">
+          <div className="flex-1 bg-[#000000] min-h-0 relative">
             <AIChatDemo />
           </div>
         </div>
@@ -1014,8 +1014,8 @@ export const PerformanceSequence: React.FC = () => {
 
     if (activePerformanceState === 1) {
       return (
-        <div key="trade-history-canvas" className="w-full h-full rounded-[34px] overflow-hidden shadow-[0_24px_60px_rgba(17,17,17,0.16)] border border-[#1B1B1B]/10 bg-[#141419] flex flex-col transition-all duration-500 animate-in fade-in zoom-in-95">
-          <div className="flex-1 bg-[#101013] min-h-0 relative rounded-[34px] overflow-hidden">
+        <div key="trade-history-canvas" className="w-full h-full rounded-[34px] overflow-hidden shadow-[0_24px_60px_rgba(17,17,17,0.16)] border border-[#27272a]/10 bg-[#000000] flex flex-col transition-all duration-500 animate-in fade-in zoom-in-95">
+          <div className="flex-1 bg-[#000000] min-h-0 relative rounded-[34px] overflow-hidden">
             <MiniTradeHistory />
           </div>
         </div>
@@ -1023,8 +1023,8 @@ export const PerformanceSequence: React.FC = () => {
     }
 
     return (
-      <div key={`empty-canvas-${activePerformanceState}`} className="w-full h-full rounded-[34px] overflow-hidden shadow-[0_24px_60px_rgba(17,17,17,0.16)] border border-[#1B1B1B]/10 bg-[#141419] flex flex-col transition-all duration-500 animate-in fade-in zoom-in-95">
-        <div className="flex items-center justify-between px-4 py-3 border-b border-white/5 bg-[#17171C]">
+      <div key={`empty-canvas-${activePerformanceState}`} className="w-full h-full rounded-[34px] overflow-hidden shadow-[0_24px_60px_rgba(17,17,17,0.16)] border border-[#27272a]/10 bg-[#000000] flex flex-col transition-all duration-500 animate-in fade-in zoom-in-95">
+        <div className="flex items-center justify-between px-4 py-3 border-b border-white/5 bg-[#000000]">
           <div className="flex items-center gap-2">
             <span className="h-2.5 w-2.5 rounded-full bg-[#FF4B2B]" />
             <span className="h-2.5 w-2.5 rounded-full bg-white/20" />
@@ -1035,7 +1035,7 @@ export const PerformanceSequence: React.FC = () => {
           </div>
           <div className="text-[11px] font-medium text-white/40">Canvas</div>
         </div>
-        <div className="flex-1 bg-[#101013] p-5 sm:p-6 flex items-center justify-center">
+        <div className="flex-1 bg-[#000000] p-5 sm:p-6 flex items-center justify-center">
           <div className="relative w-full h-full max-h-[560px] rounded-[22px] border border-dashed border-white/10 bg-[radial-gradient(circle_at_top,rgba(255,79,1,0.08),transparent_42%),linear-gradient(180deg,rgba(255,255,255,0.02),rgba(255,255,255,0))] overflow-hidden">
             <div
               className="absolute inset-0 opacity-[0.28]"
@@ -1051,7 +1051,7 @@ export const PerformanceSequence: React.FC = () => {
             </div>
           </div>
         </div>
-        <div className="flex items-center justify-between px-4 py-3 border-t border-white/5 bg-[#151519] text-[11px] text-white/55">
+        <div className="flex items-center justify-between px-4 py-3 border-t border-white/5 bg-[#000000] text-[11px] text-white/55">
           <span>JFX JOURNAL</span>
           <span>{activePerformanceCopy?.title}</span>
         </div>
@@ -1063,7 +1063,7 @@ export const PerformanceSequence: React.FC = () => {
     <section
       id="product"
       ref={performanceSequenceRef}
-      className="relative w-full min-h-[100dvh] bg-[#FAF9F5] overflow-visible"
+      className="relative w-full min-h-[100dvh] bg-[#000000] overflow-visible"
     >
       <div className="px-10 py-[120px] min-h-[100dvh] flex items-center">
         <div className="max-w-[1728px] mx-auto w-full">
@@ -1105,7 +1105,7 @@ export const PerformanceSequence: React.FC = () => {
                       <div
                         className={clsx(
                           'absolute left-[-47px] top-1 h-4 w-4 rounded-full border transition-all duration-300',
-                          isActive ? 'scale-100 border-[#FF4B2B] bg-[#FF4B2B] shadow-[0_0_0_6px_rgba(255,75,43,0.12)]' : 'scale-75 border-[#D6D0C5] bg-[#FAF9F5]'
+                          isActive ? 'scale-100 border-[#FF4B2B] bg-[#FF4B2B] shadow-[0_0_0_6px_rgba(255,75,43,0.12)]' : 'scale-75 border-[#D6D0C5] bg-[#000000]'
                         )}
                       />
                       <h4

@@ -443,41 +443,6 @@ export const WIDGET_HELP_DATABASE: Record<string, WidgetHelpArticle> = {
         ],
     },
 
-    revenueMatrix: {
-        id: 'revenueMatrix',
-        title: 'What is the Revenue Heatmap?',
-        category: 'Time Analysis',
-        breadcrumb: 'Help Center / Time Analysis / Revenue Heatmap',
-        definition: 'The Revenue Heatmap visualises your net PnL performance broken down by hour of day and day of week, revealing when you trade best and worst.',
-        formula: 'Cell Value = Net PnL accumulated during Hour [H] on Day [D] across all logged trades',
-        formulaExample: 'Example: All your trades executed on Monday between 10:00–11:00 SAST collectively produced R1,200 in profit → that cell appears bright green.\n\nRed cells indicate consistent losses during that time slot.',
-        whyMisleading: {
-            intro: 'Small trade samples in specific time slots can make a cell look extremely profitable or unprofitable by chance.',
-            examples: [
-                'One big win at 3 AM does not mean 3 AM is your best hour — you need 10+ trades in a slot for statistical significance.',
-                'Avoid eliminating time slots based on 2-3 trades; look for patterns with 15+ occurrences.',
-            ],
-        },
-        howItHelps: [
-            {
-                title: '1. Optimise Your Trading Schedule',
-                points: [
-                    'Focus active trading time on your statistically best hours.',
-                    'Eliminate or reduce trading during consistently red time slots.',
-                    'Aligns session activity with peak market liquidity windows.',
-                ],
-            },
-            {
-                title: '2. Session Planning',
-                points: [
-                    'Plan your trading day around your highest-probability windows.',
-                    'Avoid overtrading during low-performance late-session hours.',
-                    'Identify whether London, NY, or Asian sessions suit your style.',
-                ],
-            },
-        ],
-    },
-
     tiltScore: {
         id: 'tiltScore',
         title: 'What is the Discipline Score?',

@@ -1,0 +1,80 @@
+import { Capacitor } from '@capacitor/core';
+
+/**
+ * Screen-rotation lock helper for the Backtest Lab header button.
+ *
+ * Native (APK): uses @capacitor/screen-orientation (setRequestedOrientation).
+ * Web: uses screen.orientation.lock()/unlock() with graceful fallback
+ * (Safari iOS throws — callers toast instead of crashing).
+ */
+
+export type OrientationLock =
+    | 'auto'
+    | 'portrait'
+    | 'landscape'
+    | 'portrait-secondary'
+    | 'landscape-secondary';
+
+const STORAGE_KEY = 'jfx_backtest_orientation';
+
+export const ORIENTATION_OPTIONS: { value: OrientationLock; label: string; hint: string }[] = [
+    { value: 'auto', label: 'Auto (sensor)', hint: 'Follow device rotation' },
+    { value: 'portrait', label: 'Portrait', hint: 'Upright' },
+    { value: 'landscape', label: 'Landscape', hint: 'Sideways' },
+    { value: 'portrait-secondary', label: 'Upside down', hint: 'Portrait flipped' },
+    { value: 'landscape-secondary', label: 'Landscape reverse', hint: 'Other sideways' },
+];
+
+export const orientationLabel = (value: OrientationLock): string =>
+    ORIENTATION_OPTIONS.find(o => o.value === value)?.label ?? 'Auto (sensor)';
+
+export function getOrientationLock(): OrientationLock {
+    try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (raw === 'portrait' || raw === 'landscape' || raw === 'portrait-secondary' || raw === 'landscape-secondary') {
+            return raw;
+        }
+    } catch { /* storage blocked */ }
+    return 'auto';
+}
+
+function persist(lock: OrientationLock) {
+    try {
+        if (lock === 'auto') localStorage.removeItem(STORAGE_KEY);
+        else localStorage.setItem(STORAGE_KEY, lock);
+    } catch { /* blocked */ }
+}
+
+export async function lockOrientation(lock: OrientationLock): Promise<void> {
+    if (lock === 'auto') return unlockOrientation();
+    // Native shell first — programmatic lock, no fullscreen requirement.
+    if (Capacitor.isNativePlatform()) {
+        const { ScreenOrientation } = await import('@capacitor/screen-orientation');
+        await ScreenOrientation.lock({ orientation: lock });
+        persist(lock);
+        return;
+    }
+    // Web: Screen Orientation API (Chrome Android / desktop). Throws on
+    // Safari iOS and when not triggered by a user gesture — let callers toast.
+    const orient = (screen as any)?.orientation;
+    if (!orient?.lock) throw new Error('Rotation lock is not supported in this browser.');
+    await orient.lock(lock);
+    persist(lock);
+}
+
+export async function unlockOrientation(): Promise<void> {
+    if (Capacitor.isNativePlatform()) {
+        try {
+            const { ScreenOrientation } = await import('@capacitor/screen-orientation');
+            await ScreenOrientation.unlock();
+        } catch {
+            // Plugin missing on old builds — sensor behavior is the default anyway.
+        }
+        persist('auto');
+        return;
+    }
+    try {
+        (screen as any)?.orientation?.unlock?.();
+    } catch { /* ignore */ }
+    persist('auto');
+}

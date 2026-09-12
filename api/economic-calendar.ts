@@ -45,7 +45,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           headers: FF_HEADERS,
         });
 
-        if (upstream.ok) {
+        if (upstream.status === 429) {
+          console.warn('[EconomicCalendar] upstream 429 — serving stale cache if available');
+          if (cachedCalendarEvents && cachedCalendarEvents.length > 0) {
+            allEvents = cachedCalendarEvents;
+          }
+        } else if (upstream.ok) {
           const raw = await upstream.json();
           if (Array.isArray(raw)) {
             for (const item of raw) {
@@ -68,6 +73,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               cachedCalendarEvents = allEvents;
               lastCalendarFetchTime = now;
             }
+          }
+        } else {
+          console.warn(`[EconomicCalendar] upstream HTTP ${upstream.status}`);
+          if (cachedCalendarEvents && cachedCalendarEvents.length > 0) {
+            allEvents = cachedCalendarEvents;
           }
         }
       } catch (fetchErr: any) {

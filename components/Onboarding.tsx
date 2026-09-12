@@ -129,7 +129,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
     }
   };
 
-  const containerBg = isDarkMode ? 'bg-[#0a0a0a]' : 'bg-[#fcfcfc]';
+  const containerBg = 'bg-[#000000]';
   const textColor = isDarkMode ? 'text-white' : 'text-[#1a1a1a]';
   const subTextColor = isDarkMode ? 'text-zinc-500' : 'text-[#666666]';
 
@@ -266,9 +266,34 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
                       {!isAtBottom && <span className="text-[10px] font-black uppercase tracking-widest opacity-40 mr-2">Scroll to bottom</span>}
                       <button
                         onClick={() => setAgreedToTerms(!agreedToTerms)}
-                        className={`w-12 h-6 rounded-full relative transition-all ${agreedToTerms ? 'bg-[#FF4F01]' : 'bg-zinc-200 dark:bg-black'}`}
+                        role="switch"
+                        aria-checked={agreedToTerms}
+                        aria-label="Agree to Terms of Service and Privacy Policy"
+                        style={{
+                          width: 48,
+                          height: 28,
+                          minWidth: 48,
+                          minHeight: 0,
+                          borderRadius: 9999,
+                          position: 'relative',
+                          flexShrink: 0,
+                          backgroundColor: agreedToTerms ? '#FF4F01' : '#3f3f46',
+                          border: 'none',
+                          cursor: 'pointer',
+                          padding: 0,
+                        }}
                       >
-                        <div className={`absolute top-1 w-4 h-4 bg-white transition-all shadow-sm ${agreedToTerms ? 'left-7' : 'left-1'}`} />
+                        <div style={{
+                          position: 'absolute',
+                          top: 4,
+                          left: agreedToTerms ? 24 : 4,
+                          width: 20,
+                          height: 20,
+                          borderRadius: '50%',
+                          backgroundColor: '#ffffff',
+                          transition: 'left 0.2s ease',
+                          boxShadow: '0 1px 3px rgba(0,0,0,0.4)',
+                        }} />
                       </button>
                     </div>
                   </div>
@@ -511,15 +536,6 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
               </div>
             ) : (
               <div className="flex items-center gap-4">
-                <button
-                  onClick={onExploreDemo}
-                  className={`flex items-center gap-2 px-6 py-4 rounded-xl font-bold text-sm border transition-all ${
-                    isDarkMode ? 'border-zinc-700 text-zinc-300 hover:border-zinc-500' : 'border-slate-300 text-slate-600 hover:border-slate-400'
-                  }`}
-                  title="Look around JournalFX with realistic sample data — your real journal stays empty until you log trades"
-                >
-                  Explore with Demo Data
-                </button>
                 <button
                   onClick={handleFinish}
                   className="flex items-center gap-3 px-12 py-4 bg-[#FF4F01] hover:bg-[#e64601] text-white rounded-xl font-black text-sm shadow-xl shadow-[#FF4F01]/20 transition-all hover:scale-[1.05]"

@@ -1,7 +1,7 @@
 
 import React, { useEffect, useRef, useLayoutEffect, useCallback, useState, useMemo } from 'react';
 import { Candle, Trade, Drawing, Point } from '../types';
-import { getRayCoordinates, timeToLogicalIndex } from './backtest/utils';
+import { getRayCoordinates, extendSegmentToBounds, timeToLogicalIndex } from './backtest/utils';
 
 interface CustomChartProps {
   data: Candle[];
@@ -19,12 +19,24 @@ interface CustomChartProps {
   onViewStateChange?: (viewState: any) => void;
   initialViewState?: any;
   isSelectBarMode?: boolean;
+  selectBarIndex?: number | null;
+  onSelectBarMove?: (index: number) => void;
   disablePan?: boolean;
   children?: React.ReactNode;
+  // Drawing-tool overlays (TradingView parity): selection + hover highlight,
+  // live-measure preview while drawing, and magnet snap indicator.
+  selectedIds?: string[];
+  selectedDrawingId?: string | null;
+  hoveredDrawingId?: string | null;
+  previewDrawing?: Drawing | null;
+  previewMouse?: { x: number; y: number } | null;
+  snapIndicator?: { x: number; y: number } | null;
 }
 
 const PADDING_RIGHT = 60;
-const PADDING_BOTTOM = 26;
+// Lifted so the bottom date axis + lower price-scale labels sit a little
+// higher with breathing room above the mobile replay dock.
+const PADDING_BOTTOM = 30;
 
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -85,8 +97,16 @@ const CustomChart: React.FC<CustomChartProps> = ({
   onViewStateChange,
   initialViewState,
   isSelectBarMode,
+  selectBarIndex,
+  onSelectBarMove,
   disablePan,
-  children
+  children,
+  selectedIds,
+  selectedDrawingId,
+  hoveredDrawingId,
+  previewDrawing,
+  previewMouse,
+  snapIndicator,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -422,8 +442,63 @@ const CustomChart: React.FC<CustomChartProps> = ({
       ctx.strokeRect(bodyX, bodyTop, candleWidth, bodyHeight);
     });
 
+    // 4a. Select-Bar cut preview — TradingView-style draggable vertical line (move left/right then click to cut)
+    if (isSelectBarMode && selectBarIndex !== null && selectBarIndex >= 0 && selectBarIndex < data.length) {
+      const sx = getX(selectBarIndex);
+      if (sx >= 0 && sx <= chartWidth) {
+        // Shade the future (to be hidden) to the right of the cut
+        ctx.fillStyle = isDarkMode ? 'rgba(0,0,0,0.42)' : 'rgba(148,163,184,0.16)';
+        ctx.fillRect(sx + 1, 0, Math.max(0, chartWidth - sx - 1), chartHeight);
+        // Dashed vertical cut line
+        ctx.save();
+        ctx.strokeStyle = '#2962ff';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        ctx.moveTo(Math.round(sx) + 0.5, 0);
+        ctx.lineTo(Math.round(sx) + 0.5, chartHeight);
+        ctx.stroke();
+        ctx.restore();
+        // Top "Cut here" badge
+        const label = 'Cut here';
+        ctx.font = 'bold 10px sans-serif';
+        const tw = ctx.measureText(label).width;
+        const badgeW = tw + 18;
+        const badgeH = 18;
+        const bx = Math.min(Math.max(sx - badgeW / 2, 2), chartWidth - badgeW - 2);
+        ctx.fillStyle = '#2962ff';
+        roundRectPath(ctx, bx, 5, badgeW, badgeH, 9);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, bx + badgeW / 2, 5 + badgeH / 2);
+        // Center grip
+        ctx.beginPath();
+        ctx.fillStyle = '#2962ff';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.arc(sx, chartHeight / 2, 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        // Bottom time label at axis
+        const t = data[selectBarIndex].time;
+        const tLabel = formatAxisTime(t, intervalSec);
+        ctx.font = 'bold 10px monospace';
+        const tW = ctx.measureText(tLabel).width + 14;
+        const tx = Math.min(Math.max(sx - tW / 2, 2), chartWidth - tW - 2);
+        ctx.fillStyle = '#2962ff';
+        roundRectPath(ctx, tx, chartHeight + 4, tW, 16, 4);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(tLabel, tx + tW / 2, chartHeight + 13);
+      }
+    }
+
     // 4b. Crosshair bar highlight (drawn behind drawings, like TradingView)
-    if (showCross && crossPos) {
+    if (showCross && crossPos && !(isSelectBarMode && selectBarIndex !== null)) {
       const hoverIdx = Math.round(getIndexFromX(crossPos.x));
       if (hoverIdx >= 0 && hoverIdx < data.length) {
         const barX = getX(hoverIdx);
@@ -434,6 +509,18 @@ const CustomChart: React.FC<CustomChartProps> = ({
     }
 
     // 5. Drawings (Canvas Layer) — Full visual rendering (SVG is hit-area only)
+    const selectedSet: Set<string> = new Set(selectedIds ?? (selectedDrawingId ? [selectedDrawingId] : []));
+    const drawPriceBadge = (price: number, y: number, color: string) => {
+        if (y < -20 || y > chartHeight + 20) return;
+        ctx.setLineDash([]);
+        ctx.fillStyle = color;
+        ctx.fillRect(chartWidth - 68, y - 10, 64, 20);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 10px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(formatPrice(price), chartWidth - 36, y);
+    };
     drawings.forEach(d => {
       // Calculate coords
       let x1: number, x2: number;
@@ -453,67 +540,134 @@ const CustomChart: React.FC<CustomChartProps> = ({
 
       const y2 = d.p2 ? getY(d.p2.price) : y1;
 
+      const isSelected = selectedSet.has(d.id);
+      const isHovered = hoveredDrawingId === d.id;
+      const baseWidth = d.strokeWidth || 2;
       const drawColor = d.color || (isDarkMode ? '#2962ff' : '#475569');
-      ctx.strokeStyle = drawColor;
-      ctx.lineWidth = d.strokeWidth || 2;
+      // Selection glow (under-stroke) + hover emphasis — TradingView blue pick.
+      if (isSelected) {
+        ctx.save();
+        ctx.setLineDash([]);
+        ctx.strokeStyle = 'rgba(41, 98, 255, 0.35)';
+        ctx.lineWidth = baseWidth + 6;
+        ctx.lineCap = 'round';
+      } else {
+        ctx.strokeStyle = drawColor;
+        ctx.lineWidth = isHovered ? baseWidth + 1 : baseWidth;
+      }
 
       // Line Styles
       ctx.setLineDash([]);
-      if (d.strokeStyle === 'dashed') ctx.setLineDash([6, 6]);
-      if (d.strokeStyle === 'dotted') ctx.setLineDash([2, 4]);
+      if (!isSelected) {
+        if (d.strokeStyle === 'dashed') ctx.setLineDash([6, 6]);
+        if (d.strokeStyle === 'dotted') ctx.setLineDash([2, 4]);
+      }
 
       ctx.beginPath();
 
       if (d.type === 'trendline' || d.type === 'arrow') {
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(x2, y2);
+        const seg = extendSegmentToBounds(x1, y1, x2, y2, chartWidth, chartHeight, !!d.extendLeft, !!d.extendRight);
+        if (isSelected) {
+          ctx.moveTo(seg.x1, seg.y1);
+          ctx.lineTo(seg.x2, seg.y2);
+          ctx.stroke();
+          ctx.restore();
+          ctx.strokeStyle = drawColor;
+          ctx.lineWidth = baseWidth;
+          ctx.setLineDash([]);
+          if (d.strokeStyle === 'dashed') ctx.setLineDash([6, 6]);
+          if (d.strokeStyle === 'dotted') ctx.setLineDash([2, 4]);
+          ctx.beginPath();
+        }
+        ctx.moveTo(seg.x1, seg.y1);
+        ctx.lineTo(seg.x2, seg.y2);
         ctx.stroke();
 
         if (d.type === 'arrow') {
           ctx.setLineDash([]);
-          const angle = Math.atan2(y2 - y1, x2 - x1);
-          const headLen = 12;
+          const angle = Math.atan2(seg.y2 - seg.y1, seg.x2 - seg.x1);
+          // Arrowhead scales with stroke width (TradingView parity).
+          const headLen = 8 + baseWidth * 3;
+          const headW = Math.PI / 6;
           ctx.beginPath();
-          ctx.moveTo(x2, y2);
-          ctx.lineTo(x2 - headLen * Math.cos(angle - Math.PI / 6), y2 - headLen * Math.sin(angle - Math.PI / 6));
-          ctx.lineTo(x2 - headLen * Math.cos(angle + Math.PI / 6), y2 - headLen * Math.sin(angle + Math.PI / 6));
+          ctx.moveTo(seg.x2, seg.y2);
+          ctx.lineTo(seg.x2 - headLen * Math.cos(angle - headW), seg.y2 - headLen * Math.sin(angle - headW));
+          ctx.lineTo(seg.x2 - headLen * Math.cos(angle + headW), seg.y2 - headLen * Math.sin(angle + headW));
           ctx.closePath();
           ctx.fillStyle = drawColor;
           ctx.fill();
         }
+        if (isSelected) {
+          // Endpoint handles (canvas mirror of SVG handles).
+          ctx.setLineDash([]);
+          for (const [hx, hy] of [[seg.x1, seg.y1], [seg.x2, seg.y2]] as const) {
+            ctx.beginPath();
+            ctx.fillStyle = '#ffffff';
+            ctx.strokeStyle = '#2962ff';
+            ctx.lineWidth = 2;
+            ctx.rect(hx - 4, hy - 4, 8, 8);
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
       }
       else if (d.type === 'ray') {
-        const ray = getRayCoordinates(x1, y1, x2, y2, width, height);
+        const ray = getRayCoordinates(x1, y1, x2, y2, chartWidth, chartHeight);
+        if (isSelected) { ctx.moveTo(ray.x1, ray.y1); ctx.lineTo(ray.x2, ray.y2); ctx.stroke(); ctx.restore(); ctx.strokeStyle = drawColor; ctx.lineWidth = baseWidth; ctx.setLineDash([]); ctx.beginPath(); }
         ctx.moveTo(ray.x1, ray.y1);
         ctx.lineTo(ray.x2, ray.y2);
         ctx.stroke();
+        if (isSelected) {
+          ctx.setLineDash([]);
+          ctx.beginPath(); ctx.fillStyle = '#fff'; ctx.strokeStyle = '#2962ff'; ctx.lineWidth = 2;
+          ctx.rect(ray.x1 - 4, ray.y1 - 4, 8, 8); ctx.fill(); ctx.stroke();
+        }
       }
       else if (d.type === 'rect') {
-        ctx.fillStyle = drawColor;
-        ctx.globalAlpha = 0.12;
-        ctx.fillRect(Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1));
-        ctx.globalAlpha = 1.0;
-        ctx.strokeRect(Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1));
+        const rx = Math.min(x1, x2), ry = Math.min(y1, y2);
+        const rw = Math.abs(x2 - x1), rh = Math.abs(y2 - y1);
+        if (d.fillVisible !== false) {
+          ctx.fillStyle = drawColor;
+          ctx.globalAlpha = isSelected ? 0.18 : 0.12;
+          ctx.fillRect(rx, ry, rw, rh);
+          ctx.globalAlpha = 1.0;
+        }
+        if (isSelected) { ctx.stroke(); ctx.restore(); ctx.strokeStyle = drawColor; ctx.lineWidth = baseWidth; ctx.setLineDash([]); ctx.beginPath(); }
+        ctx.strokeRect(rx, ry, rw, rh);
+        if (isSelected) {
+          ctx.setLineDash([4, 4]);
+          ctx.strokeStyle = '#2962ff';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(rx - 4, ry - 4, rw + 8, rh + 8);
+          ctx.setLineDash([]);
+        }
       }
       else if (d.type === 'horizontal') {
+        if (isSelected) { ctx.moveTo(0, y1); ctx.lineTo(chartWidth, y1); ctx.stroke(); ctx.restore(); ctx.strokeStyle = drawColor; ctx.lineWidth = baseWidth; ctx.setLineDash([]); ctx.beginPath(); }
         ctx.moveTo(0, y1);
         ctx.lineTo(chartWidth, y1);
         ctx.stroke();
 
         // Price label badge
-        ctx.setLineDash([]);
-        ctx.fillStyle = drawColor;
-        ctx.fillRect(chartWidth - 68, y1 - 10, 64, 20);
-        ctx.fillStyle = "#ffffff";
-        ctx.font = 'bold 10px sans-serif';
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText(d.p1.price.toFixed(5), chartWidth - 36, y1);
+        drawPriceBadge(d.p1.price, y1, isSelected ? '#2962ff' : drawColor);
       }
       else if (d.type === 'vertical') {
+        if (isSelected) { ctx.moveTo(x1, 0); ctx.lineTo(x1, chartHeight); ctx.stroke(); ctx.restore(); ctx.strokeStyle = drawColor; ctx.lineWidth = baseWidth; ctx.setLineDash([]); ctx.beginPath(); }
         ctx.moveTo(x1, 0);
         ctx.lineTo(x1, chartHeight);
         ctx.stroke();
+        if (isSelected) {
+          // Time badge on the bottom axis for the selected vertical line.
+          const t = d.p1.time;
+          const label = formatAxisTime(t, intervalSec);
+          ctx.font = 'bold 10px sans-serif';
+          const tw = ctx.measureText(label).width + 12;
+          const bx = Math.min(Math.max(x1 - tw / 2, 0), chartWidth - tw);
+          ctx.fillStyle = '#2962ff';
+          ctx.fillRect(bx, chartHeight, tw, 20);
+          ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.fillText(label, bx + tw / 2, chartHeight + 10);
+        }
       }
       else if (d.type === 'fib') {
         ctx.setLineDash([]);
@@ -633,21 +787,42 @@ const CustomChart: React.FC<CustomChartProps> = ({
         ctx.stroke();
 
         // --- Center RR Text Tag (TradingView Style) ---
-        const rrText = rr.toFixed(2);
+        const rrText = `R:R ${rr.toFixed(2)}`;
         ctx.font = 'bold 9px sans-serif';
         const txtWidth = ctx.measureText(rrText).width;
+        if (isSelected) {
+          ctx.save();
+          ctx.setLineDash([5, 4]);
+          ctx.strokeStyle = '#2962ff';
+          ctx.lineWidth = 1.5;
+          const top = Math.min(profitTop, lossTop);
+          const h = Math.max(profitTop + Math.max(profitH, 1), lossTop + Math.max(lossH, 1)) - top;
+          ctx.strokeRect(left - 3, top - 3, w + 6, h + 6);
+          ctx.restore();
+        }
+        ctx.font = 'bold 9px sans-serif';
         // Background for text
-        ctx.fillStyle = isDarkMode ? 'rgba(0, 0, 0, 0.2)' : 'rgba(255, 255, 255, 0.4)';
+        ctx.fillStyle = isDarkMode ? 'rgba(0, 0, 0, 0.55)' : 'rgba(255, 255, 255, 0.85)';
         // Center text on the entry line
-        ctx.fillRect(centerX - (txtWidth / 2) - 3, entryY - 7, txtWidth + 6, 14);
-        
-        ctx.fillStyle = isDarkMode ? 'rgba(226, 232, 240, 0.9)' : 'rgba(30, 41, 59, 0.9)';
+        ctx.fillRect(centerX - (txtWidth / 2) - 5, entryY - 7, txtWidth + 10, 14);
+        ctx.fillStyle = isDarkMode ? 'rgba(226, 232, 240, 0.95)' : 'rgba(30, 41, 59, 0.95)';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(rrText, centerX, entryY);
+        if (isSelected) { ctx.setLineDash([]); }
       }
     });
     ctx.setLineDash([]); // Reset
+
+    // 5c. Magnet snap indicator (TradingView snap dot).
+    if (snapIndicator) {
+      ctx.beginPath();
+      ctx.fillStyle = '#2962ff';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.arc(snapIndicator.x, snapIndicator.y, 5, 0, Math.PI * 2);
+      ctx.fill(); ctx.stroke();
+    }
 
     // 5. Trade Entry & Exit Markers & Arrows
     if (trades && trades.length > 0) {
@@ -1010,7 +1185,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
         }
       }
     }
-  }, [data, isDarkMode, getX, getY, getPriceFromY, getIndexFromX, getInterval, drawings, trades, tradingView, symbol, timeframe]);
+  }, [data, isDarkMode, getX, getY, getPriceFromY, getIndexFromX, getInterval, drawings, trades, tradingView, symbol, timeframe, selectedIds, selectedDrawingId, hoveredDrawingId, previewDrawing, previewMouse, snapIndicator, isSelectBarMode, selectBarIndex]);
 
   // Sync API with parent whenever mockApi changes or onCoordinatesChange updates
   useEffect(() => {
@@ -1019,7 +1194,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
     }
   }, [mockApi, onCoordinatesChange]);
 
-  // Interaction Handlers
+  // Interaction Handlers — Select-Bar has its own drag type so the line can be dragged left/right (TradingView parity) then click to cut
   const handleMouseDown = (e: React.MouseEvent) => {
     const rect = canvasRef.current?.getBoundingClientRect();
     if (!rect) return;
@@ -1030,9 +1205,22 @@ const CustomChart: React.FC<CustomChartProps> = ({
     const chartWidth = width - PADDING_RIGHT;
     const chartHeight = height - PADDING_BOTTOM;
 
-    if (isSelectBarMode && onSelectBar) {
-      const idx = Math.round(getIndexFromX(x));
-      if (idx >= 0 && idx < data.length) onSelectBar(idx);
+    if (isSelectBarMode) {
+      // Start a SELECT_BAR drag — line will follow cursor, click (mouseUp without much drag) will still cut via handleMouseUp
+      if (x >= 0 && x <= chartWidth && y >= 0 && y <= chartHeight) {
+        const idx = Math.max(0, Math.min(data.length - 1, Math.round(getIndexFromX(x))));
+        onSelectBarMove?.(idx);
+        mouse.current = { isDown: true, lastX: x, lastY: y, dragType: 'PAN' as any };
+        // Mark as select drag so mouseMove routes to selector instead of pan
+        (mouse.current as any)._selectDrag = true;
+        if (containerRef.current) containerRef.current.style.cursor = 'ew-resize';
+        e.preventDefault();
+        return;
+      }
+      if (onSelectBar) {
+        const idx = Math.round(getIndexFromX(x));
+        if (idx >= 0 && idx < data.length) onSelectBar(idx);
+      }
       return;
     }
 
@@ -1060,6 +1248,23 @@ const CustomChart: React.FC<CustomChartProps> = ({
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
     crosshairRef.current = { x, y };
+
+    // Hover preview for Select-Bar (move line left/right without holding) — TradingView parity
+    if (isSelectBarMode && !mouse.current.isDown && onSelectBarMove) {
+      const idx = Math.max(0, Math.min(data.length - 1, Math.round(getIndexFromX(x))));
+      if (x >= 0 && x <= viewState.current.width - PADDING_RIGHT) onSelectBarMove(idx);
+      draw();
+    }
+
+    if ((mouse.current as any)._selectDrag && isSelectBarMode) {
+      const idx = Math.max(0, Math.min(data.length - 1, Math.round(getIndexFromX(x))));
+      onSelectBarMove?.(idx);
+      crosshairRef.current = { x, y };
+      draw();
+      mouse.current.lastX = x;
+      mouse.current.lastY = y;
+      return;
+    }
 
     if (mouse.current.isDown) {
 
@@ -1149,9 +1354,20 @@ const CustomChart: React.FC<CustomChartProps> = ({
     }
   };
 
-  const handleMouseUp = () => {
+  const handleMouseUp = (e?: React.MouseEvent) => {
+    const wasSelectDrag = (mouse.current as any)._selectDrag;
+    // Click-to-cut: if this was a select-bar drag/tap, cut at the current hover index
+    if (isSelectBarMode && (wasSelectDrag || !mouse.current.isDown)) {
+      // If mouse was down as select drag, onSelectBarMove already positioned the line — now cut only on a tap/click (small movement)
+      if (e && onSelectBar && selectBarIndex !== null && selectBarIndex !== undefined) {
+        const moved = Math.abs((e.clientX ?? 0) - (mouse.current.lastX ?? e.clientX)) < 8;
+        if (moved) onSelectBar(selectBarIndex);
+      }
+    }
     mouse.current.isDown = false;
-    if (containerRef.current) containerRef.current.style.cursor = 'crosshair';
+    (mouse.current as any)._selectDrag = false;
+    if (containerRef.current) containerRef.current.style.cursor = isSelectBarMode ? 'ew-resize' : 'crosshair';
+    if (isSelectBarMode) draw();
   };
 
   const handleMouseLeave = () => {
@@ -1159,6 +1375,170 @@ const CustomChart: React.FC<CustomChartProps> = ({
     mouse.current.isDown = false;
     if (containerRef.current) containerRef.current.style.cursor = 'crosshair';
     draw();
+  };
+
+  // ── Touch handlers for mobile: single-finger pan (left/right to view previous candles) + vertical pan, two-finger pinch zoom ──
+  const lastTouchRef = useRef<{ x: number; y: number; dist?: number } | null>(null);
+
+  const getTouchPos = (t: Touch) => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect) return null;
+    return { x: t.clientX - rect.left, y: t.clientY - rect.top };
+  };
+
+  const handleTouchStart = (e: React.TouchEvent) => {
+    if (e.touches.length === 1) {
+      const p = getTouchPos(e.touches[0]);
+      if (!p) return;
+      const { width, height } = viewState.current;
+      const chartWidth = width - PADDING_RIGHT;
+      const chartHeight = height - PADDING_BOTTOM;
+      let dragType: 'NONE' | 'PAN' | 'PRICE_SCALE' | 'TIME_SCALE' = 'NONE';
+      if (p.x > chartWidth) dragType = 'PRICE_SCALE';
+      else if (p.y > chartHeight) dragType = 'TIME_SCALE';
+      else if (!disablePan) dragType = 'PAN';
+      // isSelectBarMode on touch: drag line left/right then tap to cut (TradingView parity)
+      if (isSelectBarMode) {
+        const idx = Math.max(0, Math.min(data.length - 1, Math.round(getIndexFromX(p.x))));
+        onSelectBarMove?.(idx);
+        // On touch, a quick tap cuts; a drag moves the line (handled in touchMove + touchEnd)
+        lastTouchRef.current = { x: p.x, y: p.y, dist: undefined };
+        (mouse.current as any)._selectDrag = true;
+        mouse.current = { isDown: true, lastX: p.x, lastY: p.y, dragType: 'PAN' as any };
+        (mouse.current as any)._selectDrag = true;
+        return;
+      }
+      mouse.current = { isDown: true, lastX: p.x, lastY: p.y, dragType };
+      lastTouchRef.current = { x: p.x, y: p.y };
+      crosshairRef.current = { x: p.x, y: p.y };
+      if (containerRef.current) {
+        if (dragType === 'PAN') containerRef.current.style.cursor = 'grabbing';
+      }
+      e.preventDefault();
+    } else if (e.touches.length === 2) {
+      const p0 = getTouchPos(e.touches[0]);
+      const p1 = getTouchPos(e.touches[1]);
+      if (!p0 || !p1) return;
+      const dist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+      lastTouchRef.current = { x: (p0.x + p1.x) / 2, y: (p0.y + p1.y) / 2, dist };
+      mouse.current.isDown = false; // pinch takes over
+      e.preventDefault();
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent) => {
+    if (isSelectBarMode && e.touches.length === 1) {
+      const p = getTouchPos(e.touches[0]);
+      if (p) {
+        const idx = Math.max(0, Math.min(data.length - 1, Math.round(getIndexFromX(p.x))));
+        onSelectBarMove?.(idx);
+        crosshairRef.current = { x: p.x, y: p.y };
+        if (lastTouchRef.current) lastTouchRef.current = { x: p.x, y: p.y };
+        mouse.current.lastX = p.x;
+        mouse.current.lastY = p.y;
+        draw();
+        e.preventDefault();
+        return;
+      }
+    }
+    if (e.touches.length === 1 && lastTouchRef.current && mouse.current.isDown) {
+      const p = getTouchPos(e.touches[0]);
+      if (!p) return;
+      crosshairRef.current = { x: p.x, y: p.y };
+      const dx = p.x - mouse.current.lastX;
+      const dy = p.y - mouse.current.lastY;
+      if (mouse.current.dragType === 'PAN') {
+        viewState.current.offsetX -= dx;
+        const { height, minPrice, maxPrice } = viewState.current;
+        const chartHeight = height - PADDING_BOTTOM;
+        if (chartHeight > 0) {
+          const priceRange = maxPrice - minPrice;
+          const pricePerPixel = priceRange / chartHeight;
+          const dPrice = dy * pricePerPixel;
+          viewState.current.isManualPriceRange = true;
+          viewState.current.manualMinPrice = minPrice + dPrice;
+          viewState.current.manualMaxPrice = maxPrice + dPrice;
+        }
+      } else if (mouse.current.dragType === 'PRICE_SCALE') {
+        const { minPrice, maxPrice } = viewState.current;
+        const stretchFactor = Math.pow(1.1, dy / 20);
+        const midPrice = (maxPrice + minPrice) / 2;
+        const priceRange = maxPrice - minPrice;
+        const newHalfRange = (priceRange * stretchFactor) / 2;
+        viewState.current.isManualPriceRange = true;
+        viewState.current.manualMinPrice = midPrice - newHalfRange;
+        viewState.current.manualMaxPrice = midPrice + newHalfRange;
+      } else if (mouse.current.dragType === 'TIME_SCALE') {
+        const zoomFactor = Math.pow(0.99, dx);
+        const oldScaleX = viewState.current.scaleX;
+        const newScaleX = Math.max(0.5, Math.min(200, oldScaleX * zoomFactor));
+        const logicalAtMouse = getIndexFromX(p.x);
+        viewState.current.scaleX = newScaleX;
+        const { width, scaleX } = viewState.current;
+        const chartWidth = width - PADDING_RIGHT;
+        viewState.current.offsetX = chartWidth - p.x - (data.length - 1 - logicalAtMouse) * scaleX;
+      }
+      mouse.current.lastX = p.x;
+      mouse.current.lastY = p.y;
+      lastTouchRef.current = { x: p.x, y: p.y };
+      setChartRevision(r => r + 1);
+      draw();
+      notifyViewStateChange();
+      if (onMouseUpdate) {
+        const logical = getIndexFromX(p.x);
+        const price = getPriceFromY(p.y);
+        const time = data[Math.round(logical)]?.time || 0;
+        onMouseUpdate(p.x, p.y, { time, price, logical });
+      }
+      e.preventDefault();
+    } else if (e.touches.length === 2 && lastTouchRef.current?.dist) {
+      const p0 = getTouchPos(e.touches[0]);
+      const p1 = getTouchPos(e.touches[1]);
+      if (!p0 || !p1) return;
+      const dist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+      const centerX = (p0.x + p1.x) / 2;
+      const prevDist = lastTouchRef.current.dist as number;
+      if (prevDist > 0) {
+        const zoomFactor = dist / prevDist;
+        const logicalBefore = getIndexFromX(centerX);
+        viewState.current.scaleX = Math.max(0.5, Math.min(200, viewState.current.scaleX * zoomFactor));
+        const { width, scaleX } = viewState.current;
+        const chartWidth = width - PADDING_RIGHT;
+        viewState.current.offsetX = chartWidth - centerX - (data.length - 1 - logicalBefore) * scaleX;
+        setChartRevision(r => r + 1);
+        draw();
+        notifyViewStateChange();
+      }
+      lastTouchRef.current.dist = dist;
+      e.preventDefault();
+    } else if (e.touches.length === 1) {
+      const p = getTouchPos(e.touches[0]);
+      if (!p) return;
+      crosshairRef.current = { x: p.x, y: p.y };
+      draw();
+    }
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent) => {
+    const wasSelectDrag = (mouse.current as any)._selectDrag;
+    if (isSelectBarMode && wasSelectDrag && e.touches.length === 0 && selectBarIndex !== null && onSelectBar) {
+      // Tap-to-cut on mobile: after dragging the line, tap confirms. Single tap (no drag distance) cuts immediately.
+      onSelectBar(selectBarIndex);
+    }
+    mouse.current.isDown = false;
+    (mouse.current as any)._selectDrag = false;
+    if (containerRef.current) containerRef.current.style.cursor = isSelectBarMode ? 'ew-resize' : 'crosshair';
+    if (isSelectBarMode) draw();
+    if (e.touches.length === 0) {
+      lastTouchRef.current = null;
+    } else if (e.touches.length === 1) {
+      const p = getTouchPos(e.touches[0]);
+      if (p) {
+        mouse.current = { isDown: true, lastX: p.x, lastY: p.y, dragType: disablePan ? 'NONE' : 'PAN' };
+        lastTouchRef.current = { x: p.x, y: p.y };
+      }
+    }
+    e.preventDefault();
   };
 
   const handleWheel = useCallback((e: WheelEvent) => {
@@ -1220,7 +1600,23 @@ const CustomChart: React.FC<CustomChartProps> = ({
     };
   }, [draw, handleWheel]);
 
-  useEffect(() => { draw(); }, [draw, data, trades, drawings]);
+  useEffect(() => { draw(); }, [draw, data, trades, drawings, selectedIds, selectedDrawingId, hoveredDrawingId, previewDrawing, previewMouse, snapIndicator]);
+
+  // Live overlay bindings: DrawingLayer positions its SVG handles through the
+  // chart/series converters it receives as props. Those props are set from
+  // refs in the parent, which do NOT re-render the parent on pan / zoom /
+  // replay — so without this, the canvas (fresh getY per draw) moves while
+  // the SVG circles stay frozen on stale coordinates. Cloning here with the
+  // current revision's converters keeps every tool's handles glued to its art.
+  const liveChildren = React.useMemo(() => {
+    return React.Children.map(children, child => {
+      if (!React.isValidElement(child)) return child;
+      return React.cloneElement(child as React.ReactElement<any>, {
+        chart: mockApi.chart,
+        series: mockApi.series,
+      });
+    });
+  }, [children, mockApi, chartRevision]);
 
   return (
     <div ref={containerRef} className="w-full h-full relative overflow-hidden bg-black cursor-crosshair">
@@ -1230,9 +1626,12 @@ const CustomChart: React.FC<CustomChartProps> = ({
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
         onMouseLeave={handleMouseLeave}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
         className="w-full h-full block touch-none"
       />
-      {children}
+      {liveChildren}
     </div>
   );
 };

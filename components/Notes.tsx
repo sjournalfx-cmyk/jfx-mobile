@@ -498,285 +498,204 @@ const Notes: React.FC<NotesProps> = ({
 
   return (
     <div className={`flex flex-col h-full w-full font-sans overflow-hidden ${isResizing ? 'cursor-nwse-resize select-none' : ''}`} style={{ backgroundColor: 'var(--note-default-bg)', color: 'var(--notebook-text)' }}>
-      {/* Header */}
+      {/* Header — minimal, typography-first (Bear / Apple Notes) */}
       <header
-        className="sticky top-0 grid grid-cols-[300px_1fr_300px] items-center px-8 py-1.5 border-b shrink-0 z-30 backdrop-blur-md"
+        className="sticky top-0 z-30 shrink-0 border-b backdrop-blur-xl"
         style={{
-          backgroundColor: isDarkMode ? 'rgba(10, 10, 10, 0.8)' : 'rgba(255, 255, 255, 0.8)',
+          backgroundColor: isDarkMode ? 'rgba(8,8,8,0.9)' : 'rgba(255,255,255,0.85)',
           borderColor: 'var(--notebook-divider)'
         }}
       >
-        <div className="flex items-center gap-4 overflow-visible">
-          {[
-            { id: 'NOTES', icon: Lightbulb, title: 'Notes' },
-            { id: 'ARCHIVE', icon: Archive, title: 'Archive' },
-            { id: 'TRASH', icon: Trash2, title: 'Trash' },
-            { id: 'EDIT_LABELS', icon: Tag, title: 'Labels' },
-          ].map((item) => (
+        <div className="flex items-center gap-3 px-4 sm:px-6 py-3">
+          <div className="flex items-center gap-1">
+            <h1 className="text-[15px] font-bold tracking-tight mr-2 hidden sm:block" style={{ color: 'var(--notebook-text)' }}>Notebook</h1>
+            {[
+              { id: 'NOTES', label: 'All' },
+              { id: 'ARCHIVE', label: 'Archive' },
+              { id: 'TRASH', label: 'Trash' },
+            ].map((item) => (
+              <button
+                key={item.id}
+                onClick={() => {
+                  const next = item.id as SidebarSection;
+                  setCurrentSection(next);
+                  setActiveLabel(null);
+                }}
+                className={`px-3 py-1.5 rounded-full text-[12px] font-semibold transition-colors ${currentSection === item.id ? 'bg-white text-black' : 'text-zinc-500 hover:text-zinc-200 hover:bg-white/5'}`}
+              >
+                {item.label}
+              </button>
+            ))}
             <button
-              key={item.id}
-              onClick={() => {
-                const next = item.id as SidebarSection;
-                setCurrentSection(next);
-                if (next !== 'EDIT_LABELS') setActiveLabel(null);
-              }}
-              aria-current={currentSection === item.id ? 'page' : undefined}
-              className={`flex items-center gap-2 py-2.5 transition-all relative group shrink-0`}
-              title={item.title}
+              onClick={() => setCurrentSection('EDIT_LABELS')}
+              className={`px-3 py-1.5 rounded-full text-[12px] font-semibold transition-colors ${currentSection === 'EDIT_LABELS' ? 'bg-white text-black' : 'text-zinc-500 hover:text-zinc-200 hover:bg-white/5'}`}
             >
-              <item.icon className={`w-[18px] h-[18px] shrink-0 transition-colors ${
-                currentSection === item.id
-                  ? 'text-[#FF4F00]'
-                  : 'text-[var(--notebook-muted)] group-hover:text-[var(--notebook-text)]'
-              }`} />
-              <span className={`text-[9px] font-bold uppercase tracking-widest transition-colors ${
-                currentSection === item.id
-                  ? 'text-[#FF4F00]'
-                  : 'text-[var(--notebook-muted)] group-hover:text-[var(--notebook-text)]'
-              }`}>
-                {item.title}
-              </span>
-              {currentSection === item.id && (
-                <div className="absolute -bottom-[7.5px] left-0 right-0 h-0.5 bg-[#FF4F00] rounded-full" />
-              )}
+              Labels
             </button>
-          ))}
-        </div>
+          </div>
 
-        <div className="flex justify-center">
-          <div className={`w-full max-w-[400px] relative flex items-center rounded-lg transition-all group bg-[var(--notebook-hover)] focus-within:bg-[var(--note-default-bg)] focus-within:ring-1 focus-within:ring-[#FF4F00]/20`}>
-            <div className={`pl-2.5 pr-1.5 text-[var(--notebook-muted)] group-focus-within:text-[#FF4F00]`}>
-              <Search className="w-4 h-4" />
+          <div className="flex-1 flex justify-center max-w-[360px] mx-auto hidden sm:flex">
+            <div className="w-full relative flex items-center rounded-full bg-zinc-900 border border-zinc-800 focus-within:border-zinc-700 focus-within:bg-zinc-900 transition-colors">
+              <Search className="w-3.5 h-3.5 ml-3 text-zinc-500 shrink-0" />
+              <input
+                id="notes-search-input"
+                name="search"
+                aria-label="Search your notes"
+                type="text"
+                placeholder="Search notes"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full bg-transparent outline-none py-2 pl-2 pr-3 text-[13px] placeholder:text-zinc-500"
+                style={{ color: 'var(--notebook-text)' }}
+              />
             </div>
+          </div>
+
+          <div className="flex items-center gap-1 ml-auto">
+            <HeaderIcon icon={<RotateCcw className="w-4 h-4" />} title="Reset view" onClick={handleResetView} />
+            <HeaderIcon icon={<Settings className="w-4 h-4" />} title="Settings" onClick={() => onViewChange('settings')} />
+          </div>
+        </div>
+        {/* Mobile search */}
+        <div className="px-4 pb-3 sm:hidden">
+          <div className="w-full relative flex items-center rounded-full bg-zinc-900 border border-zinc-800">
+            <Search className="w-3.5 h-3.5 ml-3 text-zinc-500 shrink-0" />
             <input
-              id="notes-search-input"
-              name="search"
               aria-label="Search your notes"
               type="text"
-              placeholder="Search your notes..."
+              placeholder="Search notes"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full bg-transparent outline-none py-1.5 text-xs placeholder:opacity-50"
+              className="w-full bg-transparent outline-none py-2 pl-2 pr-3 text-[13px] placeholder:text-zinc-500"
               style={{ color: 'var(--notebook-text)' }}
             />
           </div>
         </div>
-
-        <div className="flex items-center gap-2 justify-self-end">
-          <HeaderIcon icon={<RotateCcw className="w-[17px] h-[17px]" />} title="Reset view" onClick={handleResetView} />
-          <HeaderIcon icon={<Settings className="w-[17px] h-[17px]" />} title="Settings" onClick={() => onViewChange('settings')} />
-        </div>
       </header>
 
-      {/* Main Content Area */}
-      <div className="flex flex-1 overflow-hidden relative">
-        <div className={`flex flex-1 overflow-hidden transition-all duration-300`}>
-            {/* Left Side: Scrollable Notes List */}
-            <aside className="w-[340px] xl:w-[380px] flex flex-col border-r shrink-0 overflow-y-auto custom-scrollbar transition-all duration-300" style={{ backgroundColor: 'var(--note-default-bg)', borderColor: 'var(--notebook-divider)' }}>
-                <div className="p-4 space-y-4">
-                    {currentSection === 'EDIT_LABELS' && (
-                        <div className="rounded-2xl border border-[#FF4F00]/20 bg-[#FF4F00]/5 p-4">
-                            <div className="flex items-center justify-between gap-3 mb-3">
-                                <div>
-                                    <p className="text-[10px] font-black uppercase tracking-widest text-[#FF4F00]">Label Browser</p>
-                                    <p className="text-xs opacity-60 mt-1">Filter notebook cards by label.</p>
-                                </div>
-                                {activeLabel && (
-                                    <button
-                                        onClick={() => setActiveLabel(null)}
-                                        aria-label="Clear label filter"
-                                        className="text-[10px] font-black uppercase tracking-widest text-[#FF4F00] hover:text-[#E64600]"
-                                    >
-                                        Clear
-                                    </button>
-                                )}
-                            </div>
-                            <div className="flex flex-wrap gap-2">
-                                <button
-                                    onClick={() => setActiveLabel(null)}
-                                    aria-label="Show all labels"
-                                    className={`px-3 py-1.5 rounded-full text-[10px] font-black uppercase tracking-widest border transition-colors ${!activeLabel ? 'border-[#FF4F00] bg-[#FF4F00] text-white' : 'border-[var(--notebook-divider)] text-[var(--notebook-muted)] hover:text-[var(--notebook-text)]'}`}
-                                >
-                                    All Labels
-                                </button>
-                                {availableLabels.map(label => (
-                                    <button
-                                        key={label}
-                                        onClick={() => setActiveLabel(label)}
-                                        aria-label={`Filter by label ${label}`}
-                                        className={`px-3 py-1.5 rounded-full text-[10px] font-black uppercase tracking-widest border transition-colors ${activeLabel === label ? 'border-[#FF4F00] bg-[#FF4F00] text-white' : 'border-[var(--notebook-divider)] text-[var(--notebook-muted)] hover:text-[var(--notebook-text)]'}`}
-                                    >
-                                        {label}
-                                    </button>
-                                ))}
-                            </div>
-                            {availableLabels.length === 0 && (
-                                <p className="text-xs opacity-50 mt-3 leading-relaxed">No labels yet. Add labels from the note editor menu when you're ready.</p>
-                            )}
-                        </div>
-                    )}
+      {/* Notion-style single column — no split screen */}
+      <div className="flex-1 overflow-y-auto custom-scrollbar bg-[#050505]">
+        <div className="max-w-[720px] mx-auto px-4 sm:px-6 pt-0 pb-24">
 
-                    <AnimatePresence initial={false} mode="popLayout">
-                        {visiblePinned.length > 0 && (
-                            <motion.div
-                                key="pinned-section"
-                                initial={{ opacity: 0, y: -10 }}
-                                animate={{ opacity: 1, y: 0 }}
-                                exit={{ opacity: 0, y: -10 }}
-                                className="mb-8"
-                            >
-                                <h2 className="text-[0.65rem] font-black tracking-widest mb-4 uppercase pl-2 opacity-50">Pinned</h2>
-                                <div className="flex flex-col gap-3">
-                                    <DndContext
-                                        sensors={sensors}
-                                        collisionDetection={closestCenter}
-                                        onDragEnd={(e) => handleDragEndNotes(e, visiblePinned, true)}
-                                    >
-                                        <SortableContext items={visiblePinned.map(n => n.id)} strategy={verticalListSortingStrategy}>
-                                            <AnimatePresence mode="popLayout">
-                                                {visiblePinned.map(note => (
-                                                    <SortableWrapper key={note.id} id={note.id}>
-                                                        <NoteCard
-                                                            note={note}
-                                                            onClick={(n) => setSelectedNoteId(n.id)}
-                                                            onPin={handlePinNote}
-                                                            onArchive={handleArchiveNote}
-                                                            onDelete={(e, n) => { e.stopPropagation(); void handleDeleteNote(n); }}
-                                                            onRestore={handleRestoreNote}
-                                                        />
-                                                    </SortableWrapper>
-                                                ))}
-                                            </AnimatePresence>
-                                        </SortableContext>
-                                    </DndContext>
-                                </div>
-                            </motion.div>
-                        )}
-
-                        {(visiblePinned.length > 0 || visibleOther.length > 0) ? (
-                            <motion.div key="others-section" layout>
-                                {visiblePinned.length > 0 && visibleOther.length > 0 && (
-                                    <h2 className="text-[0.65rem] font-black tracking-widest mb-4 uppercase pl-2 opacity-50">Others</h2>
-                                )}
-                                <div className="flex flex-col gap-3">
-                                    <DndContext
-                                        sensors={sensors}
-                                        collisionDetection={closestCenter}
-                                        onDragEnd={(e) => handleDragEndNotes(e, visibleOther, false)}
-                                    >
-                                        <SortableContext items={visibleOther.map(n => n.id)} strategy={verticalListSortingStrategy}>
-                                            <AnimatePresence mode="popLayout">
-                                                {visibleOther.map(note => (
-                                                    <SortableWrapper key={note.id} id={note.id}>
-                                                        <NoteCard
-                                                            note={note}
-                                                            onClick={(n) => setSelectedNoteId(n.id)}
-                                                            onPin={handlePinNote}
-                                                            onArchive={handleArchiveNote}
-                                                            onDelete={(e, n) => { e.stopPropagation(); void handleDeleteNote(n); }}
-                                                            onRestore={handleRestoreNote}
-                                                        />
-                                                    </SortableWrapper>
-                                                ))}
-                                            </AnimatePresence>
-                                        </SortableContext>
-                                    </DndContext>
-                                </div>
-                            </motion.div>
-                        ) : (
-                            <motion.div
-                                key="empty-state"
-                                initial={{ opacity: 0 }}
-                                animate={{ opacity: 1 }}
-                                className="flex flex-col items-center justify-center py-20 opacity-20"
-                            >
-                                <Lightbulb className="w-16 h-16 mb-4" />
-                                <p className="text-sm font-bold uppercase tracking-wider">{emptyTitle}</p>
-                                <p className="text-xs mt-2 max-w-2xl leading-relaxed whitespace-normal break-normal">{emptyDescription}</p>
-                            </motion.div>
-                        )}
-                    </AnimatePresence>
-
-                    {hasMore && <div ref={sentinelRef} className="h-px w-full" aria-hidden="true" />}
-                    {hasMore && (
-                        <p className="text-center text-[10px] uppercase tracking-widest opacity-40 pb-2">
-                            Showing {shownCount} of {totalCount}
-                        </p>
-                    )}
-                </div>
-            </aside>
-
-            {/* Right Side: Workspace Canvas */}
-            <main className={`flex-1 overflow-y-auto custom-scrollbar flex flex-col items-center py-6 sm:py-12 px-4 sm:px-8 pb-24 sm:pb-12 relative bg-[var(--note-default-bg)]`}>
-
-              <div
-                ref={canvasPaneRef}
-                className={`relative transition-all duration-300 ${isResizing ? 'ring-2 ring-[#FF4F00]/50' : ''}`}
-                style={{
-                  width: `${canvasWidth}px`,
-                  height: canvasHeight > 0 ? `${canvasHeight}px` : 'auto',
-                  minWidth: '320px',
-                }}
+          {selectedNote ? (
+            /* Full-page editor — like opening a Notion page */
+            <div className="animate-in fade-in duration-200 pt-6">
+              <button
+                onClick={() => setSelectedNoteId(null)}
+                className="mb-4 text-[13px] font-medium text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5"
               >
-                {selectedNote ? (
-                  <div className="w-full flex justify-center animate-in fade-in slide-in-from-bottom-4 duration-500 ease-spring">
-                    <NoteEditor
-                      note={selectedNote}
-                      onClose={(info) => {
+                ← Back to notes
+              </button>
+              <NoteEditor
+                note={selectedNote}
+                onClose={(info) => {
                   setSelectedNoteId(null);
                   if (info?.saved) pushToast('success', 'All changes saved', 'Your note is up to date.');
                 }}
-                      onUpdate={handleUpdateKeepNote}
-                      onDelete={handleDeleteNote}
-                      onRestore={handleRestoreById}
-                      onDuplicate={handleDuplicateNote}
-                      canvasWidth={canvasWidth}
-                      setCanvasWidth={setCanvasWidth}
-                    />
-                  </div>
-                ) : (
-                  <div className="flex flex-col items-center">
-                    <div className="w-full mb-20">
-                      <CreateArea
-                        onCreate={handleCreateNote}
-                        canvasWidth={canvasWidth}
-                        setCanvasWidth={setCanvasWidth}
-                      />
-                    </div>
-
-                    <div className={`w-full flex flex-col items-center text-center opacity-10 select-none pointer-events-none mt-12 text-[var(--notebook-text)]`}>
-                            <div className="mb-6">
-                               <Lightbulb className="w-32 h-32 mx-auto stroke-1" />
-                            </div>
-                            <h3 className="text-3xl font-black uppercase tracking-tight">Your Ideas Await</h3>
-                            <p className="mt-2 text-lg font-medium">Select a note from the list to refine your thoughts</p>
-                    </div>
-                  </div>
-                )}
-
-                {/* Canvas Resize Handle */}
-                <div
-                  onMouseDown={startResizing}
-                  className={`absolute bottom-0 right-0 w-10 h-10 flex items-center justify-center cursor-nwse-resize z-50 group pointer-events-auto
-                    ${isResizing ? 'text-[#FF4F00]' : 'text-zinc-500 opacity-0 group-hover:opacity-100'}
-                    hover:opacity-100 transition-all`}
-                  title="Resize canvas"
-                >
-                  <svg
-                    className="w-6 h-6 rotate-45 transform"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="3"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <line x1="16" y1="21" x2="21" y2="16" />
-                    <line x1="11" y1="21" x2="21" y2="11" />
-                  </svg>
-                </div>
+                onUpdate={handleUpdateKeepNote}
+                onDelete={handleDeleteNote}
+                onRestore={handleRestoreById}
+                onDuplicate={handleDuplicateNote}
+                canvasWidth={canvasWidth}
+                setCanvasWidth={setCanvasWidth}
+              />
+            </div>
+          ) : (
+            <>
+              {/* Create — frozen at top while notes scroll underneath */}
+              <div className="sticky top-0 z-20 -mx-4 sm:-mx-6 px-4 sm:px-6 py-4 bg-[#050505]/95 backdrop-blur-sm">
+                <CreateArea
+                  onCreate={handleCreateNote}
+                  canvasWidth={canvasWidth}
+                  setCanvasWidth={setCanvasWidth}
+                />
               </div>
-            </main>
+
+              {/* Label filter — inline chips only when in labels mode */}
+              {currentSection === 'EDIT_LABELS' && (
+                <div className="flex flex-wrap gap-1.5 mb-6">
+                  <button
+                    onClick={() => setActiveLabel(null)}
+                    className={`px-3 py-1 rounded-full text-[12px] font-medium border transition-colors ${!activeLabel ? 'bg-white text-black border-white' : 'border-zinc-800 text-zinc-400 hover:text-zinc-200'}`}
+                  >
+                    All
+                  </button>
+                  {availableLabels.map(label => (
+                    <button
+                      key={label}
+                      onClick={() => setActiveLabel(label)}
+                      className={`px-3 py-1 rounded-full text-[12px] font-medium border transition-colors ${activeLabel === label ? 'bg-white text-black border-white' : 'border-zinc-800 text-zinc-400 hover:text-zinc-200'}`}
+                    >
+                      #{label}
+                    </button>
+                  ))}
+                  {availableLabels.length === 0 && (
+                    <span className="text-[12px] text-zinc-500 py-1">No labels yet — add one from a note.</span>
+                  )}
+                </div>
+              )}
+
+              {/* Notes — single vertical stack, Notion-like */}
+              <div className="space-y-3">
+                <AnimatePresence initial={false} mode="popLayout">
+                  {visiblePinned.length > 0 && (
+                    <motion.div
+                      key="pinned"
+                      initial={{ opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      exit={{ opacity: 0 }}
+                      className="space-y-3 mb-6"
+                    >
+                      <h2 className="text-[11px] font-semibold tracking-widest uppercase text-zinc-500">Pinned</h2>
+                      <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={(e) => handleDragEndNotes(e, visiblePinned, true)}>
+                        <SortableContext items={visiblePinned.map(n => n.id)} strategy={verticalListSortingStrategy}>
+                          <div className="space-y-2.5">
+                            <AnimatePresence mode="popLayout">
+                              {visiblePinned.map(note => (
+                                <SortableWrapper key={note.id} id={note.id}>
+                                  <NoteCard note={note} onClick={(n) => setSelectedNoteId(n.id)} onPin={handlePinNote} onArchive={handleArchiveNote} onDelete={(e, n) => { e.stopPropagation(); void handleDeleteNote(n); }} onRestore={handleRestoreNote} />
+                                </SortableWrapper>
+                              ))}
+                            </AnimatePresence>
+                          </div>
+                        </SortableContext>
+                      </DndContext>
+                    </motion.div>
+                  )}
+
+                  {(visiblePinned.length > 0 || visibleOther.length > 0) ? (
+                    <motion.div key="others" layout className="space-y-3">
+                      {visiblePinned.length > 0 && visibleOther.length > 0 && (
+                        <h2 className="text-[11px] font-semibold tracking-widest uppercase text-zinc-500">Others</h2>
+                      )}
+                      <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={(e) => handleDragEndNotes(e, visibleOther, false)}>
+                        <SortableContext items={visibleOther.map(n => n.id)} strategy={verticalListSortingStrategy}>
+                          <div className="space-y-2.5">
+                            <AnimatePresence mode="popLayout">
+                              {visibleOther.map(note => (
+                                <SortableWrapper key={note.id} id={note.id}>
+                                  <NoteCard note={note} onClick={(n) => setSelectedNoteId(n.id)} onPin={handlePinNote} onArchive={handleArchiveNote} onDelete={(e, n) => { e.stopPropagation(); void handleDeleteNote(n); }} onRestore={handleRestoreNote} />
+                                </SortableWrapper>
+                              ))}
+                            </AnimatePresence>
+                          </div>
+                        </SortableContext>
+                      </DndContext>
+                    </motion.div>
+                  ) : (
+                    <motion.div key="empty" initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="flex flex-col items-center justify-center py-16 text-center">
+                      <Lightbulb className="w-12 h-12 mb-3 text-zinc-700" />
+                      <p className="text-[13px] font-semibold text-zinc-400">{emptyTitle}</p>
+                      <p className="text-[12px] text-zinc-600 mt-1 max-w-sm">{emptyDescription}</p>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+
+                {hasMore && <div ref={sentinelRef} className="h-px w-full" />}
+                {hasMore && <p className="text-center text-[11px] text-zinc-600 pt-2">Showing {shownCount} of {totalCount}</p>}
+              </div>
+            </>
+          )}
         </div>
       </div>
     </div>
@@ -827,7 +746,7 @@ const SortableWrapper = React.forwardRef<HTMLDivElement, { id: string, children:
 const HeaderIcon = ({ icon, title, onClick }: { icon: React.ReactNode, title: string, onClick?: () => void }) => (
     <button
       onClick={onClick}
-      className={`p-2.5 rounded-xl transition-all active:scale-95 hover:bg-[var(--notebook-hover)] text-[var(--notebook-muted)] hover:text-[var(--notebook-text)]`}
+      className="w-8 h-8 flex items-center justify-center rounded-full text-zinc-500 hover:text-zinc-200 hover:bg-white/5 transition-colors"
       title={title}
       aria-label={title}
     >

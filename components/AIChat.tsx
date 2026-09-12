@@ -15,13 +15,17 @@ import { useToast } from './ui/Toast';
 
 // Paid data proxies (/api/fmp, /api/finnhub) require an authenticated Supabase
 // session server-side; attach the access token so logged-in users keep working.
+// Native-safe: prefix relative /api/* with the hosted backend URL inside the
+// Capacitor APK (no local backend there) via apiUrl().
 const authedFetch = async (url: string): Promise<Response> => {
+  const { apiUrl } = await import('../lib/capacitor');
+  const finalUrl = url.startsWith('/') ? apiUrl(url) : url;
   try {
     const { getSessionToken } = await import('../lib/supabase');
     const token = await getSessionToken();
-    return await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : undefined });
+    return await fetch(finalUrl, { headers: token ? { Authorization: `Bearer ${token}` } : undefined });
   } catch {
-    return fetch(url);
+    return fetch(finalUrl);
   }
 };
 
@@ -456,6 +460,7 @@ interface AIChatProps {
   isBridgeOnline?: boolean;
   onAddNote?: (note: Note) => Promise<Note | undefined>;
   onOpenSettings?: () => void;
+  onBackToHome?: () => void;
 }
 
 const STRATEGY_SECTION_ORDER = ['IDENTITY', 'MARKET_SELECTION', 'CORE_EDGE', 'RISK', 'STRATEGY_RULES', 'EXECUTION_FLOW', 'EXIT_PROTOCOL', 'ROUTINE', 'REVIEW'];
@@ -931,8 +936,8 @@ const formatForexFactoryCalendarMarkdown = (events: ForexFactoryEvent[]): string
   return md;
 };
 
-// --- Slash Commands ---
-const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], userProfile, dailyBias = [], eaSession, lastKnownBridgeBalance, isBridgeOnline = false, onAddNote, onOpenSettings }) => {
+// --- Slash Commands --
+const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], userProfile, dailyBias = [], eaSession, lastKnownBridgeBalance, isBridgeOnline = false, onAddNote, onOpenSettings, onBackToHome }) => {
   const challengeOptions = useMemo(() => ([
     { id: 'emotions', label: 'Emotional Trading', desc: 'FOMO, revenge trading, fear of missing out', icon: <Brain size={20} /> },
     { id: 'discipline', label: 'Lack of Discipline', desc: 'Skipping trades, not following rules', icon: <ListChecks size={20} /> },
@@ -1608,9 +1613,10 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
         const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
         const from = new Date().toISOString().split('T')[0];
         const to = new Date(Date.now() + 7 * 86400000).toISOString().split('T')[0];
-        const calRes = await fetch(`/api/economic-calendar?from=${from}&to=${to}&tz=${encodeURIComponent(tz)}`);
-        const calPayload = await calRes.json().catch(() => ({}));
-        const events: ForexFactoryEvent[] = Array.isArray(calPayload) ? calPayload : calPayload?.data ?? calPayload?.events ?? [];
+        // Native-safe: uses hosted API on web, direct CDN fallback in APK.
+        const { fetchEconomicCalendar } = await import('../lib/economicCalendarClient');
+        const calPayload = await fetchEconomicCalendar({ from, to, tz });
+        const events: ForexFactoryEvent[] = Array.isArray(calPayload) ? calPayload as unknown as ForexFactoryEvent[] : (calPayload as any)?.data ?? (calPayload as any)?.events ?? [];
         const calendarMd = formatForexFactoryCalendarMarkdown(events);
         processResponse(calendarMd, (Date.now() + 1).toString(), { contextSummary });
       } catch (error) {
@@ -1650,10 +1656,12 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
       refundDailyCredit(activeCreditMode);
       if (error?.message === "Generation aborted") return;
       console.error("AI Error:", error);
-      const errorMessage = error?.message?.includes('API_KEY')
+      const errorMessage = error?.message?.includes('NETWORK_UNREACHABLE')
+        ? 'Could not reach the AI service. Check your internet connection and try again. (Your message was not sent and no credit was used.)'
+        : error?.message?.includes('API_KEY')
         ? 'AI not configured. Please add the NVIDIA API key to the service.'
-        : error?.message?.includes('timeout')
-        ? 'The AI service took too long to respond. Try a shorter prompt.'
+        : error?.message?.includes('timeout') || error?.message?.includes('504')
+        ? `The AI service took too long to respond (over ${isResearchMode ? '90' : '120'}s). Your credit was refunded — try again or use a shorter prompt.`
         : error?.message?.includes('quota')
         ? 'API quota exceeded. Please try again later.'
         : error?.message?.includes('rate')
@@ -1928,8 +1936,8 @@ User request: ${userRequest}`;
       addToast({
         type: 'error',
         title: `${mode === 'psychology' ? 'Psychology' : 'Scaling'} Error`,
-        message: error?.message?.includes('timeout')
-          ? 'The AI service took too long to respond. Try again with a shorter prompt.'
+        message: error?.message?.includes('timeout') || error?.message?.includes('504')
+          ? 'The AI service took too long to respond (over 120s). Your credit was refunded — try again with a shorter prompt.'
           : `Failed to generate ${mode} plan. Please try again.`,
       });
     } finally {
@@ -2096,8 +2104,8 @@ ${strategyProfile.whyITrade}`;
       addToast({
         type: 'error',
         title: 'Plan Error',
-        message: error?.message?.includes('timeout')
-          ? 'The AI service took too long to respond. Try again with a shorter prompt.'
+        message: error?.message?.includes('timeout') || error?.message?.includes('504')
+          ? 'The AI service took too long to respond (over 120s). Your credit was refunded — try again with a shorter prompt.'
           : 'Failed to architect trading plan.',
       });
     } finally {
@@ -2355,22 +2363,21 @@ ${strategyProfile.whyITrade}`;
   }, [isDarkMode, renderStructuredContent]);
 
   return (
-    <div className={`flex flex-col h-full ${isDarkMode ? 'bg-[#000000]' : 'bg-white'}`}>
-      {/* Header - ChatGPT Style */}
-      <header className={`sticky top-0 z-50 flex items-center justify-between px-4 h-14 border-b ${
-        isDarkMode ? 'bg-[#000000] border-zinc-800' : 'bg-white border-slate-200'
-      }`}>
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-full bg-black dark:bg-black flex items-center justify-center shadow-lg shadow-black/20">
-              <AssistantIcon size={16} className="text-white" />
+    <div className={`flex flex-col h-full w-full max-w-full overflow-hidden overflow-x-hidden ${isDarkMode ? 'bg-[#000000]' : 'bg-white'}`}>
+      {/* Header — minimal, back to home */}
+      <header className={`shrink-0 flex items-center justify-between px-3 h-[52px] border-b ${isDarkMode ? 'bg-[#000000] border-zinc-900' : 'bg-white border-slate-200'}`}>
+        <div className="flex items-center gap-2 min-w-0">
+          {onBackToHome && (
+            <button onClick={onBackToHome} className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${isDarkMode ? 'hover:bg-zinc-900 text-zinc-400 hover:text-white' : 'hover:bg-slate-100 text-slate-500'}`} aria-label="Back to home">
+              <ArrowLeft size={18} />
+            </button>
+          )}
+          <div className="w-7 h-7 rounded-full bg-white flex items-center justify-center shrink-0">
+              <AssistantIcon size={13} className="text-black" />
             </div>
-            <div className="flex flex-col">
-              <h2 className={`text-lg font-semibold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
+            <h2 className={`text-[14px] font-semibold truncate ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
                 {assistantLabel}
               </h2>
-            </div>
-          </div>
         </div>
         
         {/* Model Switcher & New Chat */}
@@ -2894,9 +2901,10 @@ ${strategyProfile.whyITrade}`;
         )}
       </AnimatePresence>
 
-      {/* Main Chat Area - Simple ChatGPT-style */}
+      {/* Main Chat Area — vertical scroll, no horizontal scroll, zoomed-out minimal */}
       {!showWizard && (
-      <main ref={chatContainerRef} className="flex-1 overflow-y-auto custom-scrollbar relative pb-24 sm:pb-0">
+      <main ref={chatContainerRef} className="flex-1 overflow-y-auto overflow-x-hidden custom-scrollbar relative overscroll-y-contain w-full max-w-full min-w-0">
+        <div className="w-full max-w-full min-w-0 overflow-x-hidden">
         <AnimatePresence mode="popLayout">
           {messages.length === 0 && !showWizard ? (
             <motion.div 
@@ -3020,13 +3028,14 @@ ${strategyProfile.whyITrade}`;
             )}
           </AnimatePresence>
         </div>
+        </div>
       </main>
       )}
 
-      {/* Chat Input Area - ChatGPT Style */}
+      {/* Chat Input Area — minimal ChatGPT / Claude style */}
       {!showWizard && (
-      <div className={`${isDarkMode ? 'bg-[#000000]' : 'bg-white'}`}>
-        <div className="max-w-4xl mx-auto px-4 py-4">
+      <div className={`sticky bottom-0 z-40 safe-area-inset-bottom ${isDarkMode ? 'bg-[#000000]' : 'bg-white'}`}>
+        <div className="max-w-[760px] mx-auto px-3 sm:px-4 py-3">
           
           {/* Features Menu */}
           <AnimatePresence>
@@ -3035,7 +3044,7 @@ ${strategyProfile.whyITrade}`;
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: 10 }}
-                className={`features-menu mb-4 p-4 rounded-2xl shadow-lg ${
+                className={`features-menu mb-4 p-4 rounded-2xl shadow-lg max-h-[40vh] overflow-y-auto custom-scrollbar ${
                   isDarkMode ? 'bg-black/95' : 'bg-slate-50/95'
                 }`}
               >
@@ -3107,7 +3116,7 @@ ${strategyProfile.whyITrade}`;
                 initial={{ opacity: 0, y: 10, scale: 0.98 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: 10, scale: 0.98 }}
-                className={`forge-menu mb-4 p-4 rounded-2xl border ${
+                className={`forge-menu mb-4 p-4 rounded-2xl border max-h-[40vh] overflow-y-auto custom-scrollbar ${
                   isDarkMode ? 'bg-black border-zinc-700' : 'bg-slate-50 border-slate-200'
                 }`}
               >
@@ -3147,10 +3156,10 @@ ${strategyProfile.whyITrade}`;
             )}
           </AnimatePresence>
 
-            {/* Input Area - ChatGPT Style */}
-            <div className={`relative rounded-[22px] border shadow-sm ${
+            {/* Input pill — single rounded bar */}
+            <div className={`relative rounded-[24px] border flex items-center shadow-sm ${
               isDarkMode 
-                ? 'bg-black/95 border-zinc-700 focus-within:border-emerald-500' 
+                ? 'bg-zinc-900 border-zinc-800 focus-within:border-zinc-700' 
                 : 'bg-white border-slate-200 focus-within:border-slate-300'
             }`}>
               {(isRecording || pendingVoiceClip) && (
@@ -3210,7 +3219,7 @@ ${strategyProfile.whyITrade}`;
               <div className="relative flex items-center gap-2 p-2">
                 <button
                   onClick={() => { setShowForgeMenu(!showForgeMenu); setShowFeaturesMenu(false); }}
-                  className={`forge-btn shrink-0 p-2.5 rounded-2xl transition-colors ${
+                  className={`forge-btn shrink-0 p-2.5 rounded-2xl min-h-[44px] min-w-[44px] flex items-center justify-center transition-colors ${
                     showForgeMenu
                       ? isDarkMode ? 'bg-emerald-600 text-white' : 'bg-emerald-600 text-white'
                       : isDarkMode ? 'hover:bg-black text-zinc-400' : 'hover:bg-slate-100 text-slate-500'
@@ -3224,7 +3233,7 @@ ${strategyProfile.whyITrade}`;
 
                 <button
                   onClick={() => setShowFeaturesMenu(!showFeaturesMenu)}
-                  className={`features-btn shrink-0 p-2.5 rounded-2xl transition-colors ${
+                  className={`features-btn shrink-0 p-2.5 rounded-2xl min-h-[44px] min-w-[44px] flex items-center justify-center transition-colors ${
                     showFeaturesMenu
                       ? isDarkMode ? 'bg-emerald-600 text-white' : 'bg-emerald-600 text-white'
                       : isDarkMode ? 'hover:bg-black text-zinc-400' : 'hover:bg-slate-100 text-slate-500'
@@ -3263,7 +3272,7 @@ ${strategyProfile.whyITrade}`;
                     backgroundColor: isDarkMode ? ['rgba(16, 185, 129, 0.12)', 'rgba(16, 185, 129, 0.22)', 'rgba(16, 185, 129, 0.12)'] : ['rgba(16, 185, 129, 0.08)', 'rgba(16, 185, 129, 0.16)', 'rgba(16, 185, 129, 0.08)']
                   } : {}}
                   transition={{ repeat: Infinity, duration: 1.4 }}
-                  className={`shrink-0 flex items-center gap-2 px-3 py-2.5 rounded-2xl border transition-colors ${
+                  className={`shrink-0 flex items-center gap-2 px-3 py-2.5 rounded-2xl border min-h-[44px] transition-colors ${
                     isRecording || isTranscribing
                       ? (isDarkMode ? 'border-emerald-500/40 text-emerald-400 bg-emerald-500/10' : 'border-emerald-200 text-emerald-700 bg-emerald-50')
                       : (isDarkMode ? 'border-zinc-700 text-zinc-300 hover:bg-black' : 'border-slate-200 text-slate-700 hover:bg-slate-50')
@@ -3310,7 +3319,7 @@ ${strategyProfile.whyITrade}`;
                     voiceClip: pendingVoiceClip,
                   } : {})} 
                   disabled={(!isGenerating && !canSendMessage) || isRecording || isTranscribing} 
-                  className={`shrink-0 p-2.5 rounded-2xl transition-all active:scale-95 ${
+                  className={`shrink-0 p-2.5 rounded-2xl min-h-[44px] min-w-[44px] flex items-center justify-center transition-all active:scale-95 ${
                     isGenerating
                       ? (isDarkMode ? 'bg-emerald-600 text-white hover:bg-emerald-500' : 'bg-slate-900 text-white hover:bg-slate-800')
                       : (canSendMessage
@@ -3328,24 +3337,10 @@ ${strategyProfile.whyITrade}`;
               </div>
             </div>
             
-            <div className="mt-2 flex flex-col gap-2">
-              <div className={`flex items-start gap-2 text-xs ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>
-                {(isRecording || isTranscribing) && (
-                  isTranscribing
-                    ? <Loader2 size={14} className="mt-0.5 shrink-0 animate-spin text-amber-500" />
-                    : <CircleDot size={14} className="mt-0.5 shrink-0 text-emerald-500" />
-                )}
-                <span>{isRecording || isTranscribing ? <span className="font-medium md:hidden">{voiceStatusLabel}: </span> : null}{voiceStatusHint}</span>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <div className={`text-xs font-medium ${isCreditWarning ? 'text-red-500' : isDarkMode ? 'text-zinc-400' : 'text-slate-500'}`}>
+            <div className="mt-2 flex items-center justify-start">
+              <div className={`text-[11px] font-medium ${isCreditWarning ? 'text-red-500' : isDarkMode ? 'text-zinc-500' : 'text-zinc-400'}`}>
                   {getCurrentCreditLabel()}
                 </div>
-                <div className={`text-right text-xs ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>
-                  <p>{isResearchMode ? 'Research mode uses public context only.' : 'Mentor mode can use your journal, trade, and account context.'}</p>
-                  <p>AI can make mistakes. Verify important information before acting on it.</p>
-                </div>
-              </div>
             </div>
         </div>
       </div>

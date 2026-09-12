@@ -508,9 +508,8 @@ const NoteEditor: React.FC<NoteEditorProps> = ({ note, onClose, onUpdate, onDele
                 />
             )}
         </div>
-        <div className="p-4 flex flex-col gap-4 border-t border-white/5">
-            <div className="flex justify-between items-center">
-                 <div className="flex gap-0.5 items-center">
+        <div className="p-3 flex items-center justify-between border-t border-white/5">
+            <div className="flex gap-1 items-center">
                     {note.isTrashed ? (
                       <>
                         <ToolbarButton
@@ -528,7 +527,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({ note, onClose, onUpdate, onDele
                               ariaExpanded={showMoreMenu}
                             />
                             {showMoreMenu && (
-                                <div role="menu" aria-label="More actions" className="absolute bottom-full left-0 mb-2 w-48 bg-[var(--note-default-bg)] border border-[var(--notebook-divider)] rounded shadow-2xl z-40 py-1">
+                                <div role="menu" aria-label="More actions" className="absolute bottom-full left-0 mb-2 w-48 bg-zinc-900 border border-zinc-800 rounded-xl shadow-2xl z-40 py-1">
                                     <MenuOption icon={<Trash2 className="w-4 h-4" />} label="Delete forever" onClick={handleDelete} />
                                 </div>
                             )}
@@ -536,18 +535,16 @@ const NoteEditor: React.FC<NoteEditorProps> = ({ note, onClose, onUpdate, onDele
                       </>
                     ) : (
                       <>
-                        <ToolbarButton type="button" icon={<BellIcon />} title="Reminders are not configured yet" disabled />
-
                         <div className="relative" ref={colorPickerRef}>
                             <ToolbarButton
                                 type="button"
                                 onClick={() => setShowColorOptions(!showColorOptions)}
-                                icon={<Palette className="w-4 h-4" />}
-                                title="Background options"
+                                icon={<Palette className="w-[18px] h-[18px]" />}
+                                title="Background"
                                 ariaExpanded={showColorOptions}
                             />
                             {showColorOptions && (
-                                <div role="menu" aria-label="Background options" className="absolute bottom-full left-0 mb-3 p-3 bg-[var(--note-default-bg)] border border-[var(--notebook-divider)] rounded-xl shadow-2xl grid grid-cols-6 gap-3 z-50 animate-in fade-in zoom-in-95 duration-150 min-w-[240px]">
+                                <div role="menu" aria-label="Background options" className="absolute bottom-full left-0 mb-3 p-3 bg-zinc-900 border border-zinc-800 rounded-xl shadow-2xl grid grid-cols-6 gap-3 z-50 min-w-[240px]">
                                     {Object.values(NoteColor).map((c) => (
                                         <button
                                             type="button"
@@ -561,24 +558,16 @@ const NoteEditor: React.FC<NoteEditorProps> = ({ note, onClose, onUpdate, onDele
                                             onClick={() => handleColorChange(c)}
                                         >
                                           {color === c && <Check className="w-4 h-4 text-white drop-shadow-md" />}
-                                          {c === NoteColor.DEFAULT && color !== c && (
-                                              <div className="w-4 h-4 rounded-full border border-white/20 relative overflow-hidden">
-                                                  <div className="absolute top-1/2 left-0 w-full h-[1px] bg-red-400 -rotate-45" />
-                                              </div>
-                                          )}
                                         </button>
                                     ))}
                                 </div>
                             )}
                         </div>
 
-                        <ToolbarButton type="button" onClick={handleImageClick} icon={<ImageIcon className="w-4 h-4" />} title="Add Image" />
-                        <ToolbarButton
-                            type="button"
-                            onClick={handleToggleArchive}
-                            icon={<Archive className="w-4 h-4" />}
-                            title={note.isArchived ? "Unarchive" : "Archive"}
-                        />
+                        <ToolbarButton type="button" onClick={handleImageClick} icon={<ImageIcon className="w-[18px] h-[18px]" />} title="Add image" />
+                        <ToolbarButton type="button" icon={<CheckSquare className="w-[18px] h-[18px]" />} title="Toggle checkboxes" onClick={toggleListMode} />
+                        <ToolbarButton type="button" icon={<TableIcon className="w-[18px] h-[18px]" />} title="Add table" onClick={addTable} />
+
                         <div className="relative" ref={moreMenuRef}>
                             <ToolbarButton
                               type="button"
@@ -588,38 +577,19 @@ const NoteEditor: React.FC<NoteEditorProps> = ({ note, onClose, onUpdate, onDele
                               ariaExpanded={showMoreMenu}
                             />
                             {showMoreMenu && (
-                                <div role="menu" aria-label="More actions" className="absolute bottom-full left-0 mb-2 w-48 bg-[var(--note-default-bg)] border border-[var(--notebook-divider)] rounded shadow-2xl z-40 py-1">
-                                    <MenuOption icon={<Trash2 className="w-4 h-4" />} label="Delete note" onClick={handleDelete} />
+                                <div role="menu" aria-label="More actions" className="absolute bottom-full left-0 mb-2 w-52 bg-zinc-900 border border-zinc-800 rounded-xl shadow-2xl z-40 py-1">
+                                    <MenuOption icon={<Archive className="w-4 h-4" />} label={note.isArchived ? "Unarchive" : "Archive"} onClick={handleToggleArchive} />
                                     <MenuOption icon={<Tag className="w-4 h-4" />} label="Add label" onClick={() => { setShowLabelEditor(true); setShowMoreMenu(false); requestAnimationFrame(() => labelInputRef.current?.focus()); }} />
                                     <MenuOption icon={<Copy className="w-4 h-4" />} label="Make a copy" onClick={() => { onDuplicate?.(buildFullNote()); setShowMoreMenu(false); }} />
+                                    <MenuOption icon={<Trash2 className="w-4 h-4" />} label="Delete note" onClick={handleDelete} />
                                 </div>
                             )}
                         </div>
-                        <ToolbarButton type="button" icon={<CheckSquare className="w-4 h-4" />} title="Toggle checkboxes" onClick={toggleListMode} />
-                        <ToolbarButton type="button" icon={<TableIcon className="w-4 h-4" />} title="Add table" onClick={addTable} />
-
-                        <div className="h-4 w-[1px] bg-[var(--notebook-divider)] mx-1" />
-                        <ToolbarButton type="button" icon={<Minus className="w-4 h-4" />} title="Decrease canvas width" onClick={() => adjustWidth(false)} />
-                        <ToolbarButton type="button" icon={<Plus className="w-4 h-4" />} title="Increase canvas width" onClick={() => adjustWidth(true)} />
-                        <div className="h-4 w-[1px] bg-[var(--notebook-divider)] mx-1" />
-
-                        <ToolbarButton type="button" icon={<RotateCcw className="w-4 h-4" />} title="Undo" onClick={handleUndo} disabled={history.index <= 0} />
-                        <ToolbarButton type="button" icon={<RotateCw className="w-4 h-4" />} title="Redo" onClick={handleRedo} disabled={history.index >= history.entries.length - 1} />
                       </>
                     )}
                  </div>
-                 <button type="button" onClick={closeAndReport} className="px-6 py-2 text-[var(--notebook-text)] font-medium text-sm rounded hover:bg-[var(--notebook-hover)] transition-colors">Close</button>
+                 <button type="button" onClick={closeAndReport} className="px-5 py-1.5 bg-white text-black font-semibold text-[13px] rounded-full hover:bg-zinc-200 transition-colors">Close</button>
             </div>
-            <div className="text-[11px] text-[var(--notebook-muted)] text-right">
-                {Boolean(note.createdAt || note.updatedAt) && (
-                  <>
-                    {note.createdAt ? `Created ${formatRelativeTime(note.createdAt)}` : ''}
-                    {note.createdAt && note.updatedAt ? ' · ' : ''}
-                    {note.updatedAt ? `Edited ${formatRelativeTime(note.updatedAt)}` : ''}
-                  </>
-                )}
-            </div>
-        </div>
       </div>
     </div>
   );

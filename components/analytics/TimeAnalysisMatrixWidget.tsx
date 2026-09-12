@@ -119,15 +119,12 @@ export const TimeAnalysisMatrixWidget: React.FC<TimeAnalysisMatrixProps> = ({ tr
   };
 
   return (
-    <div className={`p-6 rounded-3xl border flex flex-col h-full overflow-visible relative ${isDarkMode ? 'bg-black border-zinc-800' : 'bg-white border-slate-200 shadow-md'}`}>
-      <div className="flex items-center justify-between mb-6">
+    <div className="p-4 sm:p-6 rounded-3xl border-0 flex flex-col h-full overflow-hidden relative min-w-0 w-full max-w-full bg-[#0a0a0a] text-white">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between mb-4 sm:mb-6 min-w-0">
         <div className="flex items-center gap-3">
-          <div className="p-2.5 rounded-xl bg-indigo-500/10 text-indigo-500">
-            <Clock size={22} />
-          </div>
           <div>
             <div className="flex items-center gap-2">
-              <h3 className="text-lg font-bold tracking-tight italic uppercase">Time-of-Day Performance</h3>
+              <h3 className="text-[15px] font-semibold tracking-tight text-left">Time-of-Day Performance</h3>
               <Tooltip content="Heatmap showing net P&L for each day-and-hour combination. Green = profitable slot, Red = loss-making slot." isDarkMode={isDarkMode} onInfoClick={onInfoClick}>
                 <HelpCircle size={14} className="opacity-40 cursor-help hover:opacity-100" />
               </Tooltip>
@@ -137,7 +134,7 @@ export const TimeAnalysisMatrixWidget: React.FC<TimeAnalysisMatrixProps> = ({ tr
         </div>
         <div className="flex items-center gap-3">
           {stats.totalTrades > 0 && (
-            <div className="flex gap-3">
+            <div className="flex flex-wrap gap-2 sm:gap-3">
             <div className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 ${stats.maxPnl > 0 ? 'bg-emerald-500/10 text-emerald-500' : 'bg-zinc-500/10 text-zinc-400'}`}>
               <TrendingUp size={14} />
               <span>{stats.maxDay} {stats.maxHour}:00</span>
@@ -148,13 +145,13 @@ export const TimeAnalysisMatrixWidget: React.FC<TimeAnalysisMatrixProps> = ({ tr
             </div>
             </div>
           )}
-          <div className="text-[10px] font-black uppercase tracking-widest opacity-50 text-right">
+          <div className="hidden sm:block text-[10px] font-black uppercase tracking-widest opacity-50 text-right">
             Timezone: {getTimezoneLabel()}
           </div>
         </div>
       </div>
 
-      <div className="flex-1 overflow-x-auto custom-scrollbar pb-2">
+      <div className="flex-1 overflow-x-auto custom-scrollbar pb-2 touch-pan-x overscroll-x-contain" style={{ touchAction: 'pan-x pan-y' }}>
         <div className="min-w-[900px]">
           <div className="flex mb-3 ml-14">
             {hours.map(h => (

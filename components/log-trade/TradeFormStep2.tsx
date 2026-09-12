@@ -47,7 +47,7 @@ export const TradeFormStep2: React.FC<TradeFormStep2Props> = ({
 
     return (
         <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500">
-            <div className="grid grid-cols-2 gap-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
                 <div className="col-span-2 md:col-span-1">
                     <label className="block text-[11px] font-bold uppercase tracking-widest text-zinc-500 mb-2">
                         Trade Direction
@@ -96,7 +96,7 @@ export const TradeFormStep2: React.FC<TradeFormStep2Props> = ({
                 </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
                 <Input
                     label="Entry Price"
                     type="number"
@@ -124,7 +124,7 @@ export const TradeFormStep2: React.FC<TradeFormStep2Props> = ({
                 </p>
             )}
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
                 <Input
                     label="Stop Loss"
                     type="number"

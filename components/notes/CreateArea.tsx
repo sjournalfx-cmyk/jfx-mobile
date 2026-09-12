@@ -376,10 +376,8 @@ const CreateArea: React.FC<CreateAreaProps> = ({ onCreate, canvasWidth, setCanva
               )}
             </div>
 
-            <div className="flex justify-between items-center px-2 pb-2">
-              <div className="flex gap-0 items-center">
-                <ToolbarButton icon={<BellIcon />} title="Reminders are not configured yet" disabled />
-
+            <div className="flex justify-between items-center px-3 py-2.5 border-t border-[var(--notebook-divider)] bg-transparent">
+              <div className="flex gap-1 items-center">
                 <div className="relative" ref={colorPickerRef}>
                   <ToolbarButton
                     onClick={() => setShowColorOptions(o => !o)}
@@ -419,27 +417,16 @@ const CreateArea: React.FC<CreateAreaProps> = ({ onCreate, canvasWidth, setCanva
                     </div>
                   )}
                 </div>
-
-                <ToolbarButton onClick={handleImageClick} icon={<ImageIcon className="w-4 h-4" />} title="Add Image" ariaLabel="Add image" />
-                <ToolbarButton icon={<Archive className="w-4 h-4" />} title="Archive becomes available after saving" disabled />
-                <ToolbarButton icon={<MoreVertical className="w-4 h-4" />} title="More actions become available after saving" disabled />
-                <ToolbarButton icon={<CheckSquare className="w-4 h-4" />} title="Toggle checkboxes" ariaLabel="Toggle checklist" onClick={() => requestSwitch(isList ? 'text' : 'list')} />
-                <ToolbarButton icon={<TableIcon className="w-4 h-4" />} title="Add table" ariaLabel="Add table" onClick={() => requestSwitch('table')} />
-
-                <div className="h-4 w-[1px] bg-[var(--notebook-divider)] mx-1" />
-                <ToolbarButton icon={<Minus className="w-4 h-4" />} title="Decrease canvas width" ariaLabel="Decrease canvas width" onClick={() => adjustWidth(false)} />
-                <ToolbarButton icon={<Plus className="w-4 h-4" />} title="Increase canvas width" ariaLabel="Increase canvas width" onClick={() => adjustWidth(true)} />
-                <div className="h-4 w-[1px] bg-[var(--notebook-divider)] mx-1" />
-
-                <ToolbarButton icon={<RotateCcw className="w-4 h-4" />} title="Undo" disabled />
-                <ToolbarButton icon={<RotateCw className="w-4 h-4" />} title="Redo" disabled />
+                <ToolbarButton onClick={handleImageClick} icon={<ImageIcon className="w-[18px] h-[18px]" />} title="Add image" ariaLabel="Add image" />
+                <ToolbarButton icon={<CheckSquare className="w-[18px] h-[18px]" />} title="Toggle checkboxes" ariaLabel="Toggle checklist" onClick={() => requestSwitch(isList ? 'text' : 'list')} />
+                <ToolbarButton icon={<TableIcon className="w-[18px] h-[18px]" />} title="Add table" ariaLabel="Add table" onClick={() => requestSwitch('table')} />
               </div>
               <div className="flex gap-2 items-center">
                 {hasContent && (
                   <button
                     type="button"
                     onClick={discard}
-                    className="px-4 py-2 text-red-400 font-medium text-sm rounded-md hover:bg-red-400/10 transition-colors"
+                    className="px-3.5 py-1.5 text-zinc-400 font-medium text-[13px] rounded-full hover:bg-white/5 transition-colors"
                   >
                     Discard
                   </button>
@@ -447,9 +434,9 @@ const CreateArea: React.FC<CreateAreaProps> = ({ onCreate, canvasWidth, setCanva
                 <button
                   type="button"
                   onClick={saveAndClose}
-                  className="px-6 py-2 text-[var(--notebook-text)] font-medium text-sm rounded-md hover:bg-[var(--notebook-hover)] transition-colors"
+                  className={`px-5 py-1.5 font-semibold text-[13px] rounded-full transition-colors ${hasContent ? 'bg-white text-black hover:bg-zinc-200' : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'}`}
                 >
-                  {hasContent ? 'Save note' : 'Close'}
+                  {hasContent ? 'Save' : 'Close'}
                 </button>
               </div>
             </div>

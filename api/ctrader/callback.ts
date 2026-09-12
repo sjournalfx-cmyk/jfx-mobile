@@ -4,11 +4,26 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
  * /api/ctrader/callback
  *
  * cTrader ID redirects back to this URL after the user authorises.
- * We simply forward the ?code= to the SPA root so the React app
- * (App.tsx) can intercept it and call /api/ctrader/exchange.
+ * - Web flow: forward the ?code= to the SPA root so the React app
+ *   (App.tsx) can intercept it and call /api/ctrader/exchange.
+ * - Native-app flow (authorize URL carried state=jfx-native): bounce the
+ *   code straight back into the installed app via deep link so the
+ *   Capacitor WebView (which has no local /api backend) can exchange it
+ *   against the hosted API.
  */
+const NATIVE_STATE = 'jfx-native';
+const NATIVE_DEEP_LINK = 'site.jfxjournal.app://ctrader';
+
 export default function handler(req: VercelRequest, res: VercelResponse) {
   const code = req.query.code as string | undefined;
+  const state = req.query.state as string | undefined;
+
+  if (state === NATIVE_STATE && code) {
+    res.setHeader('Location', `${NATIVE_DEEP_LINK}?code=${encodeURIComponent(code)}`);
+    res.status(302).end();
+    return;
+  }
+
   const target = code ? `/?code=${encodeURIComponent(code)}` : '/';
 
   res.setHeader('Location', target);

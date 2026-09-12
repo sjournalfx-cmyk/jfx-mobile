@@ -1,6 +1,6 @@
 import React from 'react';
 import { motion } from 'framer-motion';
-import { Play, Zap } from 'lucide-react';
+import { Play } from 'lucide-react';
 
 interface StartScreenProps {
     isDarkMode: boolean;
@@ -22,9 +22,6 @@ const StartScreen: React.FC<StartScreenProps> = ({
 
                     {/* Header */}
                     <div className="text-center space-y-2">
-                        <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full border border-[#FF4F01]/30 bg-[#FF4F01]/10 text-[#FF4F01] text-[9px] font-black uppercase tracking-[0.2em]">
-                            <Zap size={11} fill="currentColor" /> Backtest Lab
-                        </div>
                         <h1 className={`text-3xl font-black uppercase tracking-tight ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
                             Replay real market history
                         </h1>
