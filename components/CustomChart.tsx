@@ -611,6 +611,46 @@ const CustomChart: React.FC<CustomChartProps> = ({
           }
         }
       }
+      else if (d.type === 'measure') {
+        // Measure tool (TV range tool): dashed line + floating measure label.
+        ctx.save();
+        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = drawColor;
+        ctx.lineWidth = baseWidth;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+        ctx.restore();
+        const mP1 = (d.p1.logical !== undefined ? data[Math.round(d.p1.logical)] : null) || null;
+        void mP1;
+        const priceA = d.p1.price;
+        const priceB = d.p2 ? d.p2.price : d.p1.price;
+        const pts = priceB - priceA;
+        const pct = priceA !== 0 ? (pts / Math.abs(priceA)) * 100 : 0;
+        const bars = d.p2 && d.p1.logical !== undefined && d.p2.logical !== undefined
+          ? Math.abs(Math.round(d.p2.logical) - Math.round(d.p1.logical)) : 0;
+        const sign = pts > 0 ? '+' : '';
+        const mLabel = `${sign}${Number(pts.toFixed(5))} (${sign}${pct.toFixed(2)}%) · ${bars} bars`;
+        ctx.font = 'bold 10px sans-serif';
+        const mW = ctx.measureText(mLabel).width + 14;
+        const mX = Math.min(Math.max((x1 + x2) / 2 - mW / 2, 2), Math.max(2, chartWidth - mW - 2));
+        const mY = Math.min(Math.max((y1 + y2) / 2 - 11, 2), Math.max(2, chartHeight - 24));
+        ctx.fillStyle = isDarkMode ? 'rgba(0,0,0,0.75)' : 'rgba(255,255,255,0.92)';
+        roundRectPath(ctx, mX, mY, mW, 20, 6);
+        ctx.fill();
+        ctx.fillStyle = drawColor;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(mLabel, mX + mW / 2, mY + 10);
+        if (isSelected) {
+          ctx.setLineDash([]);
+          ctx.beginPath(); ctx.fillStyle = '#fff'; ctx.strokeStyle = '#2962ff'; ctx.lineWidth = 2;
+          ctx.rect(x1 - 4, y1 - 4, 8, 8); ctx.fill(); ctx.stroke();
+          ctx.beginPath();
+          ctx.rect(x2 - 4, y2 - 4, 8, 8); ctx.fill(); ctx.stroke();
+        }
+      }
       else if (d.type === 'ray') {
         const ray = getRayCoordinates(x1, y1, x2, y2, chartWidth, chartHeight);
         if (isSelected) { ctx.moveTo(ray.x1, ray.y1); ctx.lineTo(ray.x2, ray.y2); ctx.stroke(); ctx.restore(); ctx.strokeStyle = drawColor; ctx.lineWidth = baseWidth; ctx.setLineDash([]); ctx.beginPath(); }
@@ -671,7 +711,10 @@ const CustomChart: React.FC<CustomChartProps> = ({
       }
       else if (d.type === 'fib') {
         ctx.setLineDash([]);
-        const fibLevels = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
+        const defaultFib = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
+        const fibLevels: number[] = Array.isArray((d as any).fibLevels) && (d as any).fibLevels.length > 0
+          ? (d as any).fibLevels
+          : defaultFib;
         const fibColors = ['#ef4444', '#f59e0b', '#10b981', '#3b82f6', '#8b5cf6', '#ec4899', '#ef4444'];
         const fMinX = Math.min(x1, x2);
         const fMaxX = Math.max(x1, x2);
@@ -681,14 +724,14 @@ const CustomChart: React.FC<CustomChartProps> = ({
 
         fibLevels.forEach((level, i) => {
           const fy = fMinY + fDiff * level;
-          ctx.strokeStyle = fibColors[i];
+          ctx.strokeStyle = fibColors[i % fibColors.length];
           ctx.lineWidth = d.strokeWidth || 1;
           ctx.beginPath();
           ctx.moveTo(fMinX, fy);
           ctx.lineTo(fMaxX, fy);
           ctx.stroke();
           // Level label
-          ctx.fillStyle = fibColors[i];
+          ctx.fillStyle = fibColors[i % fibColors.length];
           ctx.font = 'bold 10px sans-serif';
           ctx.textAlign = 'left';
           ctx.textBaseline = 'middle';
@@ -814,14 +857,71 @@ const CustomChart: React.FC<CustomChartProps> = ({
     });
     ctx.setLineDash([]); // Reset
 
-    // 5c. Magnet snap indicator (TradingView snap dot).
+    // 5c. Magnet snap indicator (TradingView snap dot + price bubble).
     if (snapIndicator) {
+      const coarseSnap = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
       ctx.beginPath();
       ctx.fillStyle = '#2962ff';
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = 2;
-      ctx.arc(snapIndicator.x, snapIndicator.y, 5, 0, Math.PI * 2);
+      ctx.arc(snapIndicator.x, snapIndicator.y, coarseSnap ? 7 : 5, 0, Math.PI * 2);
       ctx.fill(); ctx.stroke();
+      // Price bubble so you can see WHAT you snapped to (TV-style).
+      const snapPriceText = formatPrice(getPriceFromY(snapIndicator.y));
+      ctx.font = 'bold 10px monospace';
+      const snapW = ctx.measureText(snapPriceText).width + 14;
+      const snapX = Math.min(Math.max(snapIndicator.x + 12, 2), Math.max(2, chartWidth - snapW - 2));
+      const snapYc = Math.min(Math.max(snapIndicator.y - 11, 2), Math.max(2, chartHeight - 24));
+      ctx.fillStyle = '#2962ff';
+      roundRectPath(ctx, snapX, snapYc, snapW, 20, 6);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(snapPriceText, snapX + snapW / 2, snapYc + 10);
+    }
+
+    // 5d. Live drawing preview (TV ghost): dashed line from the placed anchor
+    // to the finger/mouse while a 2-step tool is armed.
+    if (previewDrawing && previewMouse) {
+      const pv = previewDrawing as Drawing;
+      const pvP1 = pv.p1.logical !== undefined ? getX(pv.p1.logical) : (mockApi.chart.timeScale().timeToCoordinate(pv.p1.time) ?? previewMouse.x);
+      const pvY1 = getY(pv.p1.price);
+      const pvX2 = previewMouse.x;
+      const pvY2 = previewMouse.y;
+      const pvColor = pv.color || '#2962ff';
+      ctx.save();
+      ctx.setLineDash([5, 4]);
+      ctx.strokeStyle = pvColor;
+      ctx.globalAlpha = 0.85;
+      ctx.lineWidth = Math.max(1, pv.strokeWidth || 1);
+      ctx.beginPath();
+      if (pv.type === 'horizontal') { ctx.moveTo(0, pvY2); ctx.lineTo(chartWidth, pvY2); }
+      else if (pv.type === 'vertical') { ctx.moveTo(pvX2, 0); ctx.lineTo(pvX2, chartHeight); }
+      else if (pv.type === 'rect') {
+        ctx.strokeRect(Math.min(pvP1, pvX2), Math.min(pvY1, pvY2), Math.abs(pvX2 - pvP1), Math.abs(pvY2 - pvY1));
+      } else {
+        ctx.moveTo(pvP1, pvY1);
+        ctx.lineTo(pvX2, pvY2);
+      }
+      ctx.stroke();
+      ctx.restore();
+      // Anchor dot at the placed point + finger dot while armed.
+      const coarsePv = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+      if (coarsePv && pv.type !== 'horizontal' && pv.type !== 'vertical') {
+        ctx.beginPath();
+        ctx.fillStyle = pvColor;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.arc(pvP1, pvY1, 6, 0, Math.PI * 2);
+        ctx.fill(); ctx.stroke();
+        ctx.beginPath();
+        ctx.globalAlpha = 0.6;
+        ctx.arc(pvX2, pvY2, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+        ctx.stroke();
+      }
     }
 
     // 5. Trade Entry & Exit Markers & Arrows
@@ -1380,7 +1480,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
   // ── Touch handlers for mobile: single-finger pan (left/right to view previous candles) + vertical pan, two-finger pinch zoom ──
   const lastTouchRef = useRef<{ x: number; y: number; dist?: number } | null>(null);
 
-  const getTouchPos = (t: Touch) => {
+  const getTouchPos = (t: Touch | React.Touch) => {
     const rect = canvasRef.current?.getBoundingClientRect();
     if (!rect) return null;
     return { x: t.clientX - rect.left, y: t.clientY - rect.top };
@@ -1520,11 +1620,9 @@ const CustomChart: React.FC<CustomChartProps> = ({
   };
 
   const handleTouchEnd = (e: React.TouchEvent) => {
-    const wasSelectDrag = (mouse.current as any)._selectDrag;
-    if (isSelectBarMode && wasSelectDrag && e.touches.length === 0 && selectBarIndex !== null && onSelectBar) {
-      // Tap-to-cut on mobile: after dragging the line, tap confirms. Single tap (no drag distance) cuts immediately.
-      onSelectBar(selectBarIndex);
-    }
+    // Select-bar cutting is owned by the host (tap-without-drag confirms on
+    // touch-end there). The canvas only parks the line while dragging, so a
+    // drag-and-release never cuts by accident (TV confirm model).
     mouse.current.isDown = false;
     (mouse.current as any)._selectDrag = false;
     if (containerRef.current) containerRef.current.style.cursor = isSelectBarMode ? 'ew-resize' : 'crosshair';

@@ -21,6 +21,7 @@ interface DrawingLayerProps {
     onHoverDrawing: (id: string | null) => void;
     onDoubleClickDrawing?: (e: React.MouseEvent, drawing: Drawing) => void;
     onContextMenuDrawing?: (e: React.MouseEvent, drawing: Drawing) => void;
+    onLongPressDrawing?: (drawing: Drawing, x: number, y: number) => void;
     tick: number;
     isLocked: boolean;
     isDarkMode: boolean;
@@ -75,6 +76,7 @@ interface DrawingItemProps {
     onMouseDownHandle: (e: React.MouseEvent, drawingId: string, handle: 'p1' | 'p2' | 'move' | 'target' | 'stop' | 'entry') => void;
     onDoubleClickDrawing?: (e: React.MouseEvent, drawing: Drawing) => void;
     onContextMenuDrawing?: (e: React.MouseEvent, drawing: Drawing) => void;
+    onLongPressDrawing?: (drawing: Drawing, x: number, y: number) => void;
     tick?: number;
 }
 
@@ -96,8 +98,29 @@ const DrawingItem = React.memo<DrawingItemProps>(({
     onMouseDownHandle,
     onDoubleClickDrawing,
     onContextMenuDrawing,
+    onLongPressDrawing,
     tick
 }) => {
+    // Touch double-tap detector (TV parity): two taps <300ms & <24px apart on
+    // the same drawing open its settings. Native dblclick never fires reliably
+    // on mobile (touch preventDefault suppresses compat mouse events).
+    // Keyed per drawing id, so it survives re-renders of the same drawing.
+    const lastTapRef = React.useRef<{ t: number; x: number; y: number } | null>(null);
+    // Long-press (500ms hold, <10px drift) = context menu on the drawing
+    // under the finger. The layer captures drawing touches, so the host's
+    // container long-press never sees them — this is the only path on mobile.
+    const lpTimerRef = React.useRef<number | null>(null);
+    const lpStartRef = React.useRef<{ x: number; y: number } | null>(null);
+    const clearLp = React.useCallback(() => {
+        if (lpTimerRef.current !== null) { window.clearTimeout(lpTimerRef.current); lpTimerRef.current = null; }
+        lpStartRef.current = null;
+    }, []);
+    React.useEffect(() => clearLp, [clearLp]);
+    // Coarse pointers (phones) get bigger visual handles.
+    const isCoarse = React.useMemo(
+        () => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches,
+        []
+    );
     // Calculate coordinates
     const p1Coords = useMemo(() => convertCoordinate(d.p1), [d.p1, convertCoordinate, tick]);
 
@@ -125,6 +148,8 @@ const DrawingItem = React.memo<DrawingItemProps>(({
 
     const commonEvents = {
         cursor: 'pointer' as const,
+        'data-drawing-hit': true,
+        'data-drawing-id': d.id,
         onClick: (e: React.MouseEvent) => {
             e.preventDefault();
             e.stopPropagation();
@@ -153,17 +178,46 @@ const DrawingItem = React.memo<DrawingItemProps>(({
         },
         onTouchStart: (e: React.TouchEvent) => {
             if (!isPreview && !d.isLocked) {
-                // Touch disambiguation (TradingView parity): first tap on an
-                // unselected drawing selects only and lets the event bubble
-                // so the chart can still pan/zoom from it; dragging moves an
-                // already-selected drawing.
-                if (!isSelected) {
-                    onSelectDrawing(d.id, false);
-                    return;
-                }
-                e.stopPropagation();
                 const touch = e.touches[0];
                 if (!touch) return;
+                const now = Date.now();
+                const prev = lastTapRef.current;
+                lastTapRef.current = { t: now, x: touch.clientX, y: touch.clientY };
+                // Double-tap an existing drawing = open its settings (TV parity).
+                if (prev && onDoubleClickDrawing && now - prev.t < 300 &&
+                    Math.hypot(touch.clientX - prev.x, touch.clientY - prev.y) < 24) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    lastTapRef.current = null;
+                    clearLp();
+                    const synthetic = {
+                        clientX: touch.clientX,
+                        clientY: touch.clientY,
+                        preventDefault: () => e.preventDefault(),
+                        stopPropagation: () => e.stopPropagation(),
+                    } as unknown as React.MouseEvent;
+                    onDoubleClickDrawing(synthetic, d);
+                    try { (navigator as any)?.vibrate?.(10); } catch { /* no-op */ }
+                    return;
+                }
+                // TradingView mobile model: press selects AND begins a potential
+                // drag in the same gesture (no lift required). A 4px movement
+                // threshold in the host keeps plain taps from nudging drawings.
+                if (!isSelected) onSelectDrawing(d.id, false);
+                e.stopPropagation();
+                // Arm the hold-for-menu timer (cancelled by lift or drift).
+                clearLp();
+                lpStartRef.current = { x: touch.clientX, y: touch.clientY };
+                if (onLongPressDrawing) {
+                    const hx = touch.clientX;
+                    const hy = touch.clientY;
+                    lpTimerRef.current = window.setTimeout(() => {
+                        lpTimerRef.current = null;
+                        lpStartRef.current = null;
+                        lastTapRef.current = null;
+                        onLongPressDrawing(d, hx, hy);
+                    }, 500);
+                }
                 // Convert touch to mouse-event shape for shared drag handler
                 const synthetic = {
                     ...e,
@@ -177,6 +231,14 @@ const DrawingItem = React.memo<DrawingItemProps>(({
         },
         onMouseEnter: () => !isPreview && onHoverDrawing(d.id),
         onMouseLeave: () => !isPreview && onHoverDrawing(null),
+        onTouchMove: (e: React.TouchEvent) => {
+            // Drift cancels the hold-for-menu timer.
+            const st = lpStartRef.current;
+            const t = e.touches[0];
+            if (st && t && Math.hypot(t.clientX - st.x, t.clientY - st.y) > 10) clearLp();
+        },
+        onTouchEnd: () => { clearLp(); },
+        onTouchCancel: () => { clearLp(); },
     };
 
     // Hit areas use generous transparent stroke (TradingView-easy grab).
@@ -190,6 +252,7 @@ const DrawingItem = React.memo<DrawingItemProps>(({
 
     const hitProps = {
         'data-drawing-hit': true,
+        'data-drawing-id': d.id,
         stroke: isSelected ? 'rgba(41,98,255,0.55)' : 'transparent',
         fill: 'transparent',
         strokeWidth: isSelected ? 3 : 16,
@@ -226,11 +289,11 @@ const DrawingItem = React.memo<DrawingItemProps>(({
             >
                 {/* Larger hit-area for touch (r=22, invisible) - keeps finger target 44px */}
                 <circle cx={hx} cy={hy} r={24} fill="transparent" style={{ cursor: 'grab', touchAction: 'none' } as React.CSSProperties} />
-                {/* Visual handle (smaller, unchanged) */}
-                <circle 
-                    cx={hx} cy={hy} r={6} 
-                    fill="white" stroke="#2962ff" strokeWidth={2.5} 
-                    style={handleStyle} 
+                {/* Visual handle — bigger on coarse pointers so fingers can see the grab */}
+                <circle
+                    cx={hx} cy={hy} r={isCoarse ? 8.5 : 6}
+                    fill="white" stroke="#2962ff" strokeWidth={2.5}
+                    style={handleStyle}
                 />
             </g>
         );
@@ -248,6 +311,7 @@ const DrawingItem = React.memo<DrawingItemProps>(({
 
     switch (d.type) {
         case 'trendline':
+        case 'measure':
             shape = (
                 <line x1={x1} y1={y1} x2={x2} y2={y2} {...hitProps} {...previewProps} />
             );
@@ -392,7 +456,7 @@ const DrawingItem = React.memo<DrawingItemProps>(({
                                 style={{ touchAction: 'none' } as React.CSSProperties}
                             >
                                 <circle cx={rectLeft + rectWidth / 2} cy={targetY} r={24} fill="transparent" style={{ cursor: 'grab', touchAction: 'none' } as React.CSSProperties} />
-                                <circle cx={rectLeft + rectWidth / 2} cy={targetY} r="6" fill={targetColor} stroke="none"
+                                <circle cx={rectLeft + rectWidth / 2} cy={targetY} r={isCoarse ? 8.5 : 6} fill={targetColor} stroke="none"
                                     style={{ cursor: 'grab', opacity: 0.6, filter: 'drop-shadow(0 0 2px rgba(16, 185, 129, 0.3))' }}
                                 />
                             </g>
@@ -403,7 +467,7 @@ const DrawingItem = React.memo<DrawingItemProps>(({
                                 style={{ touchAction: 'none' } as React.CSSProperties}
                             >
                                 <circle cx={rectLeft + rectWidth / 2} cy={stopY} r={24} fill="transparent" style={{ cursor: 'grab', touchAction: 'none' } as React.CSSProperties} />
-                                <circle cx={rectLeft + rectWidth / 2} cy={stopY} r="6" fill={stopColor} stroke="none"
+                                <circle cx={rectLeft + rectWidth / 2} cy={stopY} r={isCoarse ? 8.5 : 6} fill={stopColor} stroke="none"
                                     style={{ cursor: 'grab', opacity: 0.6, filter: 'drop-shadow(0 0 2px rgba(239, 68, 68, 0.3))' }}
                                 />
                             </g>
@@ -414,7 +478,7 @@ const DrawingItem = React.memo<DrawingItemProps>(({
                                 style={{ touchAction: 'none' } as React.CSSProperties}
                             >
                                 <circle cx={rectLeft + rectWidth / 2} cy={entryY} r={24} fill="transparent" style={{ cursor: 'ns-resize', touchAction: 'none' } as React.CSSProperties} />
-                                <circle cx={rectLeft + rectWidth / 2} cy={entryY} r="6" fill="#2962ff" stroke="#fff" strokeWidth={1.5}
+                                <circle cx={rectLeft + rectWidth / 2} cy={entryY} r={isCoarse ? 8.5 : 6} fill="#2962ff" stroke="#fff" strokeWidth={1.5}
                                     style={{ cursor: 'ns-resize' }}
                                 />
                             </g>
@@ -425,7 +489,7 @@ const DrawingItem = React.memo<DrawingItemProps>(({
                                 style={{ touchAction: 'none' } as React.CSSProperties}
                             >
                                 <circle cx={rectLeft} cy={entryY} r={24} fill="transparent" style={{ cursor: 'grab', touchAction: 'none' } as React.CSSProperties} />
-                                <circle cx={rectLeft} cy={entryY} r="6" fill="rgba(255,255,255,0.6)" stroke="none"
+                                <circle cx={rectLeft} cy={entryY} r={isCoarse ? 8.5 : 6} fill="rgba(255,255,255,0.6)" stroke="none"
                                     style={{ cursor: 'grab', filter: 'drop-shadow(0 0 2px rgba(41, 98, 255, 0.3))' }}
                                 />
                             </g>
@@ -436,7 +500,7 @@ const DrawingItem = React.memo<DrawingItemProps>(({
                                 style={{ touchAction: 'none' } as React.CSSProperties}
                             >
                                 <circle cx={rectLeft + rectWidth} cy={entryY} r={24} fill="transparent" style={{ cursor: 'grab', touchAction: 'none' } as React.CSSProperties} />
-                                <circle cx={rectLeft + rectWidth} cy={entryY} r="6" fill="rgba(255,255,255,0.6)" stroke="none"
+                                <circle cx={rectLeft + rectWidth} cy={entryY} r={isCoarse ? 8.5 : 6} fill="rgba(255,255,255,0.6)" stroke="none"
                                     style={{ cursor: 'grab', filter: 'drop-shadow(0 0 2px rgba(41, 98, 255, 0.3))' }}
                                 />
                             </g>
@@ -476,6 +540,7 @@ export const DrawingLayer = React.memo<DrawingLayerProps>(({
     onHoverDrawing,
     onDoubleClickDrawing,
     onContextMenuDrawing,
+    onLongPressDrawing,
     tick,
     isLocked,
     isDarkMode
@@ -534,6 +599,7 @@ export const DrawingLayer = React.memo<DrawingLayerProps>(({
         onMouseDownHandle,
         onDoubleClickDrawing,
         onContextMenuDrawing,
+        onLongPressDrawing,
         tick
     }), [
         selectedDrawingId,
@@ -550,6 +616,7 @@ export const DrawingLayer = React.memo<DrawingLayerProps>(({
         onMouseDownHandle,
         onDoubleClickDrawing,
         onContextMenuDrawing,
+        onLongPressDrawing,
         tick
     ]);
 
@@ -602,6 +669,7 @@ export const DrawingLayer = React.memo<DrawingLayerProps>(({
     if (prevProps.chart !== nextProps.chart) return false;
     if (prevProps.series !== nextProps.series) return false;
     if (prevProps.mousePos !== nextProps.mousePos) return false;
+    if (prevProps.onLongPressDrawing !== nextProps.onLongPressDrawing) return false;
 
     return true;
 });

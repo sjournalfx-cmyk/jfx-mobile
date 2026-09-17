@@ -1,9 +1,9 @@
-import React, { useState, useCallback, useRef } from 'react';
+import React, { useState, useCallback, useRef, useEffect } from 'react';
 import {
     MousePointer2, Slash, ArrowRight,
     Minus, Square, Layers, Trash2, GripVertical, Magnet,
     Lock, Unlock, TrendingUp, TrendingDown, Undo, Redo, MoreHorizontal,
-    ChevronLeft, ChevronUp, Percent, Pin
+    ChevronLeft, ChevronUp, Percent, Pin, Type, Ruler
 } from 'lucide-react';
 import { ToolType } from './types';
 
@@ -20,6 +20,13 @@ const VerticalLineToolIcon = ({ size = 16, strokeWidth = 1.8 }: { size?: number;
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <path d="M12 3v18" />
         <path d="M8 4h8M8 20h8" />
+    </svg>
+);
+
+const ChannelToolIcon = ({ size = 16, strokeWidth = 1.8 }: { size?: number; strokeWidth?: number }) => (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M4 17 17 4" />
+        <path d="M7 20 20 7" />
     </svg>
 );
 
@@ -75,23 +82,52 @@ const TOOLS: { id: ToolType; icon: any; title: string }[] = [
     { id: 'horizontal', icon: Minus, title: 'Horizontal Line (H)' },
     { id: 'vertical', icon: VerticalLineToolIcon, title: 'Vertical Line (N)' },
     { id: 'rect', icon: Square, title: 'Rectangle (B)' },
+    { id: 'channel', icon: ChannelToolIcon, title: 'Parallel Channel (C)' },
     { id: 'long', icon: TrendingUp, title: 'Long Position (L)' },
     { id: 'short', icon: TrendingDown, title: 'Short Position (S)' },
     { id: 'fib', icon: Percent, title: 'Fib Retracement (F)' },
+    { id: 'text', icon: Type, title: 'Text (W)' },
+    { id: 'measure', icon: Ruler, title: 'Measure (U)' },
 ];
 
+const RECENT_KEY = 'jfx_recent_tools';
+const readRecentTools = (): ToolType[] => {
+    try {
+        const raw = localStorage.getItem(RECENT_KEY);
+        const arr: unknown = raw ? JSON.parse(raw) : [];
+        if (!Array.isArray(arr)) return [];
+        return arr.filter((t): t is ToolType => typeof t === 'string');
+    } catch { return []; }
+};
+
 const ToolButton = React.memo(({
-    active, title, onClick, onDoubleClick, pinned, dark, children, vertical,
+    active, title, onClick, onDoubleClick, onLongPress, pinned, dark, children, vertical,
 }: {
-    active: boolean; title: string; onClick: () => void; onDoubleClick?: () => void; pinned?: boolean; dark: boolean;
+    active: boolean; title: string; onClick: () => void; onDoubleClick?: () => void; onLongPress?: () => void; pinned?: boolean; dark: boolean;
     children: React.ReactNode; vertical: boolean;
-}) => (
+}) => {
+    // Long-press a tool = toggle sticky (TV discoverability on touch; the
+    // same action desktop does with double-click).
+    const lpTimer = useRef<number | null>(null);
+    const lpFired = useRef(false);
+    const clearLp = () => { if (lpTimer.current !== null) { window.clearTimeout(lpTimer.current); lpTimer.current = null; } };
+    useEffect(() => clearLp, []);
+    return (
     <button
         onClick={onClick}
         onDoubleClick={onDoubleClick}
-        title={title + (onDoubleClick ? ' (double-click = sticky)' : '')}
+        onContextMenu={(e) => { if (onLongPress) { e.preventDefault(); onLongPress(); } }}
+        onTouchStart={() => {
+            if (!onLongPress) return;
+            lpFired.current = false;
+            clearLp();
+            lpTimer.current = window.setTimeout(() => { lpFired.current = true; onLongPress(); }, 550);
+        }}
+        onTouchEnd={clearLp}
+        onTouchMove={clearLp}
+        title={title + (onDoubleClick ? ' (double-click / long-press = sticky)' : '')}
         aria-label={title}
-        className={`relative w-9 h-9 grid place-items-center rounded-lg transition-colors duration-100 touch-manipulation shrink-0
+        className={`relative w-10 h-10 grid place-items-center rounded-lg transition-colors duration-100 touch-manipulation shrink-0
             ${active
                 ? 'bg-[#2962ff] text-white shadow-sm'
                 : dark ? 'text-zinc-400 hover:bg-white/10 hover:text-zinc-100' : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'}`}
@@ -104,7 +140,8 @@ const ToolButton = React.memo(({
             <span className={`absolute rounded-full bg-white/90 ${vertical ? 'left-0.5 top-2 bottom-2 w-0.5' : 'bottom-0.5 left-2 right-2 h-0.5'}`} />
         )}
     </button>
-));
+    );
+});
 ToolButton.displayName = 'ToolButtonV2';
 
 /**
@@ -158,6 +195,14 @@ export const DrawingToolbarV2 = React.memo<DrawingToolbarV2Props>(({
     // Single menu state (not 4 booleans) — one re-render per open/close.
     const [openMenu, setOpenMenu] = useState<null | 'color' | 'width' | 'style' | 'more'>(null);
     const [collapsed, setCollapsed] = useState(false);
+    const isCoarse = useRef(typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches).current;
+    // Recently-used tools (TV one-tap re-arm) + first-run sticky hint.
+    const [recentTools, setRecentTools] = useState<ToolType[]>(() => readRecentTools());
+    const [showStickyHint, setShowStickyHint] = useState(false);
+    // Short landscape heights: start collapsed so the rail never covers the chart.
+    useEffect(() => {
+        if (typeof window !== 'undefined' && window.innerHeight < 520) setCollapsed(true);
+    }, []);
     // Free-drag state: the 8-dot grip freezes the docked bar into pixels
     // and moves it with direct style writes (no re-renders mid-drag).
     const barRef = useRef<HTMLDivElement | null>(null);
@@ -234,6 +279,21 @@ export const DrawingToolbarV2 = React.memo<DrawingToolbarV2Props>(({
 
     const handleToolSelect = useCallback((toolId: ToolType) => {
         setActiveTool(toolId);
+        if (toolId !== 'cursor') {
+            setRecentTools(prev => {
+                const next = [toolId, ...prev.filter(t => t !== toolId)].slice(0, 4);
+                try { localStorage.setItem(RECENT_KEY, JSON.stringify(next)); } catch { /* no-op */ }
+                return next;
+            });
+            // First-run hint: how to keep drawing + sticky gesture (mobile).
+            try {
+                if (!localStorage.getItem('jfx_tool_hint_seen')) {
+                    localStorage.setItem('jfx_tool_hint_seen', '1');
+                    setShowStickyHint(true);
+                    window.setTimeout(() => setShowStickyHint(false), 3200);
+                }
+            } catch { /* no-op */ }
+        }
     }, [setActiveTool]);
 
     const closeMenu = useCallback(() => setOpenMenu(null), []);
@@ -284,7 +344,7 @@ export const DrawingToolbarV2 = React.memo<DrawingToolbarV2Props>(({
     return (
         <div
             ref={barRef}
-            className={`absolute z-30 flex ${vertical ? 'left-2 top-1/2 -translate-y-1/2 flex-col w-[52px] max-h-[calc(100%-16px)] py-2 overflow-y-auto' : 'top-2 left-1/2 -translate-x-1/2 flex-row h-[52px] max-w-[calc(100%-16px)] px-2 overflow-x-auto'} items-center gap-1 border ${vertical ? 'border-y-0 border-l-0' : 'border-x-0 border-t-0'} ${barTheme} no-scrollbar`}
+            className={`absolute z-30 flex ${vertical ? 'left-2 top-1/2 -translate-y-1/2 flex-col w-[58px] max-h-[calc(100%-16px)] py-2 overflow-y-auto' : 'top-2 left-1/2 -translate-x-1/2 flex-row h-[58px] max-w-[calc(100%-16px)] px-2 overflow-x-auto'} items-center gap-1 border ${vertical ? 'border-y-0 border-l-0' : 'border-x-0 border-t-0'} ${barTheme} no-scrollbar`}
             style={{ contain: 'layout style' }}
             role="toolbar"
             aria-label="Drawing tools"
@@ -326,11 +386,19 @@ export const DrawingToolbarV2 = React.memo<DrawingToolbarV2Props>(({
                     vertical={vertical}
                     onClick={() => handleToolSelect(tool.id)}
                     onDoubleClick={() => { handleToolSelect(tool.id); toggleStickyMode?.(); }}
+                    onLongPress={() => { handleToolSelect(tool.id); toggleStickyMode?.(); }}
                     pinned={stickyMode}
                 >
-                    <tool.icon size={16} strokeWidth={1.8} />
+                    <tool.icon size={17} strokeWidth={1.8} />
                 </ToolButton>
             ))}
+
+            {/* First-run sticky hint (mobile): how to keep the tool armed. */}
+            {showStickyHint && (
+                <div className={`absolute ${popPos} z-50 w-52 rounded-xl border shadow-lg px-3 py-2 text-[11px] font-semibold leading-snug ${popTheme}`}>
+                    Tap the chart twice to draw · long-press a tool = keep it armed (sticky)
+                </div>
+            )}
 
             <div className={`${vertical ? 'w-6 h-px' : 'w-px h-6'} mx-0.5 shrink-0 ${divider}`} />
 
@@ -462,14 +530,39 @@ export const DrawingToolbarV2 = React.memo<DrawingToolbarV2Props>(({
                     onClick={() => toggleMenu('more')}
                     title="More drawing options"
                     aria-label="More drawing options"
-                    className={`w-9 h-9 grid place-items-center rounded-lg touch-manipulation ${subtleBtn} ${openMenu === 'more' ? (dark ? 'bg-white/10 text-white' : 'bg-slate-100 text-slate-900') : ''}`}
+                    className={`w-10 h-10 grid place-items-center rounded-lg touch-manipulation ${subtleBtn} ${openMenu === 'more' ? (dark ? 'bg-white/10 text-white' : 'bg-slate-100 text-slate-900') : ''}`}
                 >
-                    <MoreHorizontal size={16} />
+                    <MoreHorizontal size={17} />
                 </button>
                 {openMenu === 'more' && (
                     <>
                         <div className="fixed inset-0 z-40" onClick={closeMenu} />
-                        <div className={`absolute ${morePos} z-50 w-52 rounded-xl border shadow-lg p-2 ${popTheme}`}>
+                        <div className={`absolute ${morePos} z-50 w-56 rounded-xl border shadow-lg p-2 ${popTheme}`}>
+                            {/* Recently-used tools (TV one-tap re-arm) */}
+                            {recentTools.length > 0 && (
+                                <>
+                                    <div className="px-2 pt-1 pb-1.5 text-[10px] font-black uppercase tracking-widest opacity-50">Recent</div>
+                                    <div className="flex gap-1 mb-1.5 px-0.5">
+                                        {recentTools.map(rt => {
+                                            const found = TOOLS.find(t => t.id === rt);
+                                            if (!found) return null;
+                                            const RIcon = found.icon as any;
+                                            return (
+                                                <button
+                                                    key={rt}
+                                                    onClick={() => { handleToolSelect(rt); closeMenu(); }}
+                                                    title={found.title}
+                                                    aria-label={found.title}
+                                                    className={`w-10 h-10 grid place-items-center rounded-lg touch-manipulation shrink-0 ${activeTool === rt ? 'bg-[#2962ff] text-white' : (dark ? 'bg-white/[0.06] text-zinc-300 hover:bg-white/10' : 'bg-slate-100 text-slate-600 hover:bg-slate-200')}`}
+                                                >
+                                                    <RIcon size={16} strokeWidth={1.8} />
+                                                </button>
+                                            );
+                                        })}
+                                    </div>
+                                    <div className={`h-px my-1 ${divider}`} />
+                                </>
+                            )}
                             <div className="grid grid-cols-2 gap-1 mb-1">
                                 <button
                                     onClick={() => { onUndo?.(); closeMenu(); }}
@@ -517,24 +610,49 @@ export const DrawingToolbarV2 = React.memo<DrawingToolbarV2Props>(({
                 )}
             </div>
 
+            {/* Quick undo/redo on touch (no keyboard = no Ctrl+Z otherwise) */}
+            {isCoarse && (
+                <>
+                    <button
+                        onClick={() => onUndo?.()}
+                        disabled={!canUndo}
+                        title="Undo drawing"
+                        aria-label="Undo drawing"
+                        className={`w-10 h-10 grid place-items-center rounded-lg touch-manipulation shrink-0 ${canUndo ? subtleBtn : 'opacity-30 cursor-not-allowed ' + subtleBtn}`}
+                    >
+                        <Undo size={16} />
+                    </button>
+                    <button
+                        onClick={() => onRedo?.()}
+                        disabled={!canRedo}
+                        title="Redo drawing"
+                        aria-label="Redo drawing"
+                        className={`w-10 h-10 grid place-items-center rounded-lg touch-manipulation shrink-0 ${canRedo ? subtleBtn : 'opacity-30 cursor-not-allowed ' + subtleBtn}`}
+                    >
+                        <Redo size={16} />
+                    </button>
+                    <div className={`${vertical ? 'w-6 h-px' : 'w-px h-6'} mx-0.5 shrink-0 ${divider}`} />
+                </>
+            )}
+
             {/* Magnet + lock quick toggles (always visible, like TradingView) */}
             <button
                 onClick={toggleMagnetMode}
                 title="Magnet mode — snap to OHLC"
                 aria-label="Magnet mode"
                 aria-pressed={magnetMode}
-                className={`w-9 h-9 grid place-items-center rounded-lg touch-manipulation shrink-0 ${magnetMode ? 'bg-[#2962ff] text-white' : subtleBtn}`}
+                className={`w-10 h-10 grid place-items-center rounded-lg touch-manipulation shrink-0 ${magnetMode ? 'bg-[#2962ff] text-white' : subtleBtn}`}
             >
-                <Magnet size={15} />
+                <Magnet size={16} />
             </button>
             <button
                 onClick={toggleLocked}
                 title={isLocked ? 'Unlock drawings' : 'Lock drawings'}
                 aria-label={isLocked ? 'Unlock drawings' : 'Lock drawings'}
                 aria-pressed={isLocked}
-                className={`w-9 h-9 grid place-items-center rounded-lg touch-manipulation shrink-0 ${isLocked ? 'bg-[#2962ff] text-white' : subtleBtn}`}
+                className={`w-10 h-10 grid place-items-center rounded-lg touch-manipulation shrink-0 ${isLocked ? 'bg-[#2962ff] text-white' : subtleBtn}`}
             >
-                {isLocked ? <Lock size={15} /> : <Unlock size={15} />}
+                {isLocked ? <Lock size={16} /> : <Unlock size={16} />}
             </button>
             {/* Delete selected drawing(s) — enabled when canvas selection exists */}
             <button
@@ -542,8 +660,8 @@ export const DrawingToolbarV2 = React.memo<DrawingToolbarV2Props>(({
                 disabled={!(selectedIds && selectedIds.length)}
                 title={selectedIds && selectedIds.length > 1 ? `Delete ${selectedIds.length} selected drawings (Del)` : 'Delete selected drawing (Del)'}
                 aria-label="Delete selected drawing"
-                className={`w-9 h-9 grid place-items-center rounded-lg touch-manipulation shrink-0 ${selectedIds && selectedIds.length ? 'text-rose-500 hover:bg-rose-500/10' : 'opacity-30 cursor-not-allowed ' + subtleBtn}`} >
-                <Trash2 size={15} />
+                className={`w-10 h-10 grid place-items-center rounded-lg touch-manipulation shrink-0 ${selectedIds && selectedIds.length ? 'text-rose-500 hover:bg-rose-500/10' : 'opacity-30 cursor-not-allowed ' + subtleBtn}`} >
+                <Trash2 size={16} />
             </button>
 
             <button

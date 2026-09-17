@@ -13,7 +13,7 @@ export interface Point {
     logical?: number;
 }
 
-export type ToolType = 'cursor' | 'trendline' | 'ray' | 'arrow' | 'rect' | 'vertical' | 'horizontal' | 'long' | 'short' | 'fib' | 'channel' | 'text';
+export type ToolType = 'cursor' | 'trendline' | 'ray' | 'arrow' | 'rect' | 'vertical' | 'horizontal' | 'long' | 'short' | 'fib' | 'channel' | 'text' | 'measure';
 
 export interface Drawing {
     id: string;
@@ -25,6 +25,13 @@ export interface Drawing {
     strokeStyle?: 'solid' | 'dashed' | 'dotted';
     isLocked?: boolean;
     syncAllTimeframes?: boolean;
+    // Home chart (symbol_timeframe key) for per-chart visibility.
+    originKey?: string;
+    // Trendline / ray extension (TradingView "Extend line").
+    extendLeft?: boolean;
+    extendRight?: boolean;
+    // Rectangle fill toggle.
+    fillVisible?: boolean;
     // Position Tool specific
     entry?: number;
     target?: number;
