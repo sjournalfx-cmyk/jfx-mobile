@@ -114,7 +114,7 @@ const ReadOnlyStarRating = ({ rating, isDarkMode }: { rating: number, isDarkMode
   </div>
 );
 
-type DetailTab = 'overview' | 'chart' | 'exits' | 'journal';
+type DetailTab = 'overview' | 'chart' | 'journal';
 
 interface MobileTradeDetailSheetProps {
   trade: Trade;
@@ -142,13 +142,13 @@ const MobileTradeDetailSheet: React.FC<MobileTradeDetailSheetProps> = ({
   onPreviewImage, onUploadImage, onDeleteImage,
 }) => {
   const [tab, setTab] = useState<DetailTab>('overview');
+  const [chartSubTab, setChartSubTab] = useState<'candles' | 'screenshots'>('candles');
   const pnl = safePnL(trade.pnl);
   const currSym = userProfile?.currencySymbol || '$';
   const isLong = trade.direction === 'Long';
   const tabs: { id: DetailTab; label: string }[] = [
     { id: 'overview', label: 'Overview' },
     { id: 'chart', label: 'Chart' },
-    { id: 'exits', label: 'Exits' },
     { id: 'journal', label: 'Journal' },
   ];
 
@@ -157,8 +157,8 @@ const MobileTradeDetailSheet: React.FC<MobileTradeDetailSheetProps> = ({
 
   const Cell = ({ label, value, valueClassName = '', align = 'left' }: { label: string; value: React.ReactNode; valueClassName?: string; align?: 'left' | 'right' }) => (
     <div className={align === 'right' ? 'text-right' : ''}>
-      <p className={`text-[13px] font-medium ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>{label}</p>
-      <p className={`text-[19px] font-black tracking-tight mt-0.5 ${valueClassName || (isDarkMode ? 'text-zinc-300' : 'text-slate-900')}`}>{value}</p>
+      <p className={`text-[11px] font-medium tracking-wide ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>{label}</p>
+      <p className={`text-[14px] font-bold tracking-tight mt-0.5 ${valueClassName || (isDarkMode ? 'text-zinc-200' : 'text-slate-800')}`}>{value}</p>
     </div>
   );
 
@@ -250,7 +250,7 @@ const MobileTradeDetailSheet: React.FC<MobileTradeDetailSheetProps> = ({
             <div className="grid grid-cols-2 gap-3 py-4">
               <Cell label="Mindset" value={trade.mindset || 'Neutral'} />
               <div className="text-right">
-                <p className={`text-[13px] font-medium ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>Rating</p>
+                <p className={`text-[11px] font-medium tracking-wide ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>Rating</p>
                 <div className="mt-1 flex justify-end"><ReadOnlyStarRating rating={trade.rating || 0} isDarkMode={isDarkMode} /></div>
               </div>
             </div>
@@ -262,50 +262,87 @@ const MobileTradeDetailSheet: React.FC<MobileTradeDetailSheetProps> = ({
         )}
         {tab === 'chart' && (
           <div className="space-y-4">
-            <div className={`h-[440px] rounded-2xl overflow-hidden border ${isDarkMode ? 'border-zinc-800' : 'border-slate-200'}`}>
-              <TradeChartView trade={trade} isDarkMode={isDarkMode} onSaveCandles={(candles, tf) => { onUpdateTrade({ ...trade, chartCandles: candles, chartTimeframe: tf }); }} />
+            {/* Sub-tabs for Candlestick vs Screenshots */}
+            <div className={`flex items-center gap-1.5 p-1 rounded-xl ${isDarkMode ? 'bg-zinc-900/60 border border-zinc-800/60' : 'bg-slate-100 border border-slate-200'}`}>
+              <button
+                type="button"
+                onClick={() => { try { haptic.selection(); } catch {} setChartSubTab('candles'); }}
+                className={`flex-1 py-1.5 px-3 rounded-lg text-[12px] font-bold tracking-wide transition-all ${
+                  chartSubTab === 'candles'
+                    ? 'bg-zinc-800 text-white shadow-sm border border-white/10'
+                    : isDarkMode ? 'text-zinc-400 hover:text-zinc-200' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Candlestick
+              </button>
+              <button
+                type="button"
+                onClick={() => { try { haptic.selection(); } catch {} setChartSubTab('screenshots'); }}
+                className={`flex-1 py-1.5 px-3 rounded-lg text-[12px] font-bold tracking-wide transition-all ${
+                  chartSubTab === 'screenshots'
+                    ? 'bg-zinc-800 text-white shadow-sm border border-white/10'
+                    : isDarkMode ? 'text-zinc-400 hover:text-zinc-200' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Screenshots
+              </button>
             </div>
-            <div>
-              <p className={`text-[13px] font-medium mb-2 ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>Screenshots</p>
-              <div className="grid grid-cols-2 gap-2">
-                {[{ id: 'before', label: 'Before', data: trade.beforeScreenshot }, { id: 'after', label: 'After', data: trade.afterScreenshot }].map((slot) => (
-                  <div key={slot.id} className={`rounded-xl overflow-hidden border ${isDarkMode ? 'border-zinc-800' : 'border-slate-200'}`}>
-                    {slot.data ? (
-                      <button className="block w-full" onClick={() => onPreviewImage(slot.data!, `${trade.pair} - ${slot.label}`)}>
-                        <img src={slot.data} alt={slot.label} className="w-full h-24 object-cover" />
-                      </button>
-                    ) : (
-                      <label className="flex flex-col items-center justify-center h-24 cursor-pointer opacity-50">
-                        <span className="text-[11px] font-bold uppercase tracking-widest">{slot.label} · Tap to add</span>
-                        <input type="file" accept="image/*" className="hidden" aria-label={`Upload ${slot.label} screenshot`} onChange={(e) => onUploadImage(trade, slot.id as any, e)} />
-                      </label>
-                    )}
-                  </div>
-                ))}
+
+            {/* Candlestick Canvas Section */}
+            {chartSubTab === 'candles' && (
+              <div className={`h-[480px] rounded-2xl overflow-hidden border ${isDarkMode ? 'border-zinc-800' : 'border-slate-200'}`}>
+                <TradeChartView trade={trade} isDarkMode={isDarkMode} onSaveCandles={(candles, tf) => { onUpdateTrade({ ...trade, chartCandles: candles, chartTimeframe: tf }); }} />
               </div>
-            </div>
-          </div>
-        )}
-        {tab === 'exits' && (
-          <div className={`divide-y ${isDarkMode ? 'divide-zinc-800/70' : 'divide-slate-100'}`}>
-            <div className="grid grid-cols-2 gap-3 pb-4">
-              <Cell label="Exit Price" value={trade.exitPrice?.toFixed(2) ?? '—'} />
-              <Cell align="right" label="Net P&L" value={`${pnl > 0 ? '+' : pnl < 0 ? '-' : ''}${currSym}${Math.abs(pnl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`} valueClassName={pnl > 0 ? 'text-emerald-400' : pnl < 0 ? 'text-[#ff4f64]' : ''} />
-            </div>
-            <div className="py-4">
-              <p className={`text-[13px] font-medium mb-2 ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>Exit Note</p>
-              {renderNoteEditor('exitComment', trade.exitComment, 'Edit exit comment...', 'No exit comments recorded.')}
-            </div>
+            )}
+
+            {/* Screenshots Section */}
+            {chartSubTab === 'screenshots' && (
+              <div className="space-y-3 pt-1">
+                <p className={`text-[12px] font-medium ${isDarkMode ? 'text-zinc-400' : 'text-slate-500'}`}>Before & After Screenshots</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {[{ id: 'before', label: 'Before Screenshot', data: trade.beforeScreenshot }, { id: 'after', label: 'After Screenshot', data: trade.afterScreenshot }].map((slot) => (
+                    <div key={slot.id} className={`rounded-2xl overflow-hidden border ${isDarkMode ? 'border-zinc-800 bg-zinc-950/60' : 'border-slate-200 bg-slate-50'}`}>
+                      <div className="px-3.5 py-2 border-b border-white/5 flex items-center justify-between">
+                        <span className="text-[11px] font-semibold text-zinc-400">{slot.label}</span>
+                        {slot.data && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteImage(trade, slot.id as any)}
+                            className="text-[11px] text-rose-400 hover:text-rose-300"
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                      {slot.data ? (
+                        <button className="block w-full" onClick={() => onPreviewImage(slot.data!, `${trade.pair} - ${slot.label}`)}>
+                          <img src={slot.data} alt={slot.label} className="w-full h-48 object-cover" />
+                        </button>
+                      ) : (
+                        <label className="flex flex-col items-center justify-center h-40 cursor-pointer opacity-60 hover:opacity-100 transition-opacity">
+                          <span className="text-[11px] font-bold uppercase tracking-widest">{slot.label} · Tap to upload</span>
+                          <input type="file" accept="image/*" className="hidden" aria-label={`Upload ${slot.label}`} onChange={(e) => onUploadImage(trade, slot.id as any, e)} />
+                        </label>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
         {tab === 'journal' && (
           <div className={`divide-y ${isDarkMode ? 'divide-zinc-800/70' : 'divide-slate-100'}`}>
             <div className="pb-4">
-              <p className={`text-[13px] font-medium mb-2 ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>Entry Note</p>
+              <p className={`text-[11px] font-medium mb-2 ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>Entry Note</p>
               {renderNoteEditor('notes', trade.notes, 'Edit entry comment...', 'No entry comments recorded.')}
             </div>
             <div className="py-4">
-              <p className={`text-[13px] font-medium mb-2 ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>Voice Note</p>
+              <p className={`text-[11px] font-medium mb-2 ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>Exit Note</p>
+              {renderNoteEditor('exitComment', trade.exitComment, 'Edit exit comment...', 'No exit comments recorded.')}
+            </div>
+            <div className="py-4">
+              <p className={`text-[11px] font-medium mb-2 ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>Voice Note</p>
               {trade.voiceNote ? (
                 isAudioSource(trade.voiceNote) ? (
                   <AudioNote src={trade.voiceNote} className="w-full h-10" />

@@ -8,7 +8,7 @@ import { buildAnalyticsAiSnapshot } from '../lib/analyticsAiSnapshot';
 import { normalizeAssistantMarkdown, stripAssistantWidgetMarkup } from '../lib/aiChatFormatting';
 import { useLocalStorage } from '../hooks/useLocalStorage';
 import { cleanAssistantResponse, cleanThinkingTags } from '../lib/thinkingCleaner';
-import { TrendingUp, TrendingDown, Brain, Clock, Wand2, Coins, ChevronDown, X, Plus, Workflow, StickyNote, Activity, Sparkles, Target, Mic, RotateCcw, LayoutGrid, Copy, ThumbsUp, ThumbsDown, CornerDownLeft, Zap, AlertCircle, Check, Loader2, StopCircle, ArrowLeft, ArrowRight, ListChecks, BarChart3, Clock3, BrainCircuit, Timer, CircleDot, Goal as GoalIcon, Pause, Play, Settings, Telescope } from 'lucide-react';
+import { TrendingUp, TrendingDown, Brain, Clock, Coins, ChevronDown, X, Plus, Workflow, StickyNote, Activity, Sparkles, Target, Mic, RotateCcw, LayoutGrid, Copy, ThumbsUp, ThumbsDown, CornerDownLeft, Zap, AlertCircle, Check, Loader2, StopCircle, ArrowLeft, ArrowRight, ListChecks, BarChart3, Clock3, BrainCircuit, Timer, CircleDot, Goal as GoalIcon, Pause, Play, Settings, Telescope } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useToast } from './ui/Toast';
@@ -831,13 +831,9 @@ const ChallengesStep = ({ isDarkMode, data, challengeOptions, onChange }: Challe
 );
 
 const RESEARCH_QUICK_PROMPTS: ResearchPrompt[] = [
-  { title: "Session Edge", icon: <Clock3 size={16} />, prompt: "Explain how London, New York, and overlap sessions behave differently for forex traders, including liquidity, volatility, and common traps.", color: 'text-cyan-500', desc: 'Session behavior and timing' },
-  { title: "Setup Brief", icon: <Workflow size={16} />, prompt: "Build a concise research brief for a high-probability market structure setup. Include ideal conditions, entry confirmation, invalidation, and common failure cases.", color: 'text-emerald-500', desc: 'Playbook research' },
   { title: "Risk Model", icon: <Coins size={16} />, prompt: "Compare fixed fractional risk, volatility-adjusted position sizing, and R-based execution for discretionary traders. Keep it practical.", color: 'text-amber-500', desc: 'Risk framework research' },
   { title: "Macro Lens", icon: <TrendingUp size={16} />, prompt: "Explain how a trader should research macro drivers before taking a directional trade in forex or indices, without relying on live headlines.", color: 'text-violet-500', desc: 'Top-down context building' },
 ];
-
-const RESEARCH_STARTERS = RESEARCH_QUICK_PROMPTS.slice(0, 2);
 
 const FORGE_ITEMS = [
   { title: "Strategy Roadmap", icon: <Workflow size={20} />, desc: "Logic & decision trees", prompt: "Generate a visual decision tree for my current trading strategy." },
@@ -2922,27 +2918,6 @@ ${strategyProfile.whyITrade}`;
                   ? 'Research markets, setups, and risk ideas without touching private trading data.'
                   : 'Use your journal context for performance coaching, psychology work, and strategy architecture.'}
               </p>
-              
-              {/* Quick Start Options */}
-              {isResearchMode && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-2xl w-full">
-                  {RESEARCH_STARTERS.map((item) => (
-                    <button
-                      key={item.title}
-                      onClick={() => handleSend(item.prompt)}
-                      className={`w-full min-w-0 p-4 rounded-xl border text-left transition-all ${
-                        isDarkMode ? 'bg-black border-zinc-800 hover:border-zinc-700' : 'bg-white border-slate-200 hover:border-slate-300'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2 mb-1">
-                        <span className={item.color}>{item.icon}</span>
-                        <span className={`text-sm font-medium whitespace-normal break-normal ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>{item.title}</span>
-                      </div>
-                      <p className={`text-xs leading-relaxed whitespace-normal break-normal ${isDarkMode ? 'text-zinc-400' : 'text-slate-500'}`}>{item.desc}</p>
-                    </button>
-                  ))}
-                </div>
-              )}
             </motion.div>
           ) : (
             <div key="chat-messages" className="space-y-0">
@@ -3061,7 +3036,7 @@ ${strategyProfile.whyITrade}`;
                 </div>
                 {isResearchMode ? (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    {RESEARCH_STARTERS.map((item) => (
+                    {RESEARCH_QUICK_PROMPTS.map((item) => (
                       <button
                         key={item.title}
                         onClick={() => { void handleSend(item.prompt); setShowFeaturesMenu(false); }}
@@ -3216,35 +3191,7 @@ ${strategyProfile.whyITrade}`;
               )}
 
 
-              <div className="relative flex items-center gap-2 p-2">
-                <button
-                  onClick={() => { setShowForgeMenu(!showForgeMenu); setShowFeaturesMenu(false); }}
-                  className={`forge-btn shrink-0 p-2.5 rounded-2xl min-h-[44px] min-w-[44px] flex items-center justify-center transition-colors ${
-                    showForgeMenu
-                      ? isDarkMode ? 'bg-emerald-600 text-white' : 'bg-emerald-600 text-white'
-                      : isDarkMode ? 'hover:bg-black text-zinc-400' : 'hover:bg-slate-100 text-slate-500'
-                  }`}
-                  title="Quick prompts"
-                  aria-label="Open quick prompts menu"
-                  aria-expanded={showForgeMenu}
-                >
-                  <Wand2 size={18} />
-                </button>
-
-                <button
-                  onClick={() => setShowFeaturesMenu(!showFeaturesMenu)}
-                  className={`features-btn shrink-0 p-2.5 rounded-2xl min-h-[44px] min-w-[44px] flex items-center justify-center transition-colors ${
-                    showFeaturesMenu
-                      ? isDarkMode ? 'bg-emerald-600 text-white' : 'bg-emerald-600 text-white'
-                      : isDarkMode ? 'hover:bg-black text-zinc-400' : 'hover:bg-slate-100 text-slate-500'
-                  }`}
-                  title="Features"
-                  aria-label="Open features menu"
-                  aria-expanded={showFeaturesMenu}
-                >
-                  <Zap size={18} />
-                </button>
-
+              <div className="relative flex w-full items-center gap-2 p-2">
                 <input
                   ref={inputRef}
                   value={input}

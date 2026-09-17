@@ -1,5 +1,6 @@
 import React, { useState, useMemo, Suspense } from 'react';
-import { Trade, UserProfile, DailyBias, EASession, Note, Portfolio } from '../../types';
+import { Trade, UserProfile, DailyBias, EASession, Note, Portfolio, CashTransaction } from '../../types';
+import { type PsychologyInsightsEntry } from '../../lib/psychologyInsights';
 import { MobileTopHeader, HomeSubTab } from './MobileTopHeader';
 import { MobileDashboardView } from './views/MobileDashboardView';
 import { MobileAnalyticsView } from './views/MobileAnalyticsView';
@@ -60,6 +61,8 @@ interface MobileLayoutProps {
   onSelectPortfolioId?: (id: string) => void;
   onAddPortfolio?: (input: { name: string; description?: string; purpose?: Portfolio['purpose']; source?: Portfolio['source']; startingBalance?: number; currency?: string }) => Promise<Portfolio>;
   onRemovePortfolio?: (id: string) => Promise<void>;
+  onLinkPortfolioAccount?: (portfolioId: string, account: { provider: string; externalAccountId?: string }) => Promise<void> | void;
+  linkCollisionCheck?: (provider: string, externalAccountId: string, excludeId?: string) => Portfolio | null;
   settingsInitialTab?: 'profile' | 'account' | 'appearance' | 'billing' | 'security' | 'developer-tools' | 'help';
   portfolioBalances?: Record<string, number>;
   tradesThisMonth?: number;
@@ -68,6 +71,11 @@ interface MobileLayoutProps {
   tradesCount?: number;
   onDeduplicate?: () => Promise<void>;
   migrationVersion?: string;
+  dailyPsychologyInsights?: PsychologyInsightsEntry | null;
+  onRefreshPsychologyInsights?: () => void;
+  isRefreshingPsychologyInsights?: boolean;
+  psychologyAnalyzeLimitReached?: boolean;
+  cashTransactions?: CashTransaction[];
 }
 
 export const MobileLayout: React.FC<MobileLayoutProps> = ({
@@ -108,6 +116,8 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   onSelectPortfolioId,
   onAddPortfolio,
   onRemovePortfolio,
+  onLinkPortfolioAccount,
+  linkCollisionCheck,
   portfolioBalances,
   settingsInitialTab = 'profile',
   tradesThisMonth = 0,
@@ -116,6 +126,11 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   tradesCount = 0,
   onDeduplicate,
   migrationVersion,
+  dailyPsychologyInsights = null,
+  onRefreshPsychologyInsights,
+  isRefreshingPsychologyInsights = false,
+  psychologyAnalyzeLimitReached = false,
+  cashTransactions = [],
 }) => {
   // Sub-tabs
   const [homeSubTab, setHomeSubTab] = useState<HomeSubTab>('dashboard');
@@ -186,9 +201,22 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
     });
   }, [trades, filters]);
 
-  // Only show Log button for manual + import portfolios (source === 'manual'), except the main/default account
+  // Default portfolio IS the Manual + Imports portfolio (source === 'manual').
+  // Legacy rows without a source are also treated as manual.
   const activePortfolio = portfolios?.find(p => p.id === activePortfolioId) ?? portfolios?.find(p => p.isDefault) ?? portfolios?.[0];
-  const showLogTrade = activePortfolio?.source === 'manual' && !activePortfolio?.isDefault && activePortfolio?.id !== defaultPortfolioId;
+  const activeSource = activePortfolio?.source || 'manual';
+  const showLogTrade = activeSource === 'manual';
+  // The portfolio we are currently linking (only non-manual actives need a connect screen).
+  const linkPortfolio = activePortfolio && activeSource !== 'manual' ? activePortfolio : null;
+  // Create → immediately open the connector so users never wonder "now what?".
+  const handleCreatePortfolio: typeof onAddPortfolio = async (input) => {
+    if (!onAddPortfolio) throw new Error('Portfolios unavailable right now.');
+    const created = await onAddPortfolio(input);
+    if ((created.source || 'manual') !== 'manual') {
+      onViewChange('ea-setup');
+    }
+    return created;
+  };
 
   // Main active tab mapping
   const isHomeView = currentView === 'dashboard' || currentView === 'home';
@@ -240,6 +268,11 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
                 lastKnownBridgeBalance={lastKnownBridgeBalance}
                 isBridgeOnline={isBridgeOnline}
                 isDemoMode={isDemoMode}
+                cashTransactions={cashTransactions}
+                dailyPsychologyInsights={dailyPsychologyInsights}
+                onRefreshPsychologyInsights={onRefreshPsychologyInsights}
+                isRefreshingPsychologyInsights={isRefreshingPsychologyInsights}
+                psychologyAnalyzeLimitReached={psychologyAnalyzeLimitReached}
               />
             )}
             {/* 8 analytics tabs surfaced at Home top bar — direct render without duplicating inner sticky nav */}
@@ -255,6 +288,11 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
                 isDemoMode={isDemoMode}
                 activeTabOverride={homeSubTab as any}
                 hideTopChrome={true}
+                cashTransactions={cashTransactions}
+                dailyPsychologyInsights={dailyPsychologyInsights}
+                onRefreshPsychologyInsights={onRefreshPsychologyInsights}
+                isRefreshingPsychologyInsights={isRefreshingPsychologyInsights}
+                psychologyAnalyzeLimitReached={psychologyAnalyzeLimitReached}
               />
             )}
           </>
@@ -310,9 +348,17 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               startCreatingSignal={portfolioCreateSignal}
               onSelectPortfolioId={(id) => {
                 onSelectPortfolioId?.(id);
-                onViewChange('dashboard');
+                // Non-manual portfolios own their connection: tapping one opens
+                // its scoped connector (cTrader / Bridge) instead of the
+                // dashboard, so users never wonder where "connect" went.
+                const picked = (portfolios || []).find(p => p.id === id);
+                if (picked && (picked.source || 'manual') !== 'manual') {
+                  onViewChange('ea-setup');
+                } else {
+                  onViewChange('dashboard');
+                }
               }}
-              onAddPortfolio={onAddPortfolio || (async () => { throw new Error('Portfolios unavailable right now.'); })}
+              onAddPortfolio={handleCreatePortfolio || (async () => { throw new Error('Portfolios unavailable right now.'); })}
               onRemovePortfolio={onRemovePortfolio || (async () => { throw new Error('Portfolios unavailable right now.'); })}
               onBack={() => onViewChange('dashboard')}
             />
@@ -370,6 +416,13 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               trades={filteredTrades}
               userId={userId}
               onNavigateToJournal={() => onViewChange('history')}
+              linkPortfolio={linkPortfolio}
+              onLinkAccount={onLinkPortfolioAccount}
+              linkCollisionCheck={linkCollisionCheck}
+              onDoneLink={() => onViewChange('dashboard')}
+              activePortfolioId={activePortfolioId}
+              defaultPortfolioId={defaultPortfolioId}
+              activePortfolioName={activePortfolio?.name || displayPortfolioName}
             />
           </div>
         )}

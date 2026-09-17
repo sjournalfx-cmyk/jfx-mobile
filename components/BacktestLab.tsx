@@ -5,7 +5,7 @@ import {
     TrendingUp, TrendingDown, XCircle, X,
     Zap, ArrowLeftToLine, StepForward, ChevronDown,
     Trash2, Lock, Unlock, Check, Search, Download, FileUp, RefreshCw,
-    ZoomIn, ZoomOut, Calendar, List, Star, Loader2, Monitor, Smartphone, SlidersHorizontal,
+    ZoomIn, ZoomOut, Calendar, List, Star, Loader2, Monitor, SlidersHorizontal,
     Maximize, Minimize
 } from 'lucide-react';
 import { useToast } from './ui/Toast';
@@ -23,7 +23,7 @@ import { loadSeries, saveSeries, mergeBars, peekMeta, listCachedSeries, CachedSe
 import { dataService } from '../services/dataService';
 import { fetchCtraderCandles, isAuthenticated as isCtraderAuthenticated, getAccounts as getCtraderAccounts, refreshToken as refreshCtraderToken, getSelectedAccountId } from '../services/ctraderService';
 import { fetchSharedCandles } from '../lib/sharedCandles';
-import { ORIENTATION_OPTIONS, getOrientationLock, lockOrientation, orientationLabel, type OrientationLock } from '../lib/orientation';
+import { unlockOrientation } from '../lib/orientation';
 import CustomChart from './CustomChart';
 import CtraderAuthModal from './backtest/CtraderAuthModal';
 import StartScreen from './backtest/StartScreen';
@@ -168,31 +168,11 @@ const BacktestLab: React.FC<BacktestLabProps> = ({ isDarkMode, userProfile, onUp
     const [watchlistCategory, setWatchlistCategory] = useState<string>('Forex');
     const [starredSymbols, setStarredSymbols] = useLocalStorage<string[]>('jfx_watchlist_starred', []);
 
-    // Screen-rotation lock (header icon between timeframe switcher and
-    // watchlist). Native APK uses the ScreenOrientation plugin; web uses the
-    // Screen Orientation API with graceful fallback. Persisted so the chart
-    // stays in the chosen orientation across sessions.
-    const [isRotateMenuOpen, setIsRotateMenuOpen] = useState(false);
-    const [orientationLock, setOrientationLock] = useState<OrientationLock>(() => getOrientationLock());
-
-    const handleOrientationSelect = useCallback(async (mode: OrientationLock) => {
-        setIsRotateMenuOpen(false);
-        try {
-            await lockOrientation(mode);
-            setOrientationLock(mode);
-            addToast({
-                type: 'success',
-                title: mode === 'auto' ? 'Auto-rotate on' : `Locked: ${orientationLabel(mode)}`,
-                message: mode === 'auto' ? 'Screen follows device rotation.' : 'Backtest chart stays in this orientation.',
-            });
-        } catch (err: any) {
-            addToast({
-                type: 'warning',
-                title: 'Rotation not supported',
-                message: err?.message || 'This browser cannot lock orientation. Rotate the device manually.',
-            });
-        }
-    }, [addToast]);
+    // Screen follows the device sensor: release any previously persisted
+    // orientation lock on mount so portrait/landscape switch automatically.
+    useEffect(() => {
+        unlockOrientation();
+    }, []);
 
     useEffect(() => {
         let mounted = true;
@@ -2356,62 +2336,82 @@ setAllData(validData);
     return (
         <div className={`w-full h-full flex flex-col overflow-hidden font-sans ${isDarkMode ? 'bg-black text-zinc-200' : 'bg-white text-slate-900'}`} onMouseUp={handleMouseUp}>
             {!isFullscreenCanvas && (
-            <div className={`h-14 sm:h-16 shrink-0 border-b flex items-center justify-between px-3 sm:px-8 z-50 relative shadow-sm gap-2 overflow-visible ${isDarkMode ? 'border-zinc-800 bg-black/95 backdrop-blur-sm' : 'border-slate-200 bg-white/95 backdrop-blur-sm'}`}>
-                <div className="flex items-center gap-2 sm:gap-3 w-auto lg:w-[18rem] shrink-0 min-w-0">
+            <div className={`h-12 sm:h-16 shrink-0 border-b flex items-center justify-between px-2 sm:px-8 z-50 relative shadow-sm gap-1.5 sm:gap-4 overflow-visible ${isDarkMode ? 'border-zinc-800 bg-black/95 backdrop-blur-sm' : 'border-slate-200 bg-white/95 backdrop-blur-sm'}`}>
+                {/* Left Section: Back Button, Title, and Timeframe Selector */}
+                <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0 min-w-0">
                     {(!showWelcome || allData.length > 0) && (
                         <button
                             onClick={() => { setShowWelcome(true); setAllData([]); localStorage.removeItem('jfx_backtest_cached_chart'); localStorage.setItem('jfx_backtest_data_source', 'none'); }}
-                            className={`p-1.5 rounded-xl border transition-all ${isDarkMode ? 'bg-black border-zinc-700 text-zinc-400 hover:text-[#FF4F01] hover:border-[#FF4F01]/50' : 'bg-slate-50 border-slate-200 text-slate-500 hover:text-[#FF4F01] hover:border-[#FF4F01]/50'}`}
+                            className={`p-1.5 rounded-lg border transition-all shrink-0 ${isDarkMode ? 'bg-black border-zinc-800 text-zinc-400 hover:text-[#FF4F01] hover:border-[#FF4F01]/50' : 'bg-slate-50 border-slate-200 text-slate-500 hover:text-[#FF4F01] hover:border-[#FF4F01]/50'}`}
                             title="Back to Lab Menu"
                         >
-                            <ArrowLeftToLine size={14} />
+                            <ArrowLeftToLine size={13} />
                         </button>
                     )}
-                    <h2 className={`text-base font-black uppercase tracking-tight leading-none ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>Backtest Lab</h2>
-                </div>
+                    <h2 className={`text-[10px] sm:text-xs font-bold uppercase tracking-wider leading-none shrink-0 ${isDarkMode ? 'text-zinc-300' : 'text-slate-700'}`}>
+                        Backtest Lab
+                    </h2>
 
-                <div className={`lg:absolute lg:left-1/2 lg:-translate-x-1/2 flex items-center p-1 lg:p-1.5 rounded-xl lg:rounded-2xl border-0 shadow-none shrink-0 overflow-visible bg-transparent`}>
-                    <div className={`flex items-center rounded-xl border-0 px-1.5 sm:px-2 relative shrink-0 bg-transparent`}>
-                        <div className="relative group/tf">
-                            <button onClick={() => setIsTFMenuOpen(!isTFMenuOpen)} className={`flex items-center gap-1 sm:gap-2 px-2 sm:px-3 py-1.5 sm:py-2 rounded-lg ${isDarkMode ? 'text-zinc-300 hover:text-white' : 'text-slate-600 hover:text-slate-900'}`}>
-                                <span className="text-xs font-black">{timeframe}</span>
-                                <ChevronDown size={12} />
-                                {(isCtraderFetching || isFetching) && <Loader2 size={11} className="animate-spin text-[#FF4F01] shrink-0 ml-1" />}
-                            </button>
-                            {isTFMenuOpen && (
-                                <>
-                                    <div className="fixed inset-0 z-40" onClick={() => setIsTFMenuOpen(false)} />
-                                    <div className={`absolute top-full left-0 mt-2 w-48 border rounded-2xl shadow-2xl p-2 z-[100] ${isDarkMode ? 'bg-black border-zinc-700' : 'bg-white border-slate-200'}`}>
-                                        {['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'].map(tf => (
-                                            <button key={tf} onClick={() => { setTimeframe(tf); setIsTFMenuOpen(false); handleFetchActiveSourceData(undefined, tf); }} className={`w-full flex items-center justify-between px-3 py-3 rounded-xl text-left ${timeframe === tf ? 'bg-[#FF4F01] text-white' : (isDarkMode ? 'text-zinc-400 hover:bg-white/5 hover:text-white' : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900')}`}>
-                                                <span className="text-sm font-black">{tf}</span>
-                                                {timeframe === tf && <Check size={14} className="text-white" />}
-                                            </button>
-                                        ))}
-                                    </div>
-                                </>
-                            )}
-                        </div>
+                    {/* Timeframe Selector Pill */}
+                    <div className="relative group/tf shrink-0">
+                        <button
+                            onClick={() => setIsTFMenuOpen(!isTFMenuOpen)}
+                            className={`flex items-center gap-1 px-1.5 py-1 rounded-lg text-[10px] sm:text-xs font-bold transition-all ${
+                                isDarkMode
+                                    ? 'text-zinc-300 hover:text-white hover:bg-white/5'
+                                    : 'text-slate-700 hover:text-slate-900 hover:bg-slate-100'
+                            }`}
+                        >
+                            <span>{timeframe}</span>
+                            <ChevronDown size={11} className="text-zinc-400" />
+                            {(isCtraderFetching || isFetching) && <Loader2 size={10} className="animate-spin text-[#FF4F01] shrink-0 ml-0.5" />}
+                        </button>
+                        {isTFMenuOpen && (
+                            <>
+                                <div className="fixed inset-0 z-40" onClick={() => setIsTFMenuOpen(false)} />
+                                <div className={`absolute top-full left-0 mt-2 w-44 border rounded-2xl shadow-2xl p-2 z-[100] ${isDarkMode ? 'bg-black border-zinc-700' : 'bg-white border-slate-200'}`}>
+                                    {['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'].map(tf => (
+                                        <button key={tf} onClick={() => { setTimeframe(tf); setIsTFMenuOpen(false); handleFetchActiveSourceData(undefined, tf); }} className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-left ${timeframe === tf ? 'bg-[#FF4F01] text-white' : (isDarkMode ? 'text-zinc-400 hover:bg-white/5 hover:text-white' : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900')}`}>
+                                            <span className="text-xs sm:text-sm font-bold">{tf}</span>
+                                            {timeframe === tf && <Check size={14} className="text-white" />}
+                                        </button>
+                                    ))}
+                                </div>
+                            </>
+                        )}
                     </div>
                 </div>
 
-                <div className="flex items-center gap-2 sm:gap-4 justify-end shrink-0">
+                {/* Right Section: Replay Controls & Watchlist Toggle */}
+                <div className="flex items-center gap-1.5 sm:gap-3 justify-end shrink-0 min-w-0">
                     {allData.length > 0 && (
-                        <div className="flex items-center gap-1 sm:gap-2">
-                            <button onClick={stepBack} disabled={currentIndex <= 0} title="Scroll Left" className={`p-1 rounded-lg transition-all ${currentIndex <= 0 ? 'opacity-30 cursor-not-allowed' : isDarkMode ? 'hover:bg-white/5 text-zinc-400' : 'hover:bg-slate-100 text-slate-500'}`}>
+                        <div className="flex items-center gap-1 px-1 py-0.5 sm:px-1.5 sm:py-1">
+                            <button
+                                onClick={stepBack}
+                                disabled={currentIndex <= 0}
+                                title="Scroll Left"
+                                className={`p-1 rounded-lg transition-all shrink-0 ${
+                                    currentIndex <= 0
+                                        ? 'opacity-30 cursor-not-allowed text-zinc-600'
+                                        : isDarkMode ? 'text-zinc-300 hover:text-white hover:bg-white/10' : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200'
+                                }`}
+                            >
                                 <ChevronLeft size={14} />
                             </button>
-                            <div className="hidden min-[375px]:flex flex-col w-[72px] xs:w-24 sm:w-56">
-                                <div className="hidden sm:flex justify-between items-center mb-1">
-                                    <span className="text-[9px] font-bold uppercase tracking-widest text-zinc-500">Replay Progress</span>
-                                    <span className={`text-[10px] font-mono font-bold ${isDarkMode ? 'text-zinc-400' : 'text-slate-600'}`}>
-                                        {currentIndex + 1} / {allData.length} Bars
+
+                            <div className="flex flex-col items-center justify-center px-1 min-w-[50px] sm:min-w-[110px] max-w-[140px] sm:w-44">
+                                <div className="hidden sm:flex justify-between items-center w-full mb-0.5">
+                                    <span className="text-[8px] font-bold uppercase tracking-widest text-zinc-500">Replay</span>
+                                    <span className={`text-[9px] font-mono font-bold ${isDarkMode ? 'text-zinc-400' : 'text-slate-600'}`}>
+                                        {currentIndex + 1}/{allData.length}
                                     </span>
                                 </div>
-                                <div className={`sm:hidden text-[8px] font-mono font-bold text-center ${isDarkMode ? 'text-zinc-400' : 'text-slate-600'}`}>{currentIndex + 1}/{allData.length}</div>
+                                <div className={`sm:hidden text-[9px] font-mono font-bold leading-none mb-1 tabular-nums ${isDarkMode ? 'text-zinc-300' : 'text-slate-700'}`}>
+                                    {currentIndex + 1}/{allData.length}
+                                </div>
                                 <div
                                     onClick={handleProgressBarClick}
-                                    className={`w-full h-1.5 rounded-full overflow-hidden cursor-pointer ${isDarkMode ? 'bg-black hover:bg-zinc-900' : 'bg-slate-200 hover:bg-slate-300'} transition-colors`}
+                                    className={`w-full h-1.5 sm:h-2 rounded-full overflow-hidden cursor-pointer ${isDarkMode ? 'bg-zinc-800' : 'bg-slate-200'} transition-colors`}
                                     title="Click to jump to bar"
                                 >
                                     <div
@@ -2420,48 +2420,28 @@ setAllData(validData);
                                     />
                                 </div>
                             </div>
-                            <button onClick={stepForward} disabled={currentIndex >= allData.length - 1} title="Scroll Right" className={`p-1 rounded-lg transition-all ${currentIndex >= allData.length - 1 ? 'opacity-30 cursor-not-allowed' : isDarkMode ? 'hover:bg-white/5 text-zinc-400' : 'hover:bg-slate-100 text-slate-500'}`}>
+
+                            <button
+                                onClick={stepForward}
+                                disabled={currentIndex >= allData.length - 1}
+                                title="Scroll Right"
+                                className={`p-1 rounded-lg transition-all shrink-0 ${
+                                    currentIndex >= allData.length - 1
+                                        ? 'opacity-30 cursor-not-allowed text-zinc-600'
+                                        : isDarkMode ? 'text-zinc-300 hover:text-white hover:bg-white/10' : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200'
+                                }`}
+                            >
                                 <ChevronRight size={14} />
                             </button>
                         </div>
                     )}
-                    <div className={`w-px h-6 ${isDarkMode ? 'bg-zinc-800' : 'bg-slate-200'}`} />
-                    <div className="relative">
-                        <button
-                            onClick={() => setIsRotateMenuOpen(!isRotateMenuOpen)}
-                            title={`Screen rotation: ${orientationLabel(orientationLock)}`}
-                            className={`p-2 rounded-lg touch-manipulation ${orientationLock !== 'auto' ? 'text-[#FF4F01]' : isDarkMode ? 'hover:bg-black text-zinc-400' : 'hover:bg-slate-100 text-slate-500'}`}
-                        >
-                            <Smartphone size={20} />
-                        </button>
-                        {isRotateMenuOpen && (
-                            <>
-                                <div className="fixed inset-0 z-40" onClick={() => setIsRotateMenuOpen(false)} />
-                                <div className={`absolute top-full right-0 mt-2 w-56 border rounded-2xl shadow-2xl p-2 z-[100] ${isDarkMode ? 'bg-black border-zinc-700' : 'bg-white border-slate-200'}`}>
-                                    <p className={`px-3 pt-2 pb-1 text-[9px] font-black uppercase tracking-widest ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>Rotate screen</p>
-                                    {ORIENTATION_OPTIONS.map(opt => (
-                                        <button
-                                            key={opt.value}
-                                            onClick={() => handleOrientationSelect(opt.value)}
-                                            className={`w-full flex items-center justify-between gap-2 px-3 py-3 rounded-xl text-left touch-manipulation ${orientationLock === opt.value ? 'bg-[#FF4F01] text-white' : (isDarkMode ? 'text-zinc-400 hover:bg-white/5 hover:text-white' : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900')}`}
-                                        >
-                                            <span>
-                                                <span className="block text-sm font-black">{opt.label}</span>
-                                                <span className={`block text-[10px] font-bold ${orientationLock === opt.value ? 'text-white/80' : 'opacity-60'}`}>{opt.hint}</span>
-                                            </span>
-                                            {orientationLock === opt.value && <Check size={14} className="text-white shrink-0" />}
-                                        </button>
-                                    ))}
-                                </div>
-                            </>
-                        )}
-                    </div>
+                    <div className={`w-px h-5 shrink-0 ${isDarkMode ? 'bg-zinc-800' : 'bg-slate-200'}`} />
                     <button
                         onClick={() => setIsWatchlistOpen(!isWatchlistOpen)}
                         title="Toggle Watchlist Sidebar"
-                        className={`p-2 rounded-lg ${isWatchlistOpen ? 'bg-black text-white' : isDarkMode ? 'hover:bg-black text-zinc-400' : 'hover:bg-slate-100 text-slate-500'}`}
+                        className={`p-1.5 rounded-lg shrink-0 transition-colors ${isWatchlistOpen ? 'bg-zinc-800 text-white' : isDarkMode ? 'hover:bg-zinc-900 text-zinc-400' : 'hover:bg-slate-100 text-slate-500'}`}
                     >
-                        <List size={20} />
+                        <List size={18} />
                     </button>
                 </div>
             </div>
@@ -2480,6 +2460,7 @@ setAllData(validData);
                     onTouchMove={onTouchMove}
                     onTouchEnd={onTouchEnd}
                 >
+                {isChartOpen && allData.length > 0 && (
                 <DrawingToolbarV2
                     activeTool={activeTool}
                     setActiveTool={setActiveTool}
@@ -2507,6 +2488,7 @@ setAllData(validData);
                     stickyMode={stickyMode}
                     toggleStickyMode={() => setStickyMode((v: boolean) => !v)}
                 />
+                )}
                     <ChartErrorBoundary>
                         <CustomChart
                             data={allData.slice(0, currentIndex + 1)}
@@ -2561,11 +2543,11 @@ setAllData(validData);
 
                     {/* Start Screen: single guided entry point (resume / start
                         fresh / connect) replacing the old 4-card grid. */}
-                    <AnimatePresence>
+                    <AnimatePresence initial={false}>
                         {showWelcome && (
                             <motion.div
                                 key="start-screen"
-                                initial={{ opacity: 0 }}
+                                initial={{ opacity: 1 }}
                                 animate={{ opacity: 1 }}
                                 exit={{ opacity: 0 }}
                                 transition={{ duration: 0.2 }}
@@ -2633,7 +2615,7 @@ setAllData(validData);
                 {isWatchlistOpen && (
                     <div className="fixed inset-0 z-[65] lg:hidden bg-black/40 backdrop-blur-[1px]" onClick={() => setIsWatchlistOpen(false)} aria-hidden />
                 )}
-                <div className={`${isWatchlistOpen ? 'translate-x-0' : 'translate-x-full'} fixed lg:static inset-y-0 right-0 z-[70] lg:z-auto w-[85vw] max-w-[320px] lg:w-72 lg:max-w-none border-l flex flex-col overflow-hidden transition-transform duration-300 lg:shrink-0 ${isWatchlistOpen ? 'lg:w-72' : 'lg:w-0 lg:border-l-0'} ${isDarkMode ? 'bg-[#000000] border-[#27272a]' : 'bg-white border-slate-200'}`}>
+                <div className={`${isWatchlistOpen ? 'translate-x-0' : 'translate-x-full'} fixed lg:static inset-y-0 right-0 z-[70] [@media(orientation:landscape)]:z-[110] lg:z-auto w-[85vw] max-w-[320px] [@media(orientation:landscape)]:w-[70vw] [@media(orientation:landscape)]:max-w-[280px] lg:w-72 lg:max-w-none border-l flex flex-col overflow-hidden transition-transform duration-300 lg:shrink-0 ${isWatchlistOpen ? 'lg:w-72' : 'lg:w-0 lg:border-l-0'} ${isDarkMode ? 'bg-[#000000] border-[#27272a]' : 'bg-white border-slate-200'}`}>
                     <div className="p-4 border-b shrink-0 flex items-center justify-between">
                         <h3 className="font-bold text-sm">Watchlist</h3>
                         <button onClick={() => setIsWatchlistOpen(false)} className="opacity-50 hover:opacity-100"><X size={16} /></button>
@@ -2788,39 +2770,33 @@ setAllData(validData);
                 </div>
                 </>
             )}
-            {/* Landscape corner controls — bottom-right: watchlist drawer +
-                fullscreen canvas toggle. Ride above the chart in both modes
-                so fullscreen can exit and the watchlist stays reachable. */}
+            {/* Landscape corner controls — standalone bottom-right controls (Fullscreen Exit/Enter + Watchlist shortcut) */}
             {isChartOpen && (
                 <div
-                    className={`hidden [@media(orientation:landscape)]:flex fixed right-3 z-[120] items-center gap-2.5 ${
-                        isFullscreenCanvas ? 'bottom-3' : 'bottom-[76px]'
-                    }`}
+                    className="hidden [@media(orientation:landscape)]:flex fixed right-3 bottom-3 z-[120] items-center gap-2.5"
                 >
-                    <button
-                        onClick={() => setIsWatchlistOpen(v => !v)}
-                        aria-label="Toggle watchlist"
-                        title="Toggle watchlist"
-                        className={`w-11 h-11 rounded-full flex items-center justify-center backdrop-blur-xl border transition-all active:scale-95 touch-manipulation ${
-                            isWatchlistOpen
-                                ? 'bg-[#FF4F01] border-[#FF4F01] text-white shadow-[0_2px_12px_rgba(255,79,1,0.4)]'
-                                : 'bg-white/[0.08] border-white/10 text-zinc-200'
-                        }`}
-                    >
-                        <List size={19} strokeWidth={2.2} />
-                    </button>
                     <button
                         onClick={() => setIsFullscreenCanvas(v => !v)}
                         aria-label={isFullscreenCanvas ? 'Exit fullscreen chart' : 'Fullscreen chart'}
                         title={isFullscreenCanvas ? 'Exit fullscreen chart' : 'Fullscreen chart'}
-                        className={`w-11 h-11 rounded-full flex items-center justify-center backdrop-blur-xl border transition-all active:scale-95 touch-manipulation ${
-                            isFullscreenCanvas
-                                ? 'bg-[#FF4F01] border-[#FF4F01] text-white shadow-[0_2px_12px_rgba(255,79,1,0.4)]'
-                                : 'bg-white/[0.08] border-white/10 text-zinc-200'
-                        }`}
+                        className="w-11 h-11 rounded-full flex items-center justify-center backdrop-blur-xl border border-white/10 bg-white/[0.08] hover:bg-white/[0.14] text-zinc-200 hover:text-white transition-all active:scale-95 touch-manipulation shadow-[0_4px_16px_rgba(0,0,0,0.4)]"
                     >
-                        {isFullscreenCanvas ? <Minimize size={19} strokeWidth={2.2} /> : <Maximize size={19} strokeWidth={2.2} />}
+                        {isFullscreenCanvas ? <Minimize size={18} strokeWidth={2.5} /> : <Maximize size={18} strokeWidth={2} />}
                     </button>
+                    {isFullscreenCanvas && (
+                        <button
+                            onClick={() => setIsWatchlistOpen(v => !v)}
+                            aria-label="Toggle watchlist"
+                            title="Toggle watchlist"
+                            className={`w-11 h-11 rounded-full flex items-center justify-center backdrop-blur-xl border transition-all active:scale-95 touch-manipulation shadow-[0_4px_16px_rgba(0,0,0,0.4)] ${
+                                isWatchlistOpen
+                                    ? 'bg-[#FF4F01] border-[#FF4F01] text-white shadow-[0_2px_12px_rgba(255,79,1,0.4)]'
+                                    : 'bg-white/[0.08] border-white/10 text-zinc-200 hover:text-white hover:bg-white/[0.14]'
+                            }`}
+                        >
+                            <List size={19} strokeWidth={2.2} />
+                        </button>
+                    )}
                 </div>
             )}
             {contextMenu && (

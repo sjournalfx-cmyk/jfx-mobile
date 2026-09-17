@@ -1,7 +1,7 @@
 
 import React, { useMemo, useState } from 'react';
 import { Trade } from '../../types';
-import { Clock, TrendingUp, TrendingDown, AlertCircle, HelpCircle } from 'lucide-react';
+import { TrendingUp, TrendingDown, AlertCircle, HelpCircle } from 'lucide-react';
 import { clsx } from 'clsx';
 import { getTimezoneLabel, getSastHourFromTrade, getSastWeekdayFromDate } from '../../lib/timeUtils';
 import { Tooltip } from '../ui/Tooltip';
@@ -204,50 +204,47 @@ export const TimeAnalysisMatrixWidget: React.FC<TimeAnalysisMatrixProps> = ({ tr
           const avgPnl = cell.pnl / cell.count;
           return (
             <div 
-              className="fixed pointer-events-none z-[9999] p-4 rounded-2xl border shadow-2xl backdrop-blur-xl"
+              className="fixed pointer-events-none z-[9999] px-2.5 py-2 rounded-xl border shadow-xl backdrop-blur-xl"
               style={{ 
-                left: hoveredCell.x + 20, 
-                top: hoveredCell.y - 120,
+                left: hoveredCell.x + 16, 
+                top: hoveredCell.y - 90,
                 backgroundColor: isDarkMode ? 'rgba(0, 0, 0, 0.95)' : 'rgba(255, 255, 255, 0.95)',
                 borderColor: isDarkMode ? 'rgba(63, 63, 70, 0.5)' : 'rgba(226, 232, 240, 0.8)',
-                minWidth: '220px'
+                minWidth: '150px'
               }}
             >
-              <div className="flex items-center justify-between mb-3 pb-3 border-b border-zinc-500/10">
-                <div className="flex items-center gap-2">
-                  <Clock size={14} className="text-indigo-500" />
-                  <span className="font-black uppercase tracking-widest text-[10px]">{hoveredCell.day} @ {hoveredCell.hour}:00</span>
-                </div>
-                <span className={`px-2 py-0.5 rounded text-[8px] font-black uppercase ${sessionColors[getSessionLabel(hoveredCell.hour)]}`}>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <span className="font-bold uppercase tracking-wider text-[9px]">{hoveredCell.day} @ {hoveredCell.hour}:00</span>
+                <span className={`text-[8px] font-bold uppercase ${sessionColors[getSessionLabel(hoveredCell.hour)].split(' ').slice(1).join(' ')}`}>
                   {getSessionLabel(hoveredCell.hour)}
                 </span>
               </div>
               
-              <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-0.5">
-                  <span className="text-[8px] font-bold uppercase tracking-widest opacity-40">Net P&L</span>
-                  <div className={clsx("text-xs font-black", cell.pnl >= 0 ? "text-emerald-500" : "text-rose-500")}>
+              <div className="grid grid-cols-2 gap-x-3 gap-y-1">
+                <div>
+                  <span className="text-[7px] font-bold uppercase tracking-widest opacity-40">Net P&L</span>
+                  <div className={clsx("text-[11px] font-bold leading-tight", cell.pnl >= 0 ? "text-emerald-500" : "text-rose-500")}>
                     {cell.pnl >= 0 ? '+' : ''}{currencySymbol}{Math.abs(cell.pnl).toLocaleString()}
                   </div>
                 </div>
 
-                <div className="space-y-0.5 text-right">
-                  <span className="text-[8px] font-bold uppercase tracking-widest opacity-40">Win Rate</span>
-                  <div className="text-xs font-black text-indigo-500">
+                <div className="text-right">
+                  <span className="text-[7px] font-bold uppercase tracking-widest opacity-40">Win Rate</span>
+                  <div className="text-[11px] font-bold leading-tight text-indigo-500">
                     {((cell.wins / cell.count) * 100).toFixed(0)}%
                   </div>
                 </div>
 
-                <div className="space-y-0.5">
-                  <span className="text-[8px] font-bold uppercase tracking-widest opacity-40">Trades</span>
-                  <div className={clsx("text-xs font-black", isDarkMode ? "text-white" : "text-slate-900")}>
+                <div>
+                  <span className="text-[7px] font-bold uppercase tracking-widest opacity-40">Trades</span>
+                  <div className={clsx("text-[11px] font-bold leading-tight", isDarkMode ? "text-white" : "text-slate-900")}>
                     {cell.count}
                   </div>
                 </div>
 
-                <div className="space-y-0.5 text-right">
-                  <span className="text-[8px] font-bold uppercase tracking-widest opacity-40">Avg P&L</span>
-                  <div className={clsx("text-xs font-black opacity-60", avgPnl >= 0 ? "text-emerald-500" : "text-rose-500")}>
+                <div className="text-right">
+                  <span className="text-[7px] font-bold uppercase tracking-widest opacity-40">Avg P&L</span>
+                  <div className={clsx("text-[11px] font-bold leading-tight opacity-60", avgPnl >= 0 ? "text-emerald-500" : "text-rose-500")}>
                      {avgPnl >= 0 ? '+' : '-'}{currencySymbol}{Math.abs(avgPnl).toFixed(0)}
                   </div>
                 </div>

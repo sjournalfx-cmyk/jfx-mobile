@@ -160,26 +160,26 @@ export function StrategyPerformancePieChart({ trades = [], isDarkMode, currencyS
       const pnlPercentage = totalPnl > 0 ? (data.pnl / totalPnl) * 100 : 0;
       
       return (
-        <div className={`p-4 rounded-xl border shadow-2xl ${isDarkMode ? 'bg-[#000000] border-zinc-800 text-zinc-100' : 'bg-white border-slate-200 text-slate-900'}`}>
-          <div className="flex items-center gap-2 mb-3 pb-2 border-b border-zinc-500/10">
-            <div className="h-3 w-3 rounded-full" style={{ backgroundColor: data.fill }} />
-            <span className="font-black text-sm uppercase tracking-tight">{data.strategy}</span>
+        <div className={`p-2.5 rounded-xl border shadow-xl backdrop-blur-md min-w-[120px] max-w-[160px] ${isDarkMode ? 'bg-zinc-950/95 border-zinc-800/90 text-zinc-100' : 'bg-white/95 border-slate-200 text-slate-900'}`}>
+          <div className="flex items-center gap-1.5 mb-1.5 pb-1 border-b border-zinc-500/15">
+            <div className="h-2 w-2 rounded-full shrink-0" style={{ backgroundColor: data.fill }} />
+            <span className="font-bold text-xs uppercase tracking-tight truncate">{data.strategy}</span>
           </div>
-          <div className="space-y-2">
-            <div className="flex justify-between gap-10 text-[11px]">
-              <span className={`${isDarkMode ? 'text-zinc-400' : 'text-slate-500'} font-bold uppercase tracking-wider`}>Trades</span>
-              <span className="font-black">{data.trades}</span>
+          <div className="space-y-1">
+            <div className="flex items-center justify-between gap-3 text-[10px]">
+              <span className={`${isDarkMode ? 'text-zinc-400' : 'text-slate-500'} font-semibold uppercase tracking-wider`}>Trades</span>
+              <span className="font-bold">{data.trades}</span>
             </div>
-            <div className="flex justify-between gap-10 text-[11px]">
-              <span className={`${isDarkMode ? 'text-zinc-400' : 'text-slate-500'} font-bold uppercase tracking-wider`}>Net P&L</span>
-              <span className={`font-black ${data.pnl >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>
-                {data.pnl >= 0 ? '+' : ''}{currencySymbol}{data.pnl.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+            <div className="flex items-center justify-between gap-3 text-[10px]">
+              <span className={`${isDarkMode ? 'text-zinc-400' : 'text-slate-500'} font-semibold uppercase tracking-wider`}>Net P&L</span>
+              <span className={`font-bold ${data.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                {data.pnl >= 0 ? '+' : ''}{currencySymbol}{Math.round(data.pnl).toLocaleString()}
               </span>
             </div>
             {totalPnl > 0 && data.pnl > 0 && (
-              <div className="flex justify-between gap-10 text-[11px] pt-2 border-t border-zinc-500/20">
-                <span className={`${isDarkMode ? 'text-zinc-400' : 'text-slate-500'} font-bold uppercase tracking-wider`}>Profit Share</span>
-                <span className="font-black text-indigo-500">{pnlPercentage.toFixed(1)}%</span>
+              <div className="flex items-center justify-between gap-3 text-[10px] pt-1 border-t border-zinc-500/15">
+                <span className={`${isDarkMode ? 'text-zinc-400' : 'text-slate-500'} font-semibold uppercase tracking-wider`}>Share</span>
+                <span className="font-bold text-indigo-400">{pnlPercentage.toFixed(1)}%</span>
               </div>
             )}
           </div>
@@ -201,7 +201,7 @@ export function StrategyPerformancePieChart({ trades = [], isDarkMode, currencyS
   }
 
   return (
-    <Card data-chart={id} className="relative flex h-full min-h-[320px] flex-col !border-0 !bg-[#0a0a0a] !shadow-none text-white rounded-[20px] overflow-hidden" isDarkMode={isDarkMode}>
+    <Card data-chart={id} className="relative flex h-full min-h-[320px] flex-col !border-0 !bg-[#0a0a0a] !shadow-none text-white rounded-[20px] overflow-visible" isDarkMode={isDarkMode}>
       <CardHeader className="flex-row items-center space-y-0 pb-1 pt-1 px-4 !justify-between pr-[132px]">
         <div className="flex flex-col gap-0.5 justify-center justify-items-start text-left">
           <div className="flex items-center gap-1.5">
@@ -229,9 +229,7 @@ export function StrategyPerformancePieChart({ trades = [], isDarkMode, currencyS
           <PieChart>
             <ChartTooltip
               cursor={false}
-              allowEscapeViewBox={{ x: true, y: true }}
-              position={{ x: 246, y: 18 }}
-              wrapperStyle={{ pointerEvents: 'none', zIndex: 30 }}
+              wrapperStyle={{ pointerEvents: 'none', zIndex: 50 }}
               content={<CustomTooltip />}
             />
             <Pie

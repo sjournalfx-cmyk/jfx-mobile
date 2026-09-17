@@ -127,6 +127,8 @@ export interface Trade {
   setupId?: string;
   setupName?: string;
   deletedAt?: string;
+  /** Client-side portfolio assignment (portfolios are localStorage-mode until server sync lands). */
+  portfolio_id?: string;
   chartCandles?: Candle[];
   chartTimeframe?: string;
 }

@@ -12,7 +12,7 @@ export const isAndroid = Capacitor.getPlatform() === 'android';
  * must go to the production deployment.
  */
 export const apiBaseUrl: string = isNative
-  ? ((import.meta as any)?.env?.VITE_API_BASE_URL || 'https://jfxjournal.site')
+  ? ((import.meta as any)?.env?.VITE_API_BASE_URL || 'https://www.jfxjournal.site')
   : '';
 
 /** Prefix a same-origin API path with the hosted base when running natively. */
@@ -36,29 +36,8 @@ export const openExternalUrl = async (url: string): Promise<void> => {
   window.location.href = url;
 };
 
-let appUrlOpenRegistered = false;
-
 export const initCapacitor = async () => {
   if (!isNative) return;
-  // Native deep-link return for cTrader OAuth: site.jfxjournal.app://ctrader?code=... or jfxjournal://ctrader-callback?code=...
-  // Guard to ensure the listener is only registered once even if initCapacitor is called multiple times.
-  if (!appUrlOpenRegistered) {
-    appUrlOpenRegistered = true;
-    CapApp.addListener('appUrlOpen', async ({ url }) => {
-      try {
-        const u = new URL(url);
-        const code = u.searchParams.get('code') || u.searchParams.get('code'.toLowerCase());
-        if (code) {
-          const { exchangeCode } = await import('../services/ctraderService');
-          await exchangeCode(code);
-        }
-      } catch { /* ignore malformed deep links */ }
-      try {
-        const { Browser } = await import('@capacitor/browser');
-        await Browser.close();
-      } catch { /* Browser not open or unavailable */ }
-    });
-  }
 
   try {
     await StatusBar.setBackgroundColor({ color: '#000000' });

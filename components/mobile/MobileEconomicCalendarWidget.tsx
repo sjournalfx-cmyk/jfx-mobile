@@ -14,9 +14,9 @@ type EconomicCalendarItem = {
 };
 
 const impactStyleMap: Record<string, { pill: string; dot: string }> = {
-  high: { pill: 'bg-rose-500/10 text-rose-400 border-rose-500/20', dot: 'bg-rose-500' },
-  medium: { pill: 'bg-amber-500/10 text-amber-400 border-amber-500/20', dot: 'bg-amber-500' },
-  low: { pill: 'bg-zinc-500/10 text-zinc-400 border-zinc-500/20', dot: 'bg-zinc-400' },
+  high: { pill: 'text-rose-400', dot: 'bg-rose-500' },
+  medium: { pill: 'text-amber-400', dot: 'bg-amber-500' },
+  low: { pill: 'text-zinc-400', dot: 'bg-zinc-400' },
 };
 
 const formatDateLabel = (dateStr: string) => {
@@ -189,12 +189,12 @@ export const MobileEconomicCalendarWidget: React.FC = () => {
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <div className={`w-1.5 h-1.5 rounded-full shrink-0 ${impactStyle.dot}`} />
-                      <span className="text-[10px] font-black uppercase px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">{currency}</span>
+                      <span className="text-[10px] font-black uppercase text-zinc-300">{currency}</span>
                       <p className="text-xs font-bold truncate flex-1 min-w-0">{eventName}</p>
                     </div>
                     <p className="text-[10px] font-bold uppercase tracking-widest mt-1 text-zinc-500">{formatDateLabel(event.date)} {event.time ? `| ${event.time}` : ''}</p>
                   </div>
-                  <span className={`text-[10px] font-black uppercase tracking-widest px-2 py-1 rounded-full border shrink-0 ${impactStyle.pill}`}>{impactKey}</span>
+                  <span className={`text-[10px] font-black uppercase tracking-widest shrink-0 ${impactStyle.pill}`}>{impactKey}</span>
                 </div>
                 <div className="grid grid-cols-3 gap-2 text-[11px]">
                   <div className="rounded-lg px-2 py-1.5 bg-black/30 text-zinc-300"><div className="opacity-50 uppercase tracking-widest font-bold text-[8px]">Actual</div><div className="font-bold mt-0.5 truncate">{actualVal}</div></div>

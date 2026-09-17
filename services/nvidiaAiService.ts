@@ -1,8 +1,11 @@
 import { Trade, UserProfile, DailyBias } from "../types";
 import { calculateStats } from "../lib/statsUtils";
 import { cleanAssistantResponse, isInsideThinkingBlock } from "../lib/thinkingCleaner";
+import { apiUrl } from "../lib/capacitor";
 
-const BASE_URL = "/api/nvidia";
+// Same-origin on web; absolute hosted URL inside the native shell, which has
+// no local /api/* backend (see lib/capacitor apiBaseUrl).
+const BASE_URL = apiUrl("/api/nvidia");
 export const NVIDIA_CHAT_MODEL_ID = "nvidia/nemotron-3.5-lightning-30b-a3b";
 
 type AssistantMode = "research" | "mentor";
@@ -399,11 +402,21 @@ async function chatCompletion(
   signal?: AbortSignal,
   timeoutMs = 25000
 ): Promise<string> {
-  const combined = createCombinedSignal(signal, timeoutMs);
+  // Native mobile network is often slower; give it more headroom.
+  const { isNative } = await import("../lib/capacitor");
+  const effectiveTimeout = isNative ? Math.max(timeoutMs, 45000) : timeoutMs;
+
+  const combined = createCombinedSignal(signal, effectiveTimeout);
   try {
-  const { getSessionToken } = await import("../lib/supabase");
-  const token = await getSessionToken();
-  const response = await fetch(BASE_URL, {
+    const { getSessionToken } = await import("../lib/supabase");
+    const token = await getSessionToken();
+
+    // User must be signed in for the proxy call
+    if (!token) {
+      throw new Error('Not signed in. Please log in again to use the AI assistant.');
+    }
+
+    const response = await fetch(BASE_URL, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -450,7 +463,7 @@ async function chatCompletion(
           if (signal?.aborted) {
             throw new Error("Generation aborted");
           }
-          throw new Error(`NVIDIA API timeout after ${timeoutMs}ms`);
+          throw new Error(`NVIDIA API timeout after ${effectiveTimeout}ms`);
         }
 
         const { done, value } = await reader.read();
@@ -497,7 +510,7 @@ async function chatCompletion(
     return cleanAssistantResponse(content);
   } catch (error: any) {
     if (combined.signal.aborted && !signal?.aborted) {
-      throw new Error(`NVIDIA API timeout after ${timeoutMs}ms`);
+      throw new Error(`NVIDIA API timeout after ${effectiveTimeout}ms`);
     }
     throw error;
   } finally {

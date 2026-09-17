@@ -71,11 +71,6 @@ const readCtraderEnv = (key) => {
       }
     } catch {}
   }
-  // TEMPORARY: restored at user request until credential rotation. These
-  // values are already exposed in git history — rotating the cTrader app and
-  // deleting these two lines is the real fix. Never add NEW secrets here.
-  if (key === 'VITE_CTRADER_CLIENT_ID') return '35508_t8qthF8Rdq0DzmNlxm4WwT0ZlQUggiQaX8uRm6hmQ9xWFz6vmO';
-  if (key === 'VITE_CTRADER_CLIENT_SECRET') return 'B7zkapjST4jMGqXkEeRm8daHKaGdgrsl88mujeJdicx2xaKlcd';
   return '';
 };
 

@@ -61,6 +61,38 @@ export const extractMissingColumnName = (error: any): string | null => {
   return null;
 };
 
+// --- Client-side portfolio overlay (portfolios are localStorage-mode until a
+// portfolios table + RLS lands; the `trades` table has no portfolio column,
+// so assignments survive reloads via per-user localStorage) ---
+const tradePortfolioKey = (userId: string) => `jfx_trade_portfolios_${userId}`;
+
+const readTradePortfolioOverlay = (userId: string): Record<string, string> => {
+  try {
+    if (typeof window === 'undefined') return {};
+    const raw = window.localStorage.getItem(tradePortfolioKey(userId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch { return {}; }
+};
+
+const writeTradePortfolioOverlay = (userId: string, tradeId: string, portfolioId: string) => {
+  try {
+    if (typeof window === 'undefined' || !tradeId || !portfolioId) return;
+    const overlay = readTradePortfolioOverlay(userId);
+    overlay[tradeId] = portfolioId;
+    const keys = Object.keys(overlay).slice(-2000);
+    const capped: Record<string, string> = {};
+    for (const k of keys) capped[k] = overlay[k];
+    window.localStorage.setItem(tradePortfolioKey(userId), JSON.stringify(capped));
+  } catch { /* storage blocked — non-fatal */ }
+};
+
+const withClientPortfolio = <T extends Trade>(trade: T, portfolioId?: string): T => {
+  if (portfolioId) (trade as Trade).portfolio_id = portfolioId;
+  return trade;
+};
+
 // Helper to map DB Trade to App Trade
 export const mapTradeFromDB = (dbTrade: DBTrade): Trade => normalizeTrade({
   id: dbTrade.id,
@@ -749,7 +781,13 @@ export const dataService = {
       .order('date', { ascending: false });
 
     if (error) throw error;
-    return (data || []).map(mapTradeFromDB);
+    const overlay = readTradePortfolioOverlay(userId);
+    return (data || []).map(row => {
+      const mapped = mapTradeFromDB(row);
+      const pid = overlay[(row as DBTrade).id];
+      if (pid) (mapped as Trade).portfolio_id = pid;
+      return mapped;
+    });
   },
 
   async getMonthlyTradeCount(userId: string, year: number, month: number) {
@@ -799,13 +837,24 @@ export const dataService = {
         .maybeSingle();
 
       if (existing) {
-        console.warn(`Trade with ticket ${dbTrade.ticket_id} already exists. Skipping.`);
+        console.warn(`Trade with ticket ${dbTrade.ticket_id} already exists for this user. Returning existing row instead of duplicating.`);
         const { data } = await supabase
           .from('trades')
           .select('*')
           .eq('id', existing.id)
           .single();
-        return mapTradeFromDB(data);
+        const mapped = mapTradeFromDB(data);
+        // Preserve the caller's portfolio assignment (server has no portfolio
+        // column) and flag the hit so import UI can report "already in journal"
+        // instead of looking like a silent skip.
+        withClientPortfolio(mapped, normalizedInput.portfolio_id);
+        (mapped as Trade & { __duplicate?: boolean }).__duplicate = true;
+        // Recovery: a retry after the portfolio-scoping bug must also reveal
+        // the hidden row after reload, so persist the overlay on dupe hits.
+        if (mapped.id && normalizedInput.portfolio_id) {
+          writeTradePortfolioOverlay(user.id, mapped.id, normalizedInput.portfolio_id);
+        }
+        return mapped;
       }
     }
 
@@ -828,8 +877,39 @@ export const dataService = {
       return insertedRow as DBTrade;
     };
 
-    const data = await performInsert(dbTrade);
-    return mapTradeFromDB(data);
+    let data: DBTrade;
+    try {
+      data = await performInsert(dbTrade);
+    } catch (err: any) {
+      // Race: two tabs/imports inserting the same ticket at once (unique
+      // user_id+ticket_id). Resolve to the existing row instead of failing.
+      const msg = String(err?.message || err?.details || '');
+      const isUnique = err?.code === '23505' || /duplicate|unique|already exists/i.test(msg);
+      if (dbTrade.ticket_id && isUnique) {
+        const { data: existingRow } = await supabase
+          .from('trades')
+          .select('*')
+          .eq('user_id', user.id)
+          .eq('ticket_id', dbTrade.ticket_id)
+          .maybeSingle();
+        if (existingRow) {
+          const mapped = mapTradeFromDB(existingRow as DBTrade);
+          withClientPortfolio(mapped, normalizedInput.portfolio_id);
+          (mapped as Trade & { __duplicate?: boolean }).__duplicate = true;
+          if (mapped.id && normalizedInput.portfolio_id) {
+            writeTradePortfolioOverlay(user.id, mapped.id, normalizedInput.portfolio_id);
+          }
+          return mapped;
+        }
+      }
+      throw err;
+    }
+    const mapped = mapTradeFromDB(data);
+    withClientPortfolio(mapped, normalizedInput.portfolio_id);
+    if (mapped.id && normalizedInput.portfolio_id) {
+      writeTradePortfolioOverlay(user.id, mapped.id, normalizedInput.portfolio_id);
+    }
+    return mapped;
   },
 
   async batchAddTrades(trades: Trade[]) {
@@ -853,9 +933,22 @@ export const dataService = {
       existingTicketIds = new Set(existing?.map(t => t.ticket_id) || []);
     }
 
-    const tradesToSave = normalizedTrades
-      .filter(t => !t.ticketId || !existingTicketIds.has(t.ticketId))
-      .map(t => buildTradeDbPayload(t, user.id));
+    // Drop intra-batch duplicates too (same ticket twice in one import).
+    const seenTickets = new Set<string>();
+    const freshTrades = normalizedTrades.filter(t => {
+      if (!t.ticketId || !existingTicketIds.has(t.ticketId)) {
+        if (t.ticketId) {
+          if (seenTickets.has(t.ticketId)) return false;
+          seenTickets.add(t.ticketId);
+        }
+        return true;
+      }
+      return false;
+    });
+    if (freshTrades.length < normalizedTrades.length) {
+      console.warn(`batchAddTrades: skipping ${normalizedTrades.length - freshTrades.length} duplicate ticket(s) for this user.`);
+    }
+    const tradesToSave = freshTrades.map(t => buildTradeDbPayload(t, user.id));
 
     if (tradesToSave.length === 0) return [];
 
@@ -881,7 +974,17 @@ export const dataService = {
     };
 
     const data = await performBatchInsert(tradesToSave);
-    return (data || []).map(mapTradeFromDB);
+    const portfolioByTicket = new Map<string, string>();
+    for (const t of freshTrades) {
+      if (t.ticketId && t.portfolio_id) portfolioByTicket.set(t.ticketId, t.portfolio_id);
+    }
+    return (data || []).map(row => {
+      const mapped = mapTradeFromDB(row);
+      const pid = (row.ticket_id && portfolioByTicket.get(row.ticket_id)) || undefined;
+      withClientPortfolio(mapped, pid);
+      if (mapped.id && pid) writeTradePortfolioOverlay(user.id, mapped.id, pid);
+      return mapped;
+    });
   },
 
   async updateTrade(trade: Trade): Promise<Trade> {

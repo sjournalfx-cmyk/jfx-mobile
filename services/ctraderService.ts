@@ -1,5 +1,6 @@
 import { Candle, EADeal, EAPosition } from '../types';
 import { supabase } from '../lib/supabase';
+import { apiBaseUrl, apiUrl, isNative } from '../lib/capacitor';
 
 const CTRADER_ID_BASE = 'https://id.ctrader.com';
 const WS_DEMO = 'wss://demo.ctraderapi.com:5036';
@@ -147,9 +148,22 @@ async function refreshTokensFromCookie(): Promise<boolean> {
       if (devRefresh) payload.refresh_token = devRefresh;
     } catch { /* blocked */ }
 
-    const res = await fetch('/api/ctrader/refresh', {
+    // On mobile the Capacitor WebView has no local /api backend; route
+    // through the hosted Vercel deployment via apiUrl(). Also attach the
+    // Supabase JWT so the server can resolve the user's stored refresh
+    // token (httpOnly cookies are unavailable inside the native shell).
+    let supabaseJwt: string | null = null;
+    try {
+      const { getSessionToken } = await import('../lib/supabase');
+      supabaseJwt = await getSessionToken();
+    } catch { /* session unavailable */ }
+
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (supabaseJwt) headers['Authorization'] = `Bearer ${supabaseJwt}`;
+
+    const res = await fetch(apiUrl('/api/ctrader/refresh'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(payload),
     });
     if (!res.ok) return false;
@@ -453,26 +467,36 @@ function stopHeartbeat(isDemo?: boolean) {
   }
 }
 
+/** OAuth redirect target registered in the Spotware app settings.
+ * Web: same-origin callback. Native: the WebView origin (https://localhost)
+ * is NOT registered with Spotware, so always use the hosted callback — it
+ * bounces native logins (state=jfx-native) back via deep link. */
+export function getCallbackUri(): string {
+  if (isNative) return `${apiBaseUrl}/api/ctrader/callback`;
+  return `${window.location.origin}/api/ctrader/callback`;
+}
+
 export function getAuthorizeUrl(): string {
   if (!CLIENT_ID) throw new Error('cTrader client ID is not configured (VITE_CTRADER_CLIENT_ID).');
-  const redirectUri = `${window.location.origin}/api/ctrader/callback`;
+  const redirectUri = getCallbackUri();
   const url = new URL(`${CTRADER_ID_BASE}/my/settings/openapi/grantingaccess/`);
   url.searchParams.set('client_id', CLIENT_ID);
   url.searchParams.set('redirect_uri', redirectUri);
   url.searchParams.set('scope', SCOPE);
   url.searchParams.set('product', 'web');
+  if (isNative) url.searchParams.set('state', 'jfx-native');
   return url.toString();
 }
 
 export async function exchangeCode(code: string): Promise<{ ok: boolean; error?: string }> {
-  const redirectUri = `${window.location.origin}/api/ctrader/callback`;
+  const redirectUri = getCallbackUri();
   try {
     const sessionRes = await supabase.auth.getSession();
     const jwt = sessionRes?.data?.session?.access_token;
     const headers: Record<string, string> = {};
     if (jwt) headers['Authorization'] = `Bearer ${jwt}`;
 
-    const res = await fetch(`/api/ctrader/exchange?code=${encodeURIComponent(code)}&redirect_uri=${encodeURIComponent(redirectUri)}`, { headers });
+    const res = await fetch(apiUrl(`/api/ctrader/exchange?code=${encodeURIComponent(code)}&redirect_uri=${encodeURIComponent(redirectUri)}`), { headers });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const msg = data?.error || data?.errorCode || `HTTP ${res.status}`;
@@ -491,6 +515,9 @@ export async function exchangeCode(code: string): Promise<{ ok: boolean; error?:
         if (data.refreshToken) localStorage.setItem(DEV_REFRESH_KEY, String(data.refreshToken));
       } catch { /* blocked */ }
       markSession();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('ctrader_auth_success', { detail: { ok: true } }));
+      }
       return { ok: true };
     }
     return { ok: false, error: data?.error || 'No tokens in response' };
@@ -534,7 +561,7 @@ export function logout() {
   try { localStorage.removeItem(SESSION_FLAG_KEY); } catch { /* blocked */ }
   try { localStorage.removeItem(DEV_REFRESH_KEY); } catch { /* blocked */ }
   // Clear the server-side refresh cookie (best-effort).
-  try { void fetch('/api/ctrader/logout', { method: 'POST' }); } catch { /* ignore */ }
+  try { void fetch(apiUrl('/api/ctrader/logout'), { method: 'POST' }); } catch { /* ignore */ }
   appAuthDone.clear();
   appAuthPromises.clear();
   accountAuthPromises.clear();
@@ -555,7 +582,7 @@ export async function getAccounts(): Promise<CtraderAccount[]> {
   const tokens = await getTokens();
   if (!tokens) throw new Error('Not authenticated with cTrader');
 
-  const res = await fetch('/api/ctrader/accounts', {
+  const res = await fetch(apiUrl('/api/ctrader/accounts'), {
     headers: { Authorization: `Bearer ${tokens.accessToken}` },
   });
 

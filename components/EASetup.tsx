@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { dataService } from '../services/dataService';
 import { supabase } from '../lib/supabase';
-import { UserProfile, Trade, EASession, EADeal, EAPosition } from '../types';
+import { UserProfile, Trade, EASession, EADeal, EAPosition, Portfolio } from '../types';
 import OpenPositions from './OpenPositions';
 import { useLocalStorage } from '../hooks/useLocalStorage';
 import { useConnectionMode } from '../hooks/useConnectionMode';
@@ -33,12 +33,31 @@ interface BridgeProps {
     trades: Trade[];
     userId: string;
     onNavigateToJournal?: () => void;
+    /** When a non-manual portfolio was just created, link it in-place. */
+    linkPortfolio?: Portfolio | null;
+    onLinkAccount?: (portfolioId: string, account: { provider: string; externalAccountId?: string }) => Promise<void> | void;
+    linkCollisionCheck?: (provider: string, externalAccountId: string, excludeId?: string) => Portfolio | null;
+    onDoneLink?: () => void;
+    /** Active/default portfolio ids so broker imports land in the visible portfolio. */
+    activePortfolioId?: string | null;
+    defaultPortfolioId?: string | null;
+    activePortfolioName?: string;
 }
 
-const Bridge: React.FC<BridgeProps> = ({ isDarkMode, userProfile, onUpdateProfile, eaSession, isDemoMode = false, onTradeAdded, onEditTrade, onAddOffline, onImportTrades, trades, userId, onNavigateToJournal }) => {
+const Bridge: React.FC<BridgeProps> = ({ isDarkMode, userProfile, onUpdateProfile, eaSession, isDemoMode = false, onTradeAdded, onEditTrade, onAddOffline, onImportTrades, trades, userId, onNavigateToJournal, linkPortfolio, onLinkAccount, linkCollisionCheck, onDoneLink, activePortfolioId, defaultPortfolioId, activePortfolioName }) => {
     const [isInternalConnected, setIsInternalConnected] = useState(userProfile.eaConnected);
     const [syncKey, setSyncKey] = useState(userProfile.syncKey || '');
     const { connectionMode, updateConnectionMode } = useConnectionMode(userId, userProfile);
+
+    // Auto-open the right connector when we arrived from "New portfolio → Create"
+    // so users never sit on an unlinked portfolio wondering what to do next.
+    const linkSource = linkPortfolio?.source;
+    useEffect(() => {
+        if (!linkPortfolio || isDemoMode) return;
+        if (linkSource === 'ctrader' && connectionMode !== 'ctrader') updateConnectionMode('ctrader');
+        if (linkSource === 'bridge' && connectionMode !== 'bridge') updateConnectionMode('bridge');
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [linkPortfolio?.id, linkSource]);
 
     // In demo mode there is nothing to connect — always show the method
     // choice (with Desktop Bridge hidden) and never resume a saved bridge.
@@ -114,6 +133,13 @@ const Bridge: React.FC<BridgeProps> = ({ isDarkMode, userProfile, onUpdateProfil
             onAddOffline={onAddOffline}
             trades={trades}
             onNavigateToJournal={onNavigateToJournal}
+            linkPortfolio={linkPortfolio}
+            onLinkAccount={onLinkAccount}
+            linkCollisionCheck={linkCollisionCheck}
+            onDoneLink={onDoneLink}
+            activePortfolioId={activePortfolioId}
+            defaultPortfolioId={defaultPortfolioId}
+            activePortfolioName={activePortfolioName || linkPortfolio?.name}
         />;
     }
 
@@ -171,6 +197,7 @@ interface MethodChoiceProps {
 }
 
 const CTRADER_BROKERS: { name: string; logo: string; minDeposit: string; maxLeverage: string; rating?: string; reviews?: string; tags: string[] }[] = [
+    { name: 'Deriv', logo: '/brokers/ctrader/deriv.png', minDeposit: '$5', maxLeverage: '1:1000', rating: 'Excellent', reviews: '71483', tags: ['Local choice', 'Copy available', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
     { name: 'FxPro', logo: '/brokers/ctrader/fxpro.png', minDeposit: '$100', maxLeverage: '1:30', rating: 'Excellent', reviews: '771', tags: ['Local choice', 'Copy available', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
     { name: 'Pepperstone', logo: '/brokers/ctrader/pepperstone.png', minDeposit: '$0', maxLeverage: '1:30', rating: 'Excellent', reviews: '3282', tags: ['Copy available', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
     { name: 'Fusion Markets', logo: '/brokers/ctrader/fusionmarkets.png', minDeposit: '$0', maxLeverage: '1:500', rating: 'Excellent', reviews: '6559', tags: ['Local choice', 'Copy unavailable', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
@@ -469,8 +496,8 @@ const MethodChoice: React.FC<MethodChoiceProps> = ({ onSelect, onImportTrades, i
                                         <p className="text-[11px] text-zinc-500 mt-1">Any broker below connects via cTrader ID OAuth.</p>
                                     </div>
                                 </div>
-                                <button onClick={() => setShowCtraderBrokers(false)} className="w-8 h-8 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 flex items-center justify-center text-zinc-400 hover:text-white shrink-0">
-                                    <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
+<button onClick={() => setShowCtraderBrokers(false)} className="w-8 h-8 rounded-xl flex items-center justify-center text-zinc-400 hover:text-white shrink-0">
+                                     <svg className="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
                                 </button>
                             </div>
                             <div className="relative">
@@ -1456,9 +1483,18 @@ interface CtraderConnectProps {
     onAddOffline?: (trade: Trade) => void;
     trades?: Trade[];
     onNavigateToJournal?: () => void;
+    linkPortfolio?: Portfolio | null;
+    onLinkAccount?: (portfolioId: string, account: { provider: string; externalAccountId?: string }) => Promise<void> | void;
+    linkCollisionCheck?: (provider: string, externalAccountId: string, excludeId?: string) => Portfolio | null;
+    onDoneLink?: () => void;
+    activePortfolioId?: string | null;
+    defaultPortfolioId?: string | null;
+    activePortfolioName?: string;
 }
 
-const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, userProfile, userId, onTradeAdded, onAddOffline, trades, onNavigateToJournal }) => {
+const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, userProfile, userId, onTradeAdded, onAddOffline, trades, onNavigateToJournal, linkPortfolio, onLinkAccount, linkCollisionCheck, onDoneLink, activePortfolioId, defaultPortfolioId, activePortfolioName }) => {
+    const [linkMsg, setLinkMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+    const [isLinking, setIsLinking] = useState(false);
     // Start from the persisted session flag so switching views (or reloading)
     // lands straight back on the authenticated terminal instead of flashing
     // the "Connect" button. Only an explicit disconnect resets this to idle.
@@ -1475,6 +1511,9 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
     const [profile, setProfile] = useState<any>(null);
     const [selectedAccountId, _setSelectedAccountId] = useState<number | null>(null);
     const mountedRef = useRef(false);
+    // Set when user taps "All accounts" — stops the single-account
+    // auto-select below from instantly bouncing them back into details.
+    const manualBackToListRef = useRef(false);
 
     const setSelectedAccountId = (id: number | null) => {
         _setSelectedAccountId(id);
@@ -1498,16 +1537,24 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
     const [detailsError, setDetailsError] = useState('');
     
     // Tab state
-    const [activeTab, setActiveTab] = useState<'overview' | 'positions' | 'history' | 'market' | 'logs'>('overview');
+    const [activeTab, setActiveTab] = useState<'positions' | 'history'>('positions');
 
-    // Trading inputs
-    const [tradingSymbolId, setTradingSymbolId] = useState<string>('');
-    const [tradingSide, setTradingSide] = useState<'buy' | 'sell'>('buy');
-    const [tradingVolume, setTradingVolume] = useState<number>(0.01);
-    const [tradingLimitPrice, setTradingLimitPrice] = useState<string>('');
-    const [tradingStopPrice, setTradingStopPrice] = useState<string>('');
-    const [isSubmittingOrder, setIsSubmittingOrder] = useState(false);
-    const [tradeResultMsg, setTradeResultMsg] = useState<{ type: 'success' | 'error', text: string } | null>(null);
+    // --- Guided first-import (empty journal) + auto-sync new closes ---
+    const [showImportPrompt, setShowImportPrompt] = useState(false);
+    const [importRange, setImportRange] = useState<'30d' | 'all'>('30d');
+    const [bannerDismissals, setBannerDismissals] = useState<Record<string, boolean>>({});
+    const [autoSync, setAutoSync] = useState<boolean>(() => {
+        try { return localStorage.getItem('jfx_ctrader_autosync') !== 'off'; } catch { return true; }
+    });
+    const promptShownForRef = useRef<number | null>(null);
+    const guidedCancelRef = useRef(false);
+    const knownDealIdsRef = useRef<Set<number>>(new Set());
+    const knownSeededForRef = useRef<number | null>(null);
+    const THIRTY_DAYS_MS = 30 * 24 * 3600 * 1000;
+    const ctraderStoreGet = (k: string): string | null => { try { return localStorage.getItem(k); } catch { return null; } };
+    const ctraderStoreSet = (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* blocked */ } };
+    const importedKey = (ctid: number | string) => `jfx_ctrader_imported_${ctid}`;
+    const dismissedKey = (ctid: number | string) => `jfx_ctrader_import_dismissed_${ctid}`;
 
     // Spot Price and Subscriptions inputs
     const [subSymbolId, setSubSymbolId] = useState<string>('');
@@ -1542,8 +1589,10 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
         return d.symbol || 'EURUSD';
     };
 
+    const targetPortfolioId = activePortfolioId || linkPortfolio?.id || defaultPortfolioId || undefined;
+
     const isDealInJournal = (deal: any) =>
-        trades?.some(t => String(t.ticketId) === String(deal.dealId)) || savedDealIds.has(deal.dealId);
+        trades?.some(t => String(t.ticketId) === String(deal.dealId)) || savedDealIds.has(Number(deal.dealId));
 
     const buildDealTrade = (deal: any): Trade => {
         const pairName = getSymbolName(deal);
@@ -1556,6 +1605,7 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
         return normalizeTrade({
             id: '',
             ticketId: String(deal.dealId || deal.orderId || Date.now()),
+            portfolio_id: targetPortfolioId,
             pair: pairName,
             assetType: 'Forex',
             date: sastClose.date,
@@ -1581,41 +1631,71 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
     };
 
     const persistDealTrade = async (newTrade: Trade) => {
-        const saved = await dataService.addTrade(newTrade);
+        const stamped: Trade = targetPortfolioId && !(newTrade as Trade).portfolio_id
+            ? { ...newTrade, portfolio_id: targetPortfolioId }
+            : newTrade;
+        const saved = await dataService.addTrade(stamped);
+        // dataService preserves portfolio_id on the return, but re-attach as a
+        // safety net so the row lands in the visible (active) portfolio.
+        if (targetPortfolioId && !(saved as Trade).portfolio_id) {
+            (saved as Trade).portfolio_id = targetPortfolioId;
+        }
         if (onTradeAdded) {
             onTradeAdded(saved);
         }
+        return saved;
     };
 
     const markDealSaved = (dealId: number) => {
-        setSavedDealIds(prev => new Set(prev).add(dealId));
+        setSavedDealIds(prev => new Set(prev).add(Number(dealId)));
     };
 
     const handleAddDealToJournal = async (deal: any) => {
         try {
             setSavingDealId(deal.dealId);
-            await persistDealTrade(buildDealTrade(deal));
+            const saved = await persistDealTrade(buildDealTrade(deal));
             markDealSaved(deal.dealId);
+            if ((saved as Trade & { __duplicate?: boolean }).__duplicate) {
+                setBulkResult(`Deal #${deal.dealId} is already in your journal — showing the existing entry.`);
+                setTimeout(() => setBulkResult(null), 4000);
+            }
         } catch (err) {
             console.error('Failed to add deal to journal:', err);
+            setBulkResult(`Failed to add deal #${deal?.dealId}: ${(err as any)?.message || 'unknown error'}`);
+            setTimeout(() => setBulkResult(null), 4000);
         } finally {
             setSavingDealId(null);
         }
     };
 
     const handleAddAllDealsToJournal = async () => {
+        if (isBulkAdding) return;
+        if (accountDeals.length === 0) {
+            setBulkResult('No closed deals found on this cTrader account yet.');
+            setTimeout(() => setBulkResult(null), 4000);
+            return;
+        }
         const pendingDeals = accountDeals.filter(d => !isDealInJournal(d));
-        if (pendingDeals.length === 0 || isBulkAdding) return;
+        if (pendingDeals.length === 0) {
+            // Everything is already imported — previously this looked like a hang
+            // followed by "already exists. Skipping" in the console.
+            setBulkResult(`All ${accountDeals.length} trade${accountDeals.length === 1 ? '' : 's'} already in journal — nothing to import.`);
+            setTimeout(() => setBulkResult(null), 5000);
+            if (onNavigateToJournal) onNavigateToJournal();
+            return;
+        }
         setIsBulkAdding(true);
         setBulkProgress({ done: 0, total: pendingDeals.length });
         setBulkResult(null);
         let added = 0;
+        let skipped = 0;
         let failed = 0;
         for (const deal of pendingDeals) {
             try {
-                await persistDealTrade(buildDealTrade(deal));
+                const saved = await persistDealTrade(buildDealTrade(deal));
                 markDealSaved(deal.dealId);
-                added++;
+                if ((saved as Trade & { __duplicate?: boolean }).__duplicate) skipped++;
+                else added++;
             } catch (err) {
                 console.error('Failed to add deal to journal:', deal.dealId, err);
                 failed++;
@@ -1623,15 +1703,206 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
             setBulkProgress(prev => ({ ...prev, done: prev.done + 1 }));
         }
         setIsBulkAdding(false);
-        if (added > 0 && onNavigateToJournal) {
-            onNavigateToJournal();
-            return;
+        const dest = activePortfolioName || linkPortfolio?.name || 'portfolio';
+        if (added > 0) {
+            setBulkResult(
+                skipped > 0 || failed > 0
+                    ? `Imported ${added} into ${dest} (${skipped} already in journal${failed > 0 ? `, ${failed} failed` : ''})`
+                    : `Imported ${added} trade${added === 1 ? '' : 's'} into ${dest}`
+            );
+            if (onNavigateToJournal) {
+                setTimeout(() => setBulkResult(null), 5000);
+                onNavigateToJournal();
+                return;
+            }
+        } else {
+            setBulkResult(
+                failed > 0
+                    ? `Nothing imported — ${failed} failed, ${skipped} already in journal.`
+                    : `Nothing new to import — ${skipped} already in journal.`
+            );
         }
-        setBulkResult(failed > 0 ? `Added ${added}, ${failed} failed` : `Added ${added} trade${added === 1 ? '' : 's'}`);
-        setTimeout(() => setBulkResult(null), 4000);
+        setTimeout(() => setBulkResult(null), 5000);
     };
 
     const pendingDealsCount = accountDeals.filter(d => !isDealInJournal(d)).length;
+
+    // --- Guided import helpers (30d default, batch, cancellable) ---
+    const dealCloseMs = (d: any): number => {
+        if (!d?.closeTimestamp) return 0;
+        const t = Date.parse(d.closeTimestamp);
+        return Number.isFinite(t) ? t : 0;
+    };
+    const dealsInLast30d = useMemo(
+        () => accountDeals.filter(d => dealCloseMs(d) >= Date.now() - THIRTY_DAYS_MS),
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [accountDeals]
+    );
+    const fmtShortDate = (ms: number) => {
+        if (!ms) return '';
+        try { return new Date(ms).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }); } catch { return ''; }
+    };
+    const rangeBoundsLabel = (deals: any[]): string => {
+        if (deals.length === 0) return '';
+        let min = Infinity, max = 0;
+        for (const d of deals) {
+            const t = dealCloseMs(d);
+            if (!t) continue;
+            if (t < min) min = t;
+            if (t > max) max = t;
+        }
+        if (!Number.isFinite(min) || max === 0) return '';
+        return `${fmtShortDate(min)} → ${fmtShortDate(max)}`;
+    };
+    const destPortfolioName = activePortfolioName || linkPortfolio?.name || 'portfolio';
+
+    const handleGuidedImport = async (range: '30d' | 'all', opts?: { navigate?: boolean }) => {
+        if (isBulkAdding) return;
+        const candidates = range === '30d' ? dealsInLast30d : accountDeals;
+        if (candidates.length === 0) {
+            setBulkResult('No closed deals found in that range yet.');
+            setTimeout(() => setBulkResult(null), 4000);
+            return;
+        }
+        if (symbolsList.length === 0) {
+            setBulkResult('Still syncing symbols — try again in a moment.');
+            setTimeout(() => setBulkResult(null), 4000);
+            return;
+        }
+        const pending = candidates.filter(d => !isDealInJournal(d));
+        if (pending.length === 0) {
+            if (selectedAccountId != null) ctraderStoreSet(importedKey(selectedAccountId), '1');
+            setShowImportPrompt(false);
+            setBulkResult(`All ${candidates.length} closed deal${candidates.length === 1 ? '' : 's'} already in journal — nothing to import.`);
+            setTimeout(() => setBulkResult(null), 5000);
+            return;
+        }
+        guidedCancelRef.current = false;
+        setIsBulkAdding(true);
+        setBulkProgress({ done: 0, total: pending.length });
+        setBulkResult(null);
+        let added = 0;
+        let failed = 0;
+        let done = 0;
+        const CHUNK = 50;
+        for (let i = 0; i < pending.length; i += CHUNK) {
+            if (guidedCancelRef.current) break;
+            const chunk = pending.slice(i, i + CHUNK);
+            try {
+                const built = chunk.map(d => {
+                    const t = buildDealTrade(d);
+                    return targetPortfolioId && !(t as Trade).portfolio_id
+                        ? { ...t, portfolio_id: targetPortfolioId }
+                        : t;
+                });
+                const saved = await dataService.batchAddTrades(built as Trade[]);
+                for (const s of saved) {
+                    if (onTradeAdded) onTradeAdded(s as Trade);
+                    added++;
+                }
+                chunk.forEach(d => markDealSaved(d.dealId));
+                done += chunk.length;
+                setBulkProgress({ done, total: pending.length });
+            } catch {
+                // Batch failed (e.g. offline) — fall back to one-by-one so
+                // partial progress still lands instead of losing the chunk.
+                for (const deal of chunk) {
+                    if (guidedCancelRef.current) break;
+                    try {
+                        const s = await persistDealTrade(buildDealTrade(deal));
+                        markDealSaved(deal.dealId);
+                        if (!(s as Trade & { __duplicate?: boolean }).__duplicate) added++;
+                    } catch (err) {
+                        console.error('Guided import failed for deal:', deal.dealId, err);
+                        failed++;
+                    }
+                    done++;
+                    setBulkProgress({ done, total: pending.length });
+                }
+            }
+        }
+        setIsBulkAdding(false);
+        const cancelled = guidedCancelRef.current;
+        if (selectedAccountId != null && !cancelled && done >= pending.length) {
+            ctraderStoreSet(importedKey(selectedAccountId), '1');
+        }
+        setShowImportPrompt(false);
+        if (cancelled) {
+            setBulkResult(`Import cancelled — ${added} closed deal${added === 1 ? '' : 's'} added to ${destPortfolioName}.`);
+        } else if (added > 0) {
+            setBulkResult(
+                failed > 0
+                    ? `Imported ${added} closed deal${added === 1 ? '' : 's'} into ${destPortfolioName} (${failed} failed)`
+                    : `Imported ${added} closed deal${added === 1 ? '' : 's'} into ${destPortfolioName}`
+            );
+            if (opts?.navigate !== false && onNavigateToJournal) {
+                setTimeout(() => setBulkResult(null), 5000);
+                onNavigateToJournal();
+                return;
+            }
+        } else {
+            setBulkResult(
+                failed > 0
+                    ? `Nothing imported — ${failed} failed.`
+                    : `Nothing new to import — already in journal.`
+            );
+        }
+        setTimeout(() => setBulkResult(null), 5000);
+    };
+
+    // One-time guided prompt: empty journal only, first sight of deals.
+    useEffect(() => {
+        if (authState !== 'connected' || selectedAccountId == null || isLoadingDetails || !!detailsError) return;
+        if (accountDeals.length === 0) return;
+        if (trades && trades.length > 0) return;
+        const ctid = selectedAccountId;
+        if (promptShownForRef.current === ctid) return;
+        if (ctraderStoreGet(importedKey(ctid))) return;
+        if (ctraderStoreGet(dismissedKey(ctid))) return;
+        promptShownForRef.current = ctid;
+        setImportRange('30d');
+        setShowImportPrompt(true);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [authState, selectedAccountId, isLoadingDetails, detailsError, accountDeals, trades]);
+
+    // Auto-sync: append only brand-new closes (never backfill).
+    useEffect(() => {
+        if (!autoSync || selectedAccountId == null || isLoadingDetails || !!detailsError) return;
+        if (isBulkAdding) return;
+        if (accountDeals.length === 0) return;
+        const ctid = selectedAccountId;
+        if (knownSeededForRef.current !== ctid) {
+            knownSeededForRef.current = ctid;
+            knownDealIdsRef.current = new Set(accountDeals.map(d => Number(d.dealId)));
+            return;
+        }
+        const known = knownDealIdsRef.current;
+        const fresh = accountDeals.filter(d => !known.has(Number(d.dealId)) && !isDealInJournal(d));
+        accountDeals.forEach(d => known.add(Number(d.dealId)));
+        if (fresh.length === 0) return;
+        // Only closes from the last 24h — older unseen rows are backfill,
+        // left for the guided import / History tab on purpose.
+        const cutoff = Date.now() - 24 * 3600 * 1000;
+        const recent = fresh.filter(d => dealCloseMs(d) >= cutoff).slice(0, 10);
+        if (recent.length === 0) return;
+        (async () => {
+            let added = 0;
+            for (const deal of recent) {
+                try {
+                    const s = await persistDealTrade(buildDealTrade(deal));
+                    markDealSaved(deal.dealId);
+                    if (!(s as Trade & { __duplicate?: boolean }).__duplicate) added++;
+                } catch (e) {
+                    console.error('Auto-sync failed for deal:', deal.dealId, e);
+                }
+            }
+            if (added > 0) {
+                setBulkResult(`Synced ${added} new close${added === 1 ? '' : 's'} into ${destPortfolioName}.`);
+                setTimeout(() => setBulkResult(null), 4000);
+            }
+        })();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [accountDeals, selectedAccountId, isLoadingDetails, detailsError, autoSync, isBulkAdding]);
 
     const handleRefreshDetails = async (acc: any) => {
         const id = acc.ctidTraderAccountId;
@@ -1665,7 +1936,6 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
             const sortedSymbols = uniqueSymbols.sort((a: any, b: any) => (a.symbolName || '').localeCompare(b.symbolName || ''));
             setSymbolsList(sortedSymbols);
             if (sortedSymbols.length > 0) {
-                setTradingSymbolId(prev => prev || sortedSymbols[0].symbolId.toString());
                 setSubSymbolId(prev => prev || sortedSymbols[0].symbolId.toString());
                 setMarginCalcSymbolId(prev => prev || sortedSymbols[0].symbolId.toString());
             }
@@ -1690,64 +1960,38 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
 
         setSelectedAccountId(id);
         await handleRefreshDetails(acc);
-    };
-
-    const handlePlaceOrder = async (isDemo: boolean) => {
-        if (!selectedAccountId || !tradingSymbolId) return;
-        setIsSubmittingOrder(true);
-        setTradeResultMsg(null);
-        try {
-            const { createNewOrder } = await import('../services/ctraderService');
-            const limit = tradingLimitPrice ? Number(tradingLimitPrice) : undefined;
-            const stop = tradingStopPrice ? Number(tradingStopPrice) : undefined;
-            const volumeUnits = tradingVolume * 100000;
-            
-            await createNewOrder(
-                selectedAccountId,
-                Number(tradingSymbolId),
-                tradingSide,
-                volumeUnits,
-                limit,
-                stop,
-                isDemo
-            );
-
-            setTradeResultMsg({ type: 'success', text: `Order submitted successfully` });
-            setTradingLimitPrice('');
-            setTradingStopPrice('');
-            
-            const acc = accounts.find(a => a.ctidTraderAccountId === selectedAccountId);
-            if (acc) await handleRefreshDetails(acc);
-        } catch (e: any) {
-            setTradeResultMsg({ type: 'error', text: e.message || 'Order submission failed' });
-        } finally {
-            setIsSubmittingOrder(false);
+        // If we arrived from "New cTrader portfolio", link this account to it
+        // so the portfolio stops showing "Not linked" and future syncs scope here.
+        if (linkPortfolio && onLinkAccount) {
+            const extId = String(id);
+            const collision = linkCollisionCheck?.('ctrader', extId, linkPortfolio.id);
+            if (collision) {
+                setLinkMsg({ type: 'error', text: `That account is already linked to “${collision.name}”. Pick another account.` });
+            } else {
+                setIsLinking(true);
+                setLinkMsg(null);
+                try {
+                    await onLinkAccount(linkPortfolio.id, { provider: 'ctrader', externalAccountId: extId });
+                    setLinkMsg({ type: 'success', text: `Linked to “${linkPortfolio.name}” ✓ No PC needed — you’re good to go.` });
+                } catch (e: any) {
+                    setLinkMsg({ type: 'error', text: e?.message || 'Could not link this portfolio.' });
+                } finally {
+                    setIsLinking(false);
+                }
+            }
         }
     };
 
-    const handleClosePosition = async (posId: number, vol: number, isDemo: boolean) => {
-        try {
-            const { closePosition } = await import('../services/ctraderService');
-            await closePosition(selectedAccountId!, posId, vol * 100000, isDemo);
-            
-            const acc = accounts.find(a => a.ctidTraderAccountId === selectedAccountId);
-            if (acc) await handleRefreshDetails(acc);
-        } catch (e: any) {
-            alert(e.message || 'Failed to close position');
+    // Auto-select when the cTrader ID exposes exactly one account so
+    // first-timers don't stall on the picker right after OAuth.
+    // Skipped after a manual "All accounts" tap so the button actually sticks.
+    useEffect(() => {
+        if (manualBackToListRef.current) return;
+        if (authState === 'connected' && !isFetchingAccounts && accounts.length === 1 && selectedAccountId === null) {
+            void handleSelectAccount(accounts[0]);
         }
-    };
-
-    const handleCancelOrder = async (orderId: number, isDemo: boolean) => {
-        try {
-            const { cancelOrder } = await import('../services/ctraderService');
-            await cancelOrder(selectedAccountId!, orderId, isDemo);
-            
-            const acc = accounts.find(a => a.ctidTraderAccountId === selectedAccountId);
-            if (acc) await handleRefreshDetails(acc);
-        } catch (e: any) {
-            alert(e.message || 'Failed to cancel order');
-        }
-    };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [authState, isFetchingAccounts, accounts, selectedAccountId]);
 
     const handleSubscribeToSpots = async (isDemo: boolean) => {
         if (!selectedAccountId || !subSymbolId) return;
@@ -1787,6 +2031,10 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
             const { logout } = await import('../services/ctraderService');
             logout();
             try { if (userId) localStorage.removeItem(`jfx_connection_mode_${userId}`); } catch { /* blocked */ }
+            manualBackToListRef.current = false;
+            promptShownForRef.current = null;
+            knownSeededForRef.current = null;
+            setShowImportPrompt(false);
             setAuthState('idle');
             setAccounts([]);
             setSelectedAccountId(null);
@@ -1864,6 +2112,69 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
+    // Real-time OAuth resolution listener:
+    // When returning from OAuth on mobile/web, App.tsx or ctraderService exchanges
+    // the code and fires 'ctrader_auth_success'. We catch it immediately so the UI
+    // transitions from 'connecting' to 'connected' in place without needing to leave the view.
+    useEffect(() => {
+        let isMounted = true;
+        const checkAndTransition = async () => {
+            try {
+                const { isAuthenticated, getCtidProfile } = await import('../services/ctraderService');
+                if (isAuthenticated() && isMounted) {
+                    setAuthState('connected');
+                    setErrorMsg('');
+                    handleFetchAccounts();
+                    getCtidProfile().then(p => { if (isMounted) setProfile(p); }).catch(() => {});
+                }
+            } catch {}
+        };
+
+        const onAuthSuccess = () => {
+            void checkAndTransition();
+        };
+
+        window.addEventListener('ctrader_auth_success', onAuthSuccess);
+
+        // While in 'connecting' state, poll every 800ms so even if an event was missed
+        // the screen transitions within <1 second of the token exchange completing.
+        let interval: any = null;
+        if (authState === 'connecting') {
+            interval = setInterval(checkAndTransition, 800);
+        }
+
+        // When user switches back from external browser to the app:
+        const onVisibilityOrFocus = () => {
+            if (document.visibilityState === 'visible' || !document.hidden) {
+                void checkAndTransition();
+            }
+        };
+        window.addEventListener('focus', onVisibilityOrFocus);
+        document.addEventListener('visibilitychange', onVisibilityOrFocus);
+
+        // Native Capacitor app resume
+        let capListener: any = null;
+        (async () => {
+            try {
+                const { App: CapApp } = await import('@capacitor/app');
+                capListener = await CapApp.addListener('appStateChange', (state) => {
+                    if (state.isActive) {
+                        void checkAndTransition();
+                    }
+                });
+            } catch {}
+        })();
+
+        return () => {
+            isMounted = false;
+            window.removeEventListener('ctrader_auth_success', onAuthSuccess);
+            window.removeEventListener('focus', onVisibilityOrFocus);
+            document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+            if (interval) clearInterval(interval);
+            try { capListener?.remove?.(); } catch {}
+        };
+    }, [authState]);
+
     // Real-time Event Listener Setup
     useEffect(() => {
         if (!selectedAccountId) return;
@@ -1936,44 +2247,70 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
         }
     };
 
+    const [manualCode, setManualCode] = useState('');
+    const [isExchangingManual, setIsExchangingManual] = useState(false);
+
+    const handleManualCodeSubmit = async () => {
+        const raw = manualCode.trim();
+        if (!raw) return;
+        setIsExchangingManual(true);
+        setErrorMsg('');
+        try {
+            let extractedCode = raw;
+            if (raw.includes('code=')) {
+                try {
+                    const query = raw.includes('?') ? raw.split('?').slice(1).join('?') : raw;
+                    extractedCode = new URLSearchParams(query).get('code') || raw;
+                } catch {}
+            }
+            const { exchangeCode } = await import('../services/ctraderService');
+            const res = await exchangeCode(extractedCode);
+            if (res && res.ok) {
+                try { localStorage.setItem('ctrader_just_authorized', 'true'); } catch {}
+                setAuthState('connected');
+                setManualCode('');
+                handleFetchAccounts();
+            } else {
+                setErrorMsg(res?.error || 'Failed to exchange authorization code. Make sure the code is fresh and valid.');
+            }
+        } catch (e: any) {
+            setErrorMsg(e?.message || 'Error exchanging authorization code');
+        } finally {
+            setIsExchangingManual(false);
+        }
+    };
+
+    const linkedAccountId = linkPortfolio?.accounts?.find(a => a.provider === 'ctrader')?.externalAccountId;
+    const selectedAccount = accounts.find((a: any) => a.ctidTraderAccountId === selectedAccountId);
+    const isAlreadyLinked = !!linkedAccountId && selectedAccountId !== null && String(selectedAccountId) === String(linkedAccountId);
+    const isScopeLinked = isAlreadyLinked || linkMsg?.type === 'success' || !!linkedAccountId;
+
     return (
-        <div className="space-y-6">
-            <div className="relative mb-6 flex items-center gap-3">
-                <button
-                    onClick={onBack}
-                    className="px-3 py-1.5 text-xs font-medium rounded-lg border border-white/10 text-zinc-400 hover:text-white hover:border-white/20 transition-all flex items-center gap-1.5"
-                >
-                    <ArrowRight size={12} className="rotate-180" />
-                    Back to methods
-                </button>
-            </div>
-
-            <div className="rounded-2xl border border-white/5 bg-black overflow-hidden">
-                <div className="px-5 py-4 border-b border-white/5 flex items-center gap-3">
-                    <div className="p-2 rounded-lg bg-[#FF4F00]/10">
-                        <img src="/icon3.jpeg" alt="cTrader" className="w-10 h-10 object-contain" />
-                    </div>
-                    <div>
-                        <h3 className="text-sm font-bold text-white">cTrader Open API</h3>
-                        <p className="text-[10px] text-zinc-500">Connect via cTrader ID OAuth</p>
-                    </div>
+        <div className="space-y-2.5">
+            {linkPortfolio && linkPortfolio.source === 'ctrader' && (isScopeLinked ? (
+                <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/[0.06] px-2.5 py-1.5 flex items-center gap-2">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                    <p className="min-w-0 flex-1 truncate text-[11px] font-medium text-zinc-200">“{linkPortfolio.name}” → {linkedAccountId || selectedAccountId || ''}</p>
+                    {onDoneLink && (
+                        <button onClick={onDoneLink} className="shrink-0 px-2 py-0.5 rounded-md bg-[#FF4F00] text-white text-[10px] font-bold">Done</button>
+                    )}
                 </div>
-
-                <div className="p-5 space-y-5">
+            ) : (
+                <div className="rounded-lg border border-[#FF4F00]/20 bg-[#FF4F00]/[0.05] px-2.5 py-1.5 flex items-center gap-2">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#FF4F00] shrink-0" />
+                    <p className="min-w-0 flex-1 truncate text-[11px] font-medium text-zinc-200">Link “{linkPortfolio.name}” · pick an account below{linkMsg?.type === 'error' ? <span className="text-rose-400"> · {linkMsg.text}</span> : isLinking ? <span className="text-zinc-500"> · linking…</span> : null}</p>
+                </div>
+            ))}
+            <div className="rounded-xl border border-white/5 bg-black overflow-hidden">
+                <div className="p-3 space-y-3">
                     {authState === 'idle' && (
-                        <div className="space-y-4">
-                            <div className="flex items-start gap-3 px-4 py-3 rounded-xl border border-white/5 bg-white/[0.02]">
-                                <svg className="w-4 h-4 text-zinc-500 mt-0.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                                </svg>
-                                <p className="text-xs text-zinc-500 leading-relaxed">
-                                    You will be redirected to cTrader ID to authorize access to your trading accounts.
-                                    Only view permissions are requested — no trading will be performed.
-                                </p>
-                            </div>
+                        <div className="space-y-2.5">
+                            <p className="text-[11px] text-zinc-500 leading-relaxed px-0.5">
+                                Authorize via cTrader ID to sync accounts. View-only — no trading.
+                            </p>
                             <button
                                 onClick={handleConnect}
-                                className="w-full py-2.5 rounded-xl bg-[#FF4F00] text-white text-sm font-medium hover:bg-[#FF4F00]/90 flex items-center justify-center gap-2 transition-all"
+                                className="w-full py-2 rounded-lg bg-[#FF4F00] text-white text-[13px] font-semibold hover:bg-[#FF4F00]/90 flex items-center justify-center gap-2 transition-all"
                             >
                                 <svg viewBox="0 0 24 24" fill="none" className="w-4 h-4" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
                                     <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" />
@@ -1986,136 +2323,365 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                     )}
 
                     {authState === 'connecting' && (
-                        <div className="flex items-center justify-center py-8">
-                            <div className="flex flex-col items-center gap-3">
-                                <Loader2 size={24} className="animate-spin text-[#FF4F00]" />
-                                <p className="text-xs text-zinc-400">Redirecting to cTrader ID...</p>
+                        <div className="space-y-3 py-1">
+                            <div className="flex items-center gap-2.5 py-2">
+                                <Loader2 size={18} className="animate-spin text-[#FF4F00] shrink-0" />
+                                <div className="min-w-0">
+                                    <p className="text-[13px] font-semibold text-white leading-tight">Waiting for authorization…</p>
+                                    <p className="text-[11px] text-zinc-500 leading-tight mt-0.5">
+                                        Approve in your browser — you'll return here automatically.
+                                    </p>
+                                </div>
+                            </div>
+
+                            <div className="p-3 rounded-lg border border-white/10 bg-white/[0.02] space-y-2">
+                                <div className="flex items-center justify-between">
+                                    <span className="text-[11px] font-medium text-zinc-300">No redirect?</span>
+                                    <button
+                                        type="button"
+                                        onClick={handleConnect}
+                                        className="text-[11px] text-[#FF4F00] hover:underline flex items-center gap-1"
+                                    >
+                                        Reopen login
+                                    </button>
+                                </div>
+                                <div className="flex gap-2">
+                                    <input
+                                        type="text"
+                                        value={manualCode}
+                                        onChange={(e) => setManualCode(e.target.value)}
+                                        placeholder="Paste code or redirect URL…"
+                                        className="flex-1 min-w-0 px-2.5 py-1.5 text-xs rounded-lg border border-white/10 bg-black text-white placeholder:text-zinc-600 focus:outline-none focus:border-[#FF4F00]"
+                                    />
+                                    <button
+                                        type="button"
+                                        disabled={!manualCode.trim() || isExchangingManual}
+                                        onClick={() => handleManualCodeSubmit()}
+                                        className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#FF4F00] text-white disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[#FF4F00]/90 transition-all flex items-center gap-1.5 shrink-0"
+                                    >
+                                        {isExchangingManual ? <Loader2 size={12} className="animate-spin" /> : null}
+                                        Connect
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div className="flex justify-center">
+                                <button
+                                    type="button"
+                                    onClick={() => { setAuthState('idle'); setErrorMsg(''); }}
+                                    className="text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors"
+                                >
+                                    Cancel
+                                </button>
                             </div>
                         </div>
                     )}
 
                     {authState === 'connected' && (
-                        <div className="space-y-4">
-                            {/* Auth success banner with Log Out button */}
-                            <div className="flex items-center justify-between px-4 py-3 rounded-xl bg-[#FF4F00]/10 border border-[#FF4F00]/20">
-                                <div className="flex items-center gap-2 text-[#FF4F00] text-xs">
-                                    <CheckCircle2 size={14} />
-                                    <span>Successfully authenticated with cTrader</span>
-                                </div>
-                                <button
-                                    onClick={handleDisconnect}
-                                    className="p-1.5 rounded-lg hover:bg-rose-500/10 text-zinc-500 hover:text-rose-500 transition-colors"
-                                    title="Disconnect from cTrader"
-                                >
-                                    <LogOut size={14} />
-                                </button>
-                            </div>
+                        <div className="space-y-3">
+
+                            {/* Guided first-import prompt — empty journal only */}
+                            {showImportPrompt && selectedAccount && (() => {
+                                const rangeDeals = importRange === '30d' ? dealsInLast30d : accountDeals;
+                                const rangePending = rangeDeals.filter(d => !isDealInJournal(d));
+                                const bounds = rangeBoundsLabel(rangeDeals);
+                                return (
+                                    <div className="rounded-lg border border-[#FF4F00]/30 bg-[#FF4F00]/[0.06] p-3 space-y-2.5">
+                                        <div className="flex items-start justify-between gap-2">
+                                            <p className="text-[12px] font-semibold text-white leading-snug">
+                                                Found {rangeDeals.length} closed deal{rangeDeals.length === 1 ? '' : 's'}
+                                                {importRange === '30d' ? ' (last 30 days)' : ' (all history)'}
+                                            </p>
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    if (selectedAccountId != null) ctraderStoreSet(dismissedKey(selectedAccountId), '1');
+                                                    setShowImportPrompt(false);
+                                                }}
+                                                className="text-zinc-500 hover:text-white transition-colors p-1 -m-1"
+                                                title="Dismiss"
+                                            >
+                                                <X size={14} />
+                                            </button>
+                                        </div>
+                                        {bounds !== '' && (
+                                            <p className="text-[11px] text-zinc-400 leading-tight">{bounds}</p>
+                                        )}
+                                        {/* Identity row — confirm right account before importing */}
+                                        <div className="flex items-center gap-2 rounded-md bg-black/40 border border-white/5 px-2 py-1.5">
+                                            <span className={`shrink-0 text-[9px] font-bold uppercase tracking-wide ${selectedAccount.isDemo ? 'text-[#FF4F00]' : 'text-emerald-300'}`}>
+                                                {selectedAccount.isDemo ? 'Demo' : 'Live'}
+                                            </span>
+                                            <p className="min-w-0 flex-1 truncate text-[11px] text-zinc-300">
+                                                {selectedAccount.name || `Account #${selectedAccount.login}`} · {traderDetails?.brokerName || selectedAccount.server || 'cTrader'} → {destPortfolioName}
+                                            </p>
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    if (selectedAccountId != null) ctraderStoreSet(dismissedKey(selectedAccountId), '1');
+                                                    manualBackToListRef.current = true;
+                                                    promptShownForRef.current = null;
+                                                    setShowImportPrompt(false);
+                                                    setSelectedAccountId(null);
+                                                    try { import('../services/ctraderService').then(m => m.clearSelectedAccountId()).catch(() => {}); } catch { /* noop */ }
+                                                    setAccountPositions([]);
+                                                    setAccountDeals([]);
+                                                    setPendingOrders([]);
+                                                    setTraderDetails(null);
+                                                    setDetailsError('');
+                                                    setActiveTab('positions');
+                                                }}
+                                                className="shrink-0 text-[11px] font-semibold text-[#FF4F00] hover:underline"
+                                            >
+                                                Switch
+                                            </button>
+                                        </div>
+                                        {/* Range selector */}
+                                        <div className="flex items-center gap-1 p-0.5 rounded-md bg-black/40 border border-white/5">
+                                            {(([{ id: '30d', label: 'Last 30 days' }, { id: 'all', label: `All (${accountDeals.length})` }] as const)).map(r => (
+                                                <button
+                                                    key={r.id}
+                                                    type="button"
+                                                    onClick={() => setImportRange(r.id)}
+                                                    className={`flex-1 py-1 rounded text-[11px] font-semibold transition-all ${importRange === r.id ? 'bg-white/10 text-white' : 'text-zinc-500 hover:text-zinc-300'}`}
+                                                >
+                                                    {r.label}
+                                                </button>
+                                            ))}
+                                        </div>
+                                        {isBulkAdding ? (
+                                            <div className="space-y-1.5">
+                                                <div className="flex items-center gap-2">
+                                                    <Loader2 size={14} className="animate-spin text-[#FF4F00] shrink-0" />
+                                                    <p className="text-[11px] text-zinc-300 tabular-nums">Importing {bulkProgress.done}/{bulkProgress.total}…</p>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => { guidedCancelRef.current = true; }}
+                                                    className="w-full py-1.5 rounded-md border border-white/10 text-[11px] font-semibold text-zinc-400 hover:text-white transition-all"
+                                                >
+                                                    Cancel
+                                                </button>
+                                            </div>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                disabled={rangePending.length === 0}
+                                                onClick={() => handleGuidedImport(importRange)}
+                                                className="w-full py-2 rounded-md bg-[#FF4F00] text-white text-[12px] font-semibold hover:bg-[#FF4F00]/90 transition-all disabled:opacity-40"
+                                            >
+                                                {rangePending.length === 0
+                                                    ? 'Already in journal ✓'
+                                                    : `Import ${rangePending.length} closed deal${rangePending.length === 1 ? '' : 's'}`}
+                                            </button>
+                                        )}
+                                        <div className="flex items-center justify-between gap-2">
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    if (selectedAccountId != null) ctraderStoreSet(dismissedKey(selectedAccountId), '1');
+                                                    setShowImportPrompt(false);
+                                                    setActiveTab('history');
+                                                }}
+                                                className="text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors"
+                                            >
+                                                Pick manually in History
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    const next = !autoSync;
+                                                    setAutoSync(next);
+                                                    try { localStorage.setItem('jfx_ctrader_autosync', next ? 'on' : 'off'); } catch { /* blocked */ }
+                                                }}
+                                                className="text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors"
+                                                title="New closes sync automatically when open"
+                                            >
+                                                Auto-sync: <span className={autoSync ? 'text-emerald-400 font-semibold' : 'font-semibold'}>{autoSync ? 'On' : 'Off'}</span>
+                                            </button>
+                                        </div>
+                                        <p className="text-[10px] text-zinc-600 leading-snug">Only closed deals import — open positions sync when they close.</p>
+                                    </div>
+                                );
+                            })()}
 
                             {/* Loading state while fetching accounts */}
                             {isFetchingAccounts && (
-                                <div className="flex items-center justify-center py-6">
-                                    <div className="flex flex-col items-center gap-3">
-                                        <Loader2 size={20} className="animate-spin text-[#FF4F00]" />
-                                        <p className="text-xs text-zinc-400">Loading your trading accounts...</p>
-                                    </div>
+                                <div className="flex items-center justify-center gap-2 py-5">
+                                    <Loader2 size={16} className="animate-spin text-[#FF4F00]" />
+                                    <p className="text-[11px] text-zinc-400">Loading accounts…</p>
                                 </div>
                             )}
 
                             {/* Account list — shown as soon as fetched */}
                             {!isFetchingAccounts && accounts.length > 0 && selectedAccountId === null && (
                                 <div className="space-y-2">
-                                    <p className="text-[10px] font-semibold uppercase tracking-widest text-zinc-500 px-1">
-                                        Select a connected account ({accounts.length})
-                                    </p>
-                                    <div className="divide-y divide-white/[0.03] border border-white/5 rounded-xl overflow-hidden">
+                                    <div className="flex items-center justify-between px-0.5">
+                                        <p className="text-[11px] font-semibold text-zinc-300">Select account · {accounts.length}</p>
+                                        <button
+                                            onClick={handleFetchAccounts}
+                                            disabled={isFetchingAccounts}
+                                            className="flex items-center gap-1 text-[11px] font-medium text-zinc-500 hover:text-white transition-all disabled:opacity-40"
+                                        >
+                                            <RefreshCw size={11} className={isFetchingAccounts ? 'animate-spin' : ''} />
+                                            Refresh
+                                        </button>
+                                    </div>
+                                    <div className="divide-y divide-white/5 border border-white/5 rounded-lg overflow-hidden">
                                         {accounts.map((acc, i) => (
                                             <button
                                                 key={acc.ctidTraderAccountId || i}
                                                 onClick={() => handleSelectAccount(acc)}
-                                                className={`w-full px-4 py-3.5 flex items-center justify-between hover:bg-white/[0.02] transition-all text-left ${
-                                                    selectedAccountId === acc.ctidTraderAccountId
-                                                        ? 'ring-1 ring-[#FF4F00]/40 bg-[#FF4F00]/[0.04]'
-                                                        : ''
-                                                }`}
+                                                className="w-full px-3 py-2.5 flex items-center justify-between hover:bg-white/[0.02] transition-all text-left"
                                             >
-                                                <div className="flex items-center gap-3">
-                                                    <div className={`w-2 h-2 rounded-full shrink-0 ${acc.isDemo ? 'bg-amber-400' : 'bg-[#FF4F00]'}`} />
-                                                    <div>
-                                                        <p className="text-xs font-bold text-white">{acc.name || `Account #${acc.login}`}</p>
-                                                        <p className="text-[10px] text-zinc-500 mt-0.5">
-                                                            {acc.isDemo ? 'Demo' : 'Live'} · {acc.currency}
+                                                <div className="min-w-0 flex-1">
+                                                        <p className="text-[13px] font-semibold text-white truncate">{acc.name || `Account #${acc.login}`}</p>
+                                                        <p className="text-[11px] text-zinc-500 mt-px truncate">
+                                                            {acc.currency}
                                                             {acc.server ? ` · ${acc.server}` : ''}
                                                         </p>
-                                                    </div>
                                                 </div>
-                                                <div className="text-right">
-                                                    <p className="text-xs font-bold text-white tabular-nums">
+                                                <div className="text-right shrink-0 ml-2">
+                                                    {(() => {
+                                                        const clash = linkCollisionCheck?.('ctrader', String(acc.ctidTraderAccountId), linkPortfolio?.id);
+                                                        return clash ? (
+                                                            <span className="block text-[9px] font-semibold text-zinc-500">In “{clash.name}”</span>
+                                                        ) : (linkedAccountId && String(acc.ctidTraderAccountId) === String(linkedAccountId)) ? (
+                                                            <span className="block text-[9px] font-semibold text-emerald-300">Linked</span>
+                                                        ) : null;
+                                                    })()}
+                                                    <span className={`text-[9px] font-bold uppercase tracking-wide ${acc.isDemo ? 'text-amber-300' : 'text-emerald-300'}`}>
+                                                        {acc.isDemo ? 'Demo' : 'Live'}
+                                                    </span>
+                                                    <p className="text-[13px] font-bold text-white tabular-nums leading-tight">
                                                         {acc.balance !== undefined
                                                             ? `${acc.currency === 'USD' ? '$' : ''}${Number(acc.balance).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                                                            : <span className="text-zinc-600 text-[10px]">Loading…</span>
+                                                            : <span className="text-zinc-600 text-[10px]">…</span>
                                                         }
                                                     </p>
-                                                    {acc.equity !== undefined && (
-                                                        <p className="text-[10px] text-zinc-500 mt-0.5 tabular-nums">
-                                                            Eq {Number(acc.equity).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                                                        </p>
-                                                    )}
                                                 </div>
                                             </button>
                                         ))}
                                     </div>
-                                    <button
-                                        onClick={handleFetchAccounts}
-                                        disabled={isFetchingAccounts}
-                                        className="w-full py-2 rounded-xl border border-white/10 text-zinc-400 text-xs font-medium hover:text-white hover:border-white/20 flex items-center justify-center gap-2 transition-all disabled:opacity-40 mt-3"
-                                    >
-                                        <RefreshCw size={12} className={isFetchingAccounts ? 'animate-spin' : ''} />
-                                        Refresh Accounts
-                                    </button>
                                 </div>
                             )}
 
                             {/* --- Account details sub-panel --- */}
                             {selectedAccountId != null && (
-                                        <div className="mt-4 rounded-xl border border-white/5 bg-black overflow-hidden">
+                                        <div className="rounded-lg border border-white/5 bg-white/[0.01] overflow-hidden">
                                             {/* Header */}
-                                            <div className="px-4 py-3 border-b border-white/5 flex items-center justify-between bg-black">
-                                                <div className="flex items-center gap-2">
-                                                    <Activity size={14} className="text-[#FF4F00]" />
-                                                    <span className="text-xs font-bold text-white uppercase tracking-wider">
-                                                        Trading Terminal
-                                                    </span>
-                                                    {profile && (
-                                                        <span className="text-[10px] text-zinc-500 bg-white/5 px-2 py-0.5 rounded-full">
+                                            <div className="px-2.5 py-1.5 border-b border-white/5 flex items-center justify-between">
+                                                <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            manualBackToListRef.current = true;
+                                                            promptShownForRef.current = null;
+                                                            setShowImportPrompt(false);
+                                                            setSelectedAccountId(null);
+                                                            try { import('../services/ctraderService').then(m => m.clearSelectedAccountId()).catch(() => {}); } catch { /* noop */ }
+                                                            setAccountPositions([]);
+                                                            setAccountDeals([]);
+                                                            setPendingOrders([]);
+                                                            setTraderDetails(null);
+                                                            setDetailsError('');
+                                                            setActiveTab('positions');
+                                                            setBulkResult(null);
+                                                            setBulkProgress({ done: 0, total: 0 });
+                                                            setSavingDealId(null);
+                                                        }}
+                                                        className="flex items-center gap-1.5 -ml-1 px-2 py-2 min-h-[36px] rounded-md text-[12px] font-semibold text-zinc-300 hover:text-white active:text-white active:bg-white/10 transition-all touch-manipulation"
+                                                        title="Back to account list"
+                                                    >
+                                                        <ArrowRight size={14} className="rotate-180" />
+                                                        All accounts
+                                                    </button>
+                                                {profile && (
+                                                        <span className="text-[10px] text-zinc-500 truncate max-w-[140px]">
                                                             {profile.nickname || profile.email}
                                                         </span>
                                                     )}
-                                                </div>
-                                                <button
-                                                    onClick={() => {
-                                                        setSelectedAccountId(null);
-                                                        setAccountPositions([]);
-                                                        setAccountDeals([]);
-                                                        setPendingOrders([]);
-                                                        setTraderDetails(null);
-                                                        setDetailsError('');
-                                                    }}
-                                                    className="p-1 rounded-lg text-zinc-500 hover:text-white hover:bg-white/5 transition-all"
-                                                >
-                                                    <X size={14} />
-                                                </button>
                                             </div>
+                                            {/* Broker info — below All accounts */}
+                                            {selectedAccount && (
+                                                <div className="px-3 py-2.5 border-b border-white/5 flex items-center gap-2.5">
+                                                    <div className="flex flex-col items-center gap-0.5 shrink-0">
+                                                        <div className="p-1.5 rounded-lg bg-[#FF4F00]/10">
+                                                            <img src="/icon3.jpeg" alt="cTrader" className="w-9 h-9 object-contain rounded-md" />
+                                                        </div>
+                                                        <span className={`text-[9px] font-bold uppercase tracking-wide ${selectedAccount.isDemo ? 'text-[#FF4F00]' : 'text-emerald-300'}`}>
+                                                            {selectedAccount.isDemo ? 'Demo' : 'Live'}
+                                                        </span>
+                                                    </div>
+                                                    <div className="flex-1 grid grid-cols-2 gap-x-3 gap-y-1.5 min-w-0">
+                                                        <div className="min-w-0">
+                                                            <p className="text-[10px] text-zinc-500 leading-tight">Broker Server</p>
+                                                            <p className="text-xs font-semibold text-white truncate leading-tight mt-px">{traderDetails?.brokerName || (selectedAccount as any)?.server || 'fusionmarkets'}</p>
+                                                        </div>
+                                                        <div className="min-w-0">
+                                                            <p className="text-[10px] text-zinc-500 leading-tight">Leverage</p>
+                                                            <p className="text-xs font-semibold text-white truncate leading-tight mt-px">1:{traderDetails?.leverageInCents ? traderDetails.leverageInCents / 100 : 100}</p>
+                                                        </div>
+                                                        <div className="min-w-0">
+                                                            <p className="text-[10px] text-zinc-500 leading-tight">Deposit Currency</p>
+                                                            <p className="text-xs font-semibold text-white truncate leading-tight mt-px">{traderDetails?.depositAsset || (selectedAccount as any)?.currency || 'USD'}</p>
+                                                        </div>
+                                                        <div className="min-w-0">
+                                                            <p className="text-[10px] text-zinc-500 leading-tight">Hedging Enabled</p>
+                                                            <p className="text-xs font-semibold text-white truncate leading-tight mt-px">{traderDetails?.isHedgingEnabled ? 'Yes' : 'No'}</p>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            )}
+                                            {/* Backfill nudge — non-empty journal, quiet banner (no modal) */}
+                                            {selectedAccount && !isLoadingDetails && !detailsError && !showImportPrompt
+                                                && trades && trades.length > 0 && pendingDealsCount > 0
+                                                && !ctraderStoreGet(importedKey(selectedAccount.ctidTraderAccountId))
+                                                && !(selectedAccount.ctidTraderAccountId in bannerDismissals ? bannerDismissals[selectedAccount.ctidTraderAccountId] : !!ctraderStoreGet(dismissedKey(selectedAccount.ctidTraderAccountId)))
+                                                && (
+                                                <div className="mx-2.5 mt-2 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-2 flex items-center gap-2">
+                                                    <p className="min-w-0 flex-1 text-[11px] text-zinc-300 leading-snug">
+                                                        {pendingDealsCount} unjournaled closed deal{pendingDealsCount === 1 ? '' : 's'} on this account
+                                                    </p>
+                                                    <button
+                                                        type="button"
+                                                        disabled={isBulkAdding}
+                                                        onClick={() => handleGuidedImport('30d', { navigate: false })}
+                                                        className="shrink-0 text-[11px] font-semibold text-[#FF4F00] hover:underline disabled:opacity-40"
+                                                    >
+                                                        {isBulkAdding ? `${bulkProgress.done}/${bulkProgress.total}` : 'Import 30d'}
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setActiveTab('history')}
+                                                        className="shrink-0 text-[11px] font-semibold text-zinc-400 hover:text-white transition-colors"
+                                                    >
+                                                        History
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            const ctid = selectedAccount.ctidTraderAccountId;
+                                                            ctraderStoreSet(dismissedKey(ctid), '1');
+                                                            setBannerDismissals(prev => ({ ...prev, [ctid]: true }));
+                                                        }}
+                                                        className="shrink-0 text-zinc-600 hover:text-white transition-colors p-0.5"
+                                                        title="Dismiss"
+                                                    >
+                                                        <X size={13} />
+                                                    </button>
+                                                </div>
+                                            )}
 
                                             {isLoadingDetails && (
-                                                <div className="flex items-center justify-center py-8">
-                                                    <Loader2 size={20} className="animate-spin text-[#FF4F00]" />
-                                                    <span className="ml-2.5 text-xs text-zinc-400">Synchronizing with cTrader Server…</span>
+                                                <div className="flex items-center justify-center gap-2 py-6">
+                                                    <Loader2 size={16} className="animate-spin text-[#FF4F00]" />
+                                                    <span className="text-[11px] text-zinc-400">Syncing…</span>
                                                 </div>
                                             )}
 
                                             {detailsError && (
-                                                <div className="flex items-start gap-2.5 px-4 py-4 bg-rose-500/5 text-rose-400 text-xs border-b border-white/5">
-                                                    <AlertCircle size={14} className="mt-0.5 shrink-0" />
+                                                <div className="flex items-start gap-2 px-3 py-2.5 bg-rose-500/5 text-rose-400 text-[11px] border-b border-white/5">
+                                                    <AlertCircle size={13} className="mt-px shrink-0" />
                                                     <span>{detailsError}</span>
                                                 </div>
                                             )}
@@ -2123,379 +2689,184 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                                             {!isLoadingDetails && !detailsError && (
                                                 <div>
                                                     {/* Account Summary Cards */}
-                                                    <div className="grid grid-cols-2 md:grid-cols-4 divide-x md:divide-x divide-y md:divide-y-0 divide-white/5 border-b border-white/5 bg-black">
-                                                        <div className="p-3">
-                                                            <span className="text-[9px] uppercase tracking-wider text-zinc-500">Balance</span>
-                                                            <p className="text-sm font-bold text-white mt-0.5 tabular-nums">
+                                                    <div className="grid grid-cols-4 divide-x divide-white/5 border-b border-white/5">
+                                                        <div className="p-2">
+                                                            <span className="text-[9px] uppercase tracking-wide text-zinc-500">Balance</span>
+                                                            <p className="text-[13px] font-bold text-white mt-px tabular-nums truncate">
                                                                 {Number(traderDetails?.balance ?? accounts.find(a => a.ctidTraderAccountId === selectedAccountId)?.balance ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                                                             </p>
                                                         </div>
-                                                        <div className="p-3">
-                                                            <span className="text-[9px] uppercase tracking-wider text-zinc-500">Equity</span>
-                                                            <p className="text-sm font-bold text-[#FF4F00] mt-0.5 tabular-nums">
+                                                        <div className="p-2">
+                                                            <span className="text-[9px] uppercase tracking-wide text-zinc-500">Equity</span>
+                                                            <p className="text-[13px] font-bold text-[#FF4F00] mt-px tabular-nums truncate">
                                                                 {Number(traderDetails?.equity ?? accounts.find(a => a.ctidTraderAccountId === selectedAccountId)?.equity ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                                                             </p>
                                                         </div>
-                                                        <div className="p-3">
-                                                            <span className="text-[9px] uppercase tracking-wider text-zinc-500">Used Margin</span>
-                                                            <p className="text-sm font-bold text-white mt-0.5 tabular-nums">
+                                                        <div className="p-2">
+                                                            <span className="text-[9px] uppercase tracking-wide text-zinc-500">Margin</span>
+                                                            <p className="text-[13px] font-bold text-white mt-px tabular-nums truncate">
                                                                 {Number((traderDetails?.margin ?? 0) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                                                             </p>
                                                         </div>
-                                                        <div className="p-3">
-                                                            <span className="text-[9px] uppercase tracking-wider text-zinc-500">Margin Level</span>
-                                                            <p className="text-sm font-bold text-white mt-0.5 tabular-nums">
+                                                        <div className="p-2">
+                                                            <span className="text-[9px] uppercase tracking-wide text-zinc-500">Level</span>
+                                                            <p className="text-[13px] font-bold text-white mt-px tabular-nums truncate">
                                                                 {traderDetails?.margin > 0
                                                                     ? `${Number((traderDetails.equity / (traderDetails.margin / 100)) * 100).toFixed(0)}%`
-                                                                    : '100%'}
+                                                                    : '—'}
                                                             </p>
                                                         </div>
                                                     </div>
 
                                                     {/* Tabs Selectors */}
-                                                    <div className="flex items-center gap-1 px-2 py-1.5 border-b border-white/5 bg-black">
-                                                        {(['overview', 'positions', 'history', 'market', 'logs'] as const).map((t) => (
+                                                    <div className="flex items-center gap-0.5 p-1 bg-black">
+                                                        {([
+                                                            { id: 'positions', label: `Positions${accountPositions.length + pendingOrders.length > 0 ? ` (${accountPositions.length + pendingOrders.length})` : ''}` },
+                                                            { id: 'history', label: `History${pendingDealsCount > 0 ? ` (${pendingDealsCount})` : ''}` },
+                                                        ] as const).map((t) => (
                                                             <button
-                                                                key={t}
-                                                                onClick={() => setActiveTab(t)}
-                                                                className={`px-3 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider transition-all ${
-                                                                    activeTab === t
-                                                                        ? 'bg-[#FF4F00]/10 text-[#FF4F00]'
-                                                                        : 'text-zinc-500 hover:text-zinc-300 hover:bg-white/5'
+                                                                key={t.id}
+                                                                onClick={() => setActiveTab(t.id)}
+                                                                className={`flex-1 py-1 rounded-md text-[11px] font-semibold transition-all ${
+                                                                    activeTab === t.id
+                                                                        ? 'bg-white/10 text-white'
+                                                                        : 'text-zinc-500 hover:text-zinc-300'
                                                                 }`}
                                                             >
-                                                                {t === 'logs' ? 'Events' : t}
+                                                                {t.label}
                                                             </button>
                                                         ))}
                                                     </div>
 
-                                                    <div className="p-4">
-                                                        {/* Tab Content: OVERVIEW & TRADE PANEL */}
-                                                        {activeTab === 'overview' && (
-                                                            <div className="space-y-4">
-                                                                {/* Account parameters */}
-                                                                <div className="grid grid-cols-2 gap-3 text-xs border border-white/5 rounded-xl p-3 bg-black">
-                                                                    <div>
-                                                                        <span className="text-zinc-500 text-[10px]">Broker Server</span>
-                                                                        <p className="font-medium text-white mt-0.5">{traderDetails?.brokerName || 'cTrader Server'}</p>
-                                                                    </div>
-                                                                    <div>
-                                                                        <span className="text-zinc-500 text-[10px]">Leverage</span>
-                                                                        <p className="font-medium text-white mt-0.5">1:{traderDetails?.leverageInCents ? traderDetails.leverageInCents / 100 : 100}</p>
-                                                                    </div>
-                                                                    <div>
-                                                                        <span className="text-zinc-500 text-[10px]">Deposit Currency</span>
-                                                                        <p className="font-medium text-white mt-0.5">{traderDetails?.depositAsset || 'USD'}</p>
-                                                                    </div>
-                                                                    <div>
-                                                                        <span className="text-zinc-500 text-[10px]">Hedging Enabled</span>
-                                                                        <p className="font-medium text-white mt-0.5">{traderDetails?.isHedgingEnabled ? 'Yes' : 'No'}</p>
-                                                                    </div>
-                                                                </div>
-
-                                                                {/* Manual Order Entry */}
-                                                                <div className="border border-white/5 rounded-xl p-4 bg-black space-y-3">
-                                                                    <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Manual Order Desk</p>
-                                                                    <div className="grid grid-cols-2 gap-2.5">
-                                                                        <div>
-                                                                            <label className="text-[10px] text-zinc-500 block mb-1">Select Symbol</label>
-                                                                            <select
-                                                                                value={tradingSymbolId}
-                                                                                onChange={(e) => setTradingSymbolId(e.target.value)}
-                                                                                className="w-full text-xs bg-black border border-white/10 rounded-lg py-1.5 px-2 text-white outline-none focus:border-[#FF4F00]/50"
-                                                                            >
-                                                                                {symbolsList.map((s) => (
-                                                                                    <option key={s.symbolId} value={s.symbolId}>{s.symbolName}</option>
-                                                                                ))}
-                                                                            </select>
-                                                                        </div>
-                                                                        <div>
-                                                                            <label className="text-[10px] text-zinc-500 block mb-1">Lot Volume</label>
-                                                                            <input
-                                                                                type="number"
-                                                                                step="0.01"
-                                                                                min="0.01"
-                                                                                value={tradingVolume}
-                                                                                onChange={(e) => setTradingVolume(Number(e.target.value))}
-                                                                                className="w-full text-xs bg-black border border-white/10 rounded-lg py-1.5 px-2 text-white outline-none focus:border-[#FF4F00]/50"
-                                                                            />
-                                                                        </div>
-                                                                        <div>
-                                                                            <label className="text-[10px] text-zinc-500 block mb-1">Limit Price (Optional)</label>
-                                                                            <input
-                                                                                type="number"
-                                                                                placeholder="Market Price"
-                                                                                value={tradingLimitPrice}
-                                                                                onChange={(e) => setTradingLimitPrice(e.target.value)}
-                                                                                className="w-full text-xs bg-black border border-white/10 rounded-lg py-1.5 px-2 text-white outline-none focus:border-[#FF4F00]/50"
-                                                                            />
-                                                                        </div>
-                                                                        <div>
-                                                                            <label className="text-[10px] text-zinc-500 block mb-1">Stop Price (Optional)</label>
-                                                                            <input
-                                                                                type="number"
-                                                                                placeholder="Market Price"
-                                                                                value={tradingStopPrice}
-                                                                                onChange={(e) => setTradingStopPrice(e.target.value)}
-                                                                                className="w-full text-xs bg-black border border-white/10 rounded-lg py-1.5 px-2 text-white outline-none focus:border-[#FF4F00]/50"
-                                                                            />
-                                                                        </div>
-                                                                    </div>
-
-                                                                    <button
-                                                                        type="button"
-                                                                        disabled={true}
-                                                                        onClick={() => handlePlaceOrder(!!accounts.find(a => a.ctidTraderAccountId === selectedAccountId)?.isDemo)}
-                                                                        className="w-full py-2 bg-[#FF4F00]/50 text-white/50 text-xs font-bold uppercase rounded-lg cursor-not-allowed flex items-center justify-center gap-1.5"
-                                                                    >
-                                                                        {isSubmittingOrder && <Loader2 size={12} className="animate-spin" />}
-                                                                        Place Order
-                                                                    </button>
-
-                                                                    {tradeResultMsg && (
-                                                                        <div className={`p-2 rounded-lg text-[10px] font-bold ${
-                                                                            tradeResultMsg.type === 'success'
-                                                                                ? 'bg-[#FF4F00]/10 text-[#FF4F00] border border-[#FF4F00]/20'
-                                                                                : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
-                                                                        }`}>
-                                                                            {tradeResultMsg.text}
-                                                                        </div>
-                                                                    )}
-                                                                </div>
-                                                            </div>
-                                                        )}
-
-                                                        {/* Tab Content: POSITIONS & PENDING ORDERS */}
+                                                    <div className="px-2.5 pb-2.5 pt-1">
+                                                        {/* Tab Content: POSITIONS / PENDING ORDERS */}
                                                         {activeTab === 'positions' && (
-                                                            <div className="space-y-4">
-                                                                <div className="rounded-xl border border-white/5 bg-black px-4 py-5 text-center">
-                                                                    <p className="text-xs font-bold uppercase tracking-wider text-zinc-500">Open Positions</p>
-                                                                    <p className="mt-2 text-sm text-zinc-400">Under development</p>
-                                                                </div>
-
-                                                                <div className="rounded-xl border border-white/5 bg-black px-4 py-5 text-center">
-                                                                    <p className="text-xs font-bold uppercase tracking-wider text-zinc-500">Pending Orders</p>
-                                                                    <p className="mt-2 text-sm text-zinc-400">Under development</p>
-                                                                </div>
+                                                            <div>
+                                                                {accountPositions.length === 0 && pendingOrders.length === 0 ? (
+                                                                    <div className="text-center py-6 px-4">
+                                                                        <p className="text-[11px] text-zinc-500 leading-relaxed">No open positions. Open positions track here live — they join your journal when closed.</p>
+                                                                    </div>
+                                                                ) : (
+                                                                    <div className="max-h-[320px] overflow-y-auto custom-scrollbar">
+                                                                        {accountPositions.map((p: any, idx: number) => {
+                                                                            const floating = Number((p.profit ?? 0) + (p.swap ?? 0) + (p.commission ?? 0));
+                                                                            return (
+                                                                                <div key={`pos_${p.positionId ?? idx}`} className="flex items-center justify-between py-2 border-b border-white/5 last:border-0">
+                                                                                    <div className="min-w-0 pr-3 flex-1">
+                                                                                        <h3 className="text-[13px] font-bold uppercase tracking-tight leading-tight text-white truncate">{getSymbolName(p)}</h3>
+                                                                                        <p className="text-[11px] leading-tight mt-0.5 text-zinc-500">{p.tradeSide === 'sell' ? 'Short' : 'Long'} · {Number(p.volume || 0).toFixed(2)}</p>
+                                                                                    </div>
+                                                                                    <span className={`text-[13px] font-bold tabular-nums shrink-0 ${floating >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                                                                        {floating > 0 ? '+' : ''}{floating.toFixed(2)}
+                                                                                    </span>
+                                                                                </div>
+                                                                            );
+                                                                        })}
+                                                                        {pendingOrders.length > 0 && (
+                                                                            <p className="text-[10px] font-semibold text-zinc-500 pt-2 pb-0.5">Pending ({pendingOrders.length})</p>
+                                                                        )}
+                                                                        {pendingOrders.map((o: any, idx: number) => {
+                                                                            const trigger = o.limitPrice ?? o.stopPrice;
+                                                                            return (
+                                                                                <div key={`ord_${o.orderId ?? idx}`} className="flex items-center justify-between py-2 border-b border-white/5 last:border-0">
+                                                                                    <div className="min-w-0 pr-3 flex-1">
+                                                                                        <h3 className="text-[13px] font-bold uppercase tracking-tight leading-tight text-white truncate">{o.symbol || getSymbolName(o)}</h3>
+                                                                                        <p className="text-[11px] leading-tight mt-0.5 text-zinc-500 capitalize">{o.tradeSide === 'sell' ? 'Sell' : 'Buy'} {String(o.orderType || '').replace('_', ' ')} · {Number(o.volume || 0).toFixed(2)}</p>
+                                                                                    </div>
+                                                                                    <span className="text-[11px] font-semibold tabular-nums text-zinc-500 shrink-0">
+                                                                                        {trigger !== undefined ? `@ ${trigger}` : 'Market'}
+                                                                                    </span>
+                                                                                </div>
+                                                                            );
+                                                                        })}
+                                                                    </div>
+                                                                )}
+                                                                {autoSync && (accountPositions.length > 0 || pendingOrders.length > 0) && (
+                                                                    <p className="text-[10px] text-zinc-600 pt-1.5">Auto-sync on · new closes join your journal automatically.</p>
+                                                                )}
                                                             </div>
                                                         )}
 
                                                         {/* Tab Content: HISTORY / CLOSED DEALS */}
                                                         {activeTab === 'history' && (
                                                             <div>
-                                                                <div className="flex items-center justify-between mb-2">
-                                                                    <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Deal Execution History</p>
+                                                                <div className="flex items-center justify-between mb-1">
+                                                                    <div className="flex items-center gap-2 min-w-0">
+                                                                        <p className="text-[10px] font-semibold text-zinc-500 shrink-0">Closed deals</p>
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => {
+                                                                                const next = !autoSync;
+                                                                                setAutoSync(next);
+                                                                                try { localStorage.setItem('jfx_ctrader_autosync', next ? 'on' : 'off'); } catch { /* blocked */ }
+                                                                            }}
+                                                                            className="text-[10px] text-zinc-600 hover:text-zinc-300 transition-colors shrink-0"
+                                                                            title="Automatically journal new closed deals"
+                                                                        >
+                                                                            Auto-sync: <span className={autoSync ? 'text-emerald-400 font-semibold' : 'font-semibold'}>{autoSync ? 'On' : 'Off'}</span>
+                                                                        </button>
+                                                                    </div>
                                                                     <div className="flex items-center gap-2">
-                                                                        {bulkResult && <span className="text-[10px] font-bold text-emerald-400">{bulkResult}</span>}
+                                                                        {bulkResult && <span className="text-[10px] font-semibold text-emerald-400">{bulkResult}</span>}
                                                                         <button
                                                                             type="button"
                                                                             onClick={handleAddAllDealsToJournal}
                                                                             disabled={pendingDealsCount === 0 || isBulkAdding}
-                                                                            className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-md bg-[#FF4F00]/10 text-[#FF4F00] hover:bg-[#FF4F00]/20 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                                                                            className="flex items-center gap-0.5 text-[9px] font-semibold text-[#FF4F00] hover:underline transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:no-underline"
                                                                             title="Add all deals that are not yet in the journal"
                                                                         >
-                                                                            {isBulkAdding ? <Loader2 size={12} className="animate-spin" /> : <PlusCircle size={12} />}
-                                                                            {isBulkAdding ? `Adding ${bulkProgress.done}/${bulkProgress.total}` : pendingDealsCount > 0 ? `Add all (${pendingDealsCount})` : 'All in journal'}
+                                                                            {isBulkAdding ? <Loader2 size={10} className="animate-spin" /> : <PlusCircle size={10} />}
+                                                                            {isBulkAdding ? `${bulkProgress.done}/${bulkProgress.total}` : pendingDealsCount > 0 ? `Add all (${pendingDealsCount})` : 'Done'}
                                                                         </button>
                                                                     </div>
                                                                 </div>
                                                                 {accountDeals.length === 0 ? (
-                                                                    <div className="text-center py-6 border border-dashed border-white/5 rounded-xl">
-                                                                        <p className="text-xs text-zinc-600">No closed deal logs found</p>
+                                                                    <div className="text-center py-6">
+                                                                        <p className="text-[11px] text-zinc-600">No history yet</p>
                                                                     </div>
                                                                 ) : (
-                                                                    <div className="border border-white/10 rounded-lg max-h-[420px] overflow-y-auto overflow-x-auto custom-scrollbar bg-black">
-                                                                        <table className="w-full text-left text-xs text-zinc-300 border-collapse">
-                                                                            <thead>
-                                                                                <tr className="border-b border-white/10 text-[11px] font-medium text-zinc-400">
-                                                                                    <th className="py-2.5 px-3 font-normal sticky top-0 z-10 bg-[#18181b] shadow-[inset_0_-1px_0_rgba(255,255,255,0.1)]">Symbol</th>
-                                                                                    <th className="py-2.5 px-3 font-normal sticky top-0 z-10 bg-[#18181b] shadow-[inset_0_-1px_0_rgba(255,255,255,0.1)]">Opening direction</th>
-                                                                                    <th className="py-2.5 px-3 font-normal sticky top-0 z-10 bg-[#18181b] shadow-[inset_0_-1px_0_rgba(255,255,255,0.1)]">Closing time</th>
-                                                                                    <th className="py-2.5 px-3 font-normal sticky top-0 z-10 bg-[#18181b] shadow-[inset_0_-1px_0_rgba(255,255,255,0.1)]">Entry price</th>
-                                                                                    <th className="py-2.5 px-3 font-normal sticky top-0 z-10 bg-[#18181b] shadow-[inset_0_-1px_0_rgba(255,255,255,0.1)]">Closing price</th>
-                                                                                    <th className="py-2.5 px-3 font-normal sticky top-0 z-10 bg-[#18181b] shadow-[inset_0_-1px_0_rgba(255,255,255,0.1)]">Closing Quantity</th>
-                                                                                    <th className="py-2.5 px-3 font-normal sticky top-0 z-10 bg-[#18181b] shadow-[inset_0_-1px_0_rgba(255,255,255,0.1)]">Closing volume</th>
-                                                                                    <th className="py-2.5 px-3 font-normal sticky top-0 z-10 bg-[#18181b] shadow-[inset_0_-1px_0_rgba(255,255,255,0.1)]">Net $</th>
-                                                                                    <th className="py-2.5 px-3 font-normal text-right sticky top-0 z-10 bg-[#18181b] shadow-[inset_0_-1px_0_rgba(255,255,255,0.1)]">Add to journal</th>
-                                                                                </tr>
-                                                                            </thead>
-                                                                            <tbody className="divide-y divide-white/5 font-sans">
+                                                                    <div className="max-h-[320px] overflow-y-auto custom-scrollbar">
                                                                                 {accountDeals.map((d, idx) => {
-                                                                                    const formattedTime = d.closeTimestamp ? (() => {
+                                                                                    const closeDate = d.closeTimestamp ? (() => {
                                                                                         const dt = new Date(d.closeTimestamp);
                                                                                         if (isNaN(dt.getTime())) return d.closeTimestamp;
                                                                                         const day = String(dt.getDate()).padStart(2, '0');
                                                                                         const month = String(dt.getMonth() + 1).padStart(2, '0');
                                                                                         const year = dt.getFullYear();
-                                                                                        const hours = String(dt.getHours()).padStart(2, '0');
-                                                                                        const mins = String(dt.getMinutes()).padStart(2, '0');
-                                                                                        const secs = String(dt.getSeconds()).padStart(2, '0');
-                                                                                        const ms = String(dt.getMilliseconds()).padStart(3, '0');
-                                                                                        return `${day}/${month}/${year} ${hours}:${mins}:${secs}.${ms}`;
+                                                                                        return `${day}/${month}/${year}`;
                                                                                     })() : '-';
-
-                                                                                    const closingVolNum = Number(d.volume || 0) * 100000;
-                                                                                    const formattedVol = `$ ${closingVolNum.toLocaleString('en-US').replace(/,/g, ' ')}`;
                                                                                     const netProfit = Number(((d.profit ?? 0) + (d.swap || 0) + (d.commission || 0)).toFixed(2));
                                                                                     const isAlreadyInJournal = isDealInJournal(d);
 
                                                                                     return (
-                                                                                        <tr key={`${d.dealId}_${idx}`} className="hover:bg-white/[0.02] transition-colors">
-                                                                                            <td className="py-2.5 px-3 font-bold text-white">{getSymbolName(d)}</td>
-                                                                                            <td className="py-2.5 px-3 font-bold text-white capitalize">{d.tradeSide === 'sell' ? 'Long' : 'Short'}</td>
-                                                                                            <td className="py-2.5 px-3 font-bold text-white tabular-nums">{formattedTime}</td>
-                                                                                            <td className="py-2.5 px-3 font-bold text-white tabular-nums">{d.entryPrice !== undefined ? d.entryPrice : (d.price || '-')}</td>
-                                                                                            <td className="py-2.5 px-3 font-bold text-white tabular-nums">{d.price || '-'}</td>
-                                                                                            <td className="py-2.5 px-3 font-bold text-white tabular-nums">{Number(d.volume || 0).toFixed(2)} Lots</td>
-                                                                                            <td className="py-2.5 px-3 font-bold text-white tabular-nums">{formattedVol}</td>
-                                                                                            <td className={`py-2.5 px-3 font-bold tabular-nums ${netProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                                                                                                {netProfit.toFixed(2)}
-                                                                                            </td>
-                                                                                            <td className="py-2.5 px-3 text-right">
+                                                                                        <div key={`${d.dealId}_${idx}`} className="flex items-center justify-between py-2 border-b border-white/5 last:border-0">
+                                                                                            <div className="min-w-0 pr-3 flex-1">
+                                                                                                <h3 className="text-[13px] font-bold uppercase tracking-tight leading-tight text-white truncate">{getSymbolName(d)}</h3>
+                                                                                                <p className="text-[11px] leading-tight mt-0.5 text-zinc-500 capitalize">{d.tradeSide === 'sell' ? 'Short' : 'Long'} · {closeDate}</p>
+                                                                                            </div>
+                                                                                            <div className="flex items-center gap-2 shrink-0">
+                                                                                                <span className={`text-[13px] font-bold tabular-nums ${netProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                                                                                    {netProfit > 0 ? '+' : ''}{netProfit.toFixed(2)}
+                                                                                                </span>
                                                                                                 <button
                                                                                                     type="button"
                                                                                                     disabled={savingDealId === d.dealId || isBulkAdding || isAlreadyInJournal}
                                                                                                     onClick={() => handleAddDealToJournal(d)}
-                                                                                                    className="p-1 text-zinc-400 hover:text-white transition-colors disabled:opacity-50"
+                                                                                                    className="p-1 text-zinc-500 hover:text-white transition-colors disabled:opacity-40"
                                                                                                     title={isAlreadyInJournal ? "Already in journal" : "Add to journal"}
                                                                                                 >
                                                                                                     {savingDealId === d.dealId ? (
-                                                                                                        <Loader2 size={16} className="animate-spin text-[#FF4F00]" />
+                                                                                                        <Loader2 size={15} className="animate-spin text-[#FF4F00]" />
                                                                                                     ) : isAlreadyInJournal ? (
-                                                                                                        <Check size={16} className="text-[#FF4F00]" />
+                                                                                                        <Check size={15} className="text-[#FF4F00]" />
                                                                                                     ) : (
-                                                                                                        <PlusCircle size={16} />
+                                                                                                        <PlusCircle size={15} />
                                                                                                     )}
                                                                                                 </button>
-                                                                                            </td>
-                                                                                        </tr>
-                                                                                    );
-                                                                                })}
-                                                                            </tbody>
-                                                                        </table>
-                                                                    </div>
-                                                                )}
-                                                            </div>
-                                                        )}
-
-                                                        {/* Tab Content: MARKET TICKERS & MARGIN */}
-                                                        {activeTab === 'market' && (
-                                                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                                                {/* Live Ticker Subscriptions */}
-                                                                <div className="border border-white/5 rounded-xl p-3 bg-white/[0.01] space-y-3">
-                                                                    <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Live Quote Monitor</p>
-                                                                    <div className="flex gap-2">
-                                                                        <select
-                                                                            value={subSymbolId}
-                                                                            onChange={(e) => setSubSymbolId(e.target.value)}
-                                                                            className="flex-1 text-xs bg-[#0f0f0f] border border-white/10 rounded-lg py-1.5 px-2 text-white outline-none"
-                                                                        >
-                                                                            {symbolsList.map((s) => (
-                                                                                <option key={s.symbolId} value={s.symbolId}>{s.symbolName}</option>
-                                                                            ))}
-                                                                        </select>
-                                                                        <button
-                                                                            type="button"
-                                                                            onClick={() => handleSubscribeToSpots(!!accounts.find(a => a.ctidTraderAccountId === selectedAccountId)?.isDemo)}
-                                                                            className="px-3 bg-white/5 border border-white/10 hover:border-white/20 text-xs font-bold uppercase text-white rounded-lg transition-all"
-                                                                        >
-                                                                            Subscribe
-                                                                        </button>
-                                                                    </div>
-
-                                                                    <div className="space-y-1.5 pt-1">
-                                                                        {Object.keys(liveTicks).length === 0 ? (
-                                                                            <p className="text-[10px] text-zinc-600">No active live subscriptions</p>
-                                                                        ) : (
-                                                                            Object.entries(liveTicks).map(([symId, tick]) => {
-                                                                                const sym = symbolsList.find(s => s.symbolId.toString() === symId);
-                                                                                return (
-                                                                                    <div key={symId} className="flex items-center justify-between text-xs bg-white/[0.005] p-2 border border-white/5 rounded-lg">
-                                                                                        <span className="font-bold text-white">{sym?.symbolName || `ID ${symId}`}</span>
-                                                                                        <div className="flex gap-3 text-right text-[11px] tabular-nums">
-                                                                                            <div>
-                                                                                                <span className="text-[9px] text-zinc-500 block">BID</span>
-                                                                                                <span className="text-[#FF4F00] font-medium">{tick.bid || '-'}</span>
-                                                                                            </div>
-                                                                                            <div>
-                                                                                                <span className="text-[9px] text-zinc-500 block">ASK</span>
-                                                                                                <span className="text-rose-400 font-medium">{tick.ask || '-'}</span>
                                                                                             </div>
                                                                                         </div>
-                                                                                    </div>
-                                                                                );
-                                                                            })
-                                                                        )}
-                                                                    </div>
-                                                                </div>
-
-                                                                {/* Margin Calculator */}
-                                                                <div className="border border-white/5 rounded-xl p-3 bg-white/[0.01] space-y-3">
-                                                                    <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Margin Estimator</p>
-                                                                    <div className="space-y-2.5">
-                                                                        <div>
-                                                                            <label className="text-[10px] text-zinc-500 block mb-1">Select Symbol</label>
-                                                                            <select
-                                                                                value={marginCalcSymbolId}
-                                                                                onChange={(e) => setMarginCalcSymbolId(e.target.value)}
-                                                                                className="w-full text-xs bg-[#0f0f0f] border border-white/10 rounded-lg py-1.5 px-2 text-white outline-none"
-                                                                            >
-                                                                                {symbolsList.map((s) => (
-                                                                                    <option key={s.symbolId} value={s.symbolId}>{s.symbolName}</option>
-                                                                                ))}
-                                                                            </select>
-                                                                        </div>
-                                                                        <div>
-                                                                            <label className="text-[10px] text-zinc-500 block mb-1">Lot Size</label>
-                                                                            <input
-                                                                                type="number"
-                                                                                step="0.01"
-                                                                                min="0.01"
-                                                                                value={marginCalcVolume}
-                                                                                onChange={(e) => setMarginCalcVolume(Number(e.target.value))}
-                                                                                className="w-full text-xs bg-[#0f0f0f] border border-white/10 rounded-lg py-1.5 px-2 text-white outline-none"
-                                                                            />
-                                                                        </div>
-
-                                                                        <button
-                                                                            type="button"
-                                                                            disabled={isCalculatingMargin || !marginCalcSymbolId}
-                                                                            onClick={() => handleCalculateMargin(!!accounts.find(a => a.ctidTraderAccountId === selectedAccountId)?.isDemo)}
-                                                                            className="w-full py-1.5 bg-[#FF4F00]/10 border border-[#FF4F00]/20 text-[#FF4F00] text-xs font-bold uppercase rounded-lg hover:bg-[#FF4F00]/20 transition-all flex items-center justify-center gap-1.5"
-                                                                        >
-                                                                            {isCalculatingMargin && <Loader2 size={12} className="animate-spin" />}
-                                                                            Calculate Expected Margin
-                                                                        </button>
-
-                                                                        {calculatedMargin !== null && (
-                                                                            <div className="p-2 border border-white/5 bg-white/[0.005] rounded-lg text-center">
-                                                                                <span className="text-[9px] text-zinc-500 uppercase block">Required Margin</span>
-                                                                                <span className="text-sm font-bold text-white tabular-nums">
-                                                                                    {traderDetails?.depositAsset || 'USD'} {calculatedMargin.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                                                                                </span>
-                                                                            </div>
-                                                                        )}
-                                                                    </div>
-                                                                </div>
-                                                            </div>
-                                                        )}
-
-                                                        {/* Tab Content: EVENT LOGS */}
-                                                        {activeTab === 'logs' && (
-                                                            <div>
-                                                                <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 mb-2">Real-time Terminal Logs</p>
-                                                                {eventLogs.length === 0 ? (
-                                                                    <div className="text-center py-6 border border-dashed border-white/5 rounded-xl">
-                                                                        <p className="text-xs text-zinc-600">No events logged yet. Trigger executions or subscribe to spots to generate logs.</p>
-                                                                    </div>
-                                                                ) : (
-                                                                    <div className="border border-white/5 bg-black/20 rounded-xl p-3 max-h-60 overflow-y-auto space-y-1.5 font-mono text-[10px] text-zinc-400">
-                                                                        {eventLogs.map((l, idx) => (
-                                                                            <div key={idx} className="flex gap-2">
-                                                                                <span className="text-zinc-600 shrink-0">[{l.time}]</span>
-                                                                                <span className="text-zinc-300 select-all">{l.msg}</span>
-                                                                            </div>
-                                                                        ))}
+                                                                                    );
+                                                                                })}
                                                                     </div>
                                                                 )}
                                                             </div>
@@ -2508,13 +2879,13 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
 
                             {/* Empty state — fetch completed but no accounts returned */}
                             {!isFetchingAccounts && accounts.length === 0 && !errorMsg && (
-                                <div className="text-center py-6 space-y-3">
-                                    <p className="text-xs text-zinc-500">No accounts found. Make sure your cTrader ID has linked trading accounts.</p>
+                                <div className="text-center py-5 space-y-2.5">
+                                    <p className="text-[11px] text-zinc-500">No accounts found on this cTrader ID.</p>
                                     <button
                                         onClick={handleFetchAccounts}
-                                        className="w-full py-2.5 rounded-xl bg-[#FF4F00] text-white text-sm font-medium hover:bg-[#FF4F00]/90 flex items-center justify-center gap-2 transition-all"
+                                        className="w-full py-2 rounded-lg bg-[#FF4F00] text-white text-[13px] font-semibold hover:bg-[#FF4F00]/90 flex items-center justify-center gap-2 transition-all"
                                     >
-                                        <RefreshCw size={14} />
+                                        <RefreshCw size={13} />
                                         Retry
                                     </button>
                                 </div>
@@ -2522,12 +2893,12 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
 
                             {/* Account fetch error */}
                             {!isFetchingAccounts && errorMsg && (
-                                <div className="flex items-start gap-2 px-4 py-3 rounded-xl bg-rose-500/10 text-rose-400 text-xs">
-                                    <AlertCircle size={14} className="mt-0.5 shrink-0" />
-                                    <div>
-                                        <p className="font-semibold">Could not load accounts</p>
-                                        <p className="mt-0.5 text-rose-400/70">{errorMsg}</p>
-                                        <button onClick={handleFetchAccounts} className="mt-2 underline text-rose-400 hover:text-rose-300">
+                                <div className="flex items-start gap-2 px-3 py-2.5 rounded-lg bg-rose-500/10 text-rose-400 text-[11px]">
+                                    <AlertCircle size={13} className="mt-px shrink-0" />
+                                    <div className="min-w-0">
+                                        <p className="font-semibold">Couldn't load accounts</p>
+                                        <p className="mt-0.5 text-rose-400/70 truncate">{errorMsg}</p>
+                                        <button onClick={handleFetchAccounts} className="mt-1 underline text-rose-400 hover:text-rose-300">
                                             Try again
                                         </button>
                                     </div>
@@ -2537,12 +2908,36 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                     )}
 
                     {authState === 'error' && errorMsg && (
-                        <div className="flex items-center gap-2 px-4 py-3 rounded-xl bg-rose-500/10 text-rose-500 text-xs">
-                            <AlertCircle size={14} />
-                            {errorMsg}
+                        <div className="flex items-center gap-2 px-3 py-2.5 rounded-lg bg-rose-500/10 text-rose-500 text-[11px]">
+                            <AlertCircle size={13} />
+                            <span className="truncate">{errorMsg}</span>
                         </div>
                     )}
                 </div>
+            </div>
+
+            {/* Bottom Action Button */}
+            <div className="flex justify-center pt-0.5 pb-4">
+                {authState === 'connected' ? (
+                    <button
+                        onClick={async () => {
+                            await handleDisconnect();
+                            onBack();
+                        }}
+                        className="px-2 py-1 text-[11px] font-medium text-red-400/80 hover:text-red-300 transition-all flex items-center gap-1"
+                    >
+                        <LogOut size={11} />
+                        Disconnect
+                    </button>
+                ) : (
+                    <button
+                        onClick={onBack}
+                        className="px-2 py-1 text-[11px] font-medium text-zinc-500 hover:text-zinc-300 transition-all flex items-center gap-1"
+                    >
+                        <ArrowRight size={11} className="rotate-180" />
+                        Back
+                    </button>
+                )}
             </div>
         </div>
     );

@@ -137,9 +137,9 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
             </button>
           </div>
 
-          {/* EA / Broker Status */}
+          {/* Connections (global broker/bridge settings; per-portfolio terminal lives on the portfolio card) */}
           <div>
-            <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 mb-2">Bridge & Broker</p>
+            <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 mb-2">Connections</p>
             <button
               onClick={() => {
                 try { haptic.selection(); } catch {}
@@ -155,9 +155,9 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
                   <WifiOff size={16} className="text-zinc-500" />
                 )}
                 <div>
-                  <p className="text-xs font-bold text-white">MetaTrader / cTrader Bridge</p>
+                  <p className="text-xs font-bold text-white">Bridge & broker settings</p>
                   <p className="text-[10px] text-zinc-400">
-                    {isBridgeOnline ? 'Bridge Online · Syncing' : 'Disconnected · Tap to configure'}
+                    {isBridgeOnline ? 'Bridge Online · Syncing' : 'Logins & pairing · for a portfolio, tap its card instead'}
                   </p>
                 </div>
               </div>

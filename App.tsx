@@ -24,6 +24,7 @@ import { modalResearchService } from './services/nvidiaAiService';
 import { ToastProvider, useToast } from './components/ui/Toast';
 import { BrandedLoader } from './components/ui/BrandedLoader';
 import { MobileBlocker } from './components/ui/MobileBlocker';
+import { OfflineBlocker, useNetworkStatus } from './components/OfflineBlocker';
 import { MobileNav, MobileQuickActions } from './components/ui/MobileNav';
 import { MobileLayout } from './components/mobile/MobileLayout';
 import { MOBILE_ENABLED, IS_CAPACITOR } from './lib/featureFlags';
@@ -135,6 +136,9 @@ const AppContent: React.FC = () => {
         // Set flag BEFORE navigating so Bridge's useState initializer reads it on first mount
         try { localStorage.setItem('ctrader_just_authorized', 'true'); } catch { /* blocked */ }
         try { sessionStorage.setItem('ctrader_just_authorized', 'true'); } catch { /* blocked */ }
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('ctrader_auth_success', { detail: { ok: true } }));
+        }
         setCurrentView('ea-setup');
       } else {
         addToast({
@@ -223,6 +227,7 @@ const {
     addPortfolio,
     updatePortfolio,
     removePortfolio,
+    findLinkCollision,
   } = usePortfolios(isDemoMode ? null : userId);
   // Portfolio scoping: legacy trades without a portfolio live in Default.
   // Fail open (show all) while the store is still resolving ids.
@@ -257,6 +262,19 @@ const {
     const { from, to } = await removePortfolio(id);
     if (to) setTrades(prev => prev.map(t => (t.portfolio_id === from ? { ...t, portfolio_id: to } : t)));
   }, [removePortfolio, setTrades]);
+  // Link a cTrader/bridge account to afreshly-created portfolio (one account per portfolio).
+  const handleLinkPortfolioAccount = useCallback(async (portfolioId: string, account: { provider: string; externalAccountId?: string }) => {
+    await updatePortfolio(portfolioId, { accounts: [{ provider: account.provider, externalAccountId: account.externalAccountId }] });
+  }, [updatePortfolio]);
+  // Create → if cTrader/bridge, jump straight to its connector (less confusion).
+  const handleAddPortfolioAndConnect = useCallback(async (input: { name: string; description?: string; purpose?: import('./types').Portfolio['purpose']; source?: import('./types').Portfolio['source']; startingBalance?: number; currency?: string }) => {
+    const created = await addPortfolio(input);
+    if ((created.source || 'manual') !== 'manual') {
+      setCurrentView('ea-setup');
+    }
+    return created;
+  }, [addPortfolio]);
+  const linkPortfolio = activePortfolio && (activePortfolio.source || 'manual') !== 'manual' ? activePortfolio : null;
   const activeTrades = isDemoMode ? demoTrades : portfolioTrades;
   const activeNotes = isDemoMode ? demoNotes : notes;
   const activeDailyBias = isDemoMode ? demoDailyBias : dailyBias;
@@ -301,7 +319,7 @@ const {
   const todayPsychologyAnalyzeCount = psychologyAnalyzeUsage[psychologyInsightsScope]?.date === todayPsychologyInsightsKey
     ? psychologyAnalyzeUsage[psychologyInsightsScope].count
     : 0;
-  const psychologyAnalyzeLimitReached = todayPsychologyAnalyzeCount >= 2;
+  const psychologyAnalyzeLimitReached = todayPsychologyAnalyzeCount >= 3;
   const buildPsychologyInsightsFallbackContent = useCallback(() => {
     const disciplineScore = analyticsSnapshot?.psychology?.disciplineScore?.score;
     const adherenceLevel = analyticsSnapshot?.psychology?.psychologyInsights?.adherenceLevel || 'Medium';
@@ -324,19 +342,26 @@ const {
   const isValidPsychologyInsightsContent = (content: string) => {
     const normalized = content.trim();
     const hasRequiredSections = [
-      /^#{1,6}\s*key insights\s*$/im,
-      /^#{1,6}\s*warnings\s*$/im,
-      /^#{1,6}\s*immediate action\s*$/im,
+      /(?:^|\n)#{1,6}\s*key\s*insight/i,
+      /(?:^|\n)#{1,6}\s*(?:warning|risk)/i,
+      /(?:^|\n)#{1,6}\s*(?:immediate\s*action|action)/i,
     ].every((pattern) => pattern.test(normalized));
     const containsPromptLeak = /source facts|inside,? structure|format specifics|generate the trader'?s daily key insights/i.test(normalized);
 
     return hasRequiredSections && !containsPromptLeak;
   };
   const dailyPsychologyInsights = useMemo(() => {
-    if (isDemoMode) return null;
-
     const entry = psychologyInsightsCache[psychologyInsightsScope] ?? null;
-    if (!entry?.content?.trim()) return null;
+    if (!entry?.content?.trim()) {
+      if (isDemoMode) {
+        return {
+          date: todayPsychologyInsightsKey,
+          generatedAt: new Date().toISOString(),
+          content: buildPsychologyInsightsFallbackContent(),
+        };
+      }
+      return null;
+    }
 
     const cleanedContent = extractSectionBody(entry.content, 'KEY_INSIGHTS_WARNINGS')
       || entry.content.replace(/^\s*\[SECTION:KEY_INSIGHTS_WARNINGS\]\s*/i, '').trim();
@@ -388,7 +413,35 @@ const {
   }), [activeDailyBias, activeUserProfile, analyticsSnapshot, isDemoMode, psychologyInsightsScope, todayPsychologyInsightsKey]);
 
   const refreshPsychologyInsights = useCallback(async (force = false) => {
-    if (isDemoMode || isDataLoading || !activeUserProfile) return;
+    if (isDataLoading || !activeUserProfile) return;
+
+    if (isDemoMode) {
+      if (force) {
+        const usage = psychologyAnalyzeUsage[psychologyInsightsScope];
+        const count = usage?.date === todayPsychologyInsightsKey ? usage.count : 0;
+        if (count >= 3) return;
+        setPsychologyAnalyzeUsage((current) => ({
+          ...current,
+          [psychologyInsightsScope]: {
+            date: todayPsychologyInsightsKey,
+            count: count + 1,
+          },
+        }));
+        setIsRefreshingPsychologyInsights(true);
+        setTimeout(() => {
+          setPsychologyInsightsCache((current) => ({
+            ...current,
+            [psychologyInsightsScope]: {
+              date: todayPsychologyInsightsKey,
+              generatedAt: new Date().toISOString(),
+              content: buildPsychologyInsightsFallbackContent(),
+            },
+          }));
+          setIsRefreshingPsychologyInsights(false);
+        }, 1200);
+      }
+      return;
+    }
 
     if (force) {
       const usage = psychologyAnalyzeUsage[psychologyInsightsScope];
@@ -466,6 +519,7 @@ const {
     activeTrades,
     activeUserProfile,
     analyticsSnapshot,
+    buildPsychologyInsightsFallbackContent,
     isDataLoading,
     isDemoMode,
     psychologyInsightsCache,
@@ -564,8 +618,10 @@ const {
           }
         }
 
-        const newTrade = await dataService.addTrade({ ...trade, portfolio_id: trade.portfolio_id || activePortfolioId || defaultPortfolioId || undefined });
-        setTrades(prev => [newTrade, ...prev.filter(t => t.id !== newTrade.id)]);
+        const targetPid = trade.portfolio_id || activePortfolioId || defaultPortfolioId || undefined;
+        const newTrade = await dataService.addTrade({ ...trade, portfolio_id: targetPid });
+        const withPortfolio = (newTrade as any)?.portfolio_id ? newTrade : { ...newTrade, portfolio_id: targetPid };
+        setTrades(prev => [withPortfolio, ...prev.filter(t => t.id !== withPortfolio.id)]);
         dataService.logActivity('ADD_TRADE', { pair: newTrade.pair, pnl: newTrade.pnl });
       }
       setCurrentView('history');
@@ -1221,14 +1277,21 @@ const onDirectLogout = async () => {
           canAddPortfolio={canAddPortfolio}
           tradeCounts={tradeCounts}
           onSelectPortfolioId={setActivePortfolioId}
-          onAddPortfolio={addPortfolio}
+          onAddPortfolio={handleAddPortfolioAndConnect}
           onRemovePortfolio={handleRemovePortfolio}
+          onLinkPortfolioAccount={handleLinkPortfolioAccount}
+          linkCollisionCheck={findLinkCollision}
           portfolioBalances={portfolioBalances}
           settingsInitialTab={settingsTab}
           tradesThisMonth={tradesThisMonth}
           totalNotes={totalNotes}
           totalImages={totalImages}
           tradesCount={activeTrades.length}
+          dailyPsychologyInsights={dailyPsychologyInsights}
+          onRefreshPsychologyInsights={() => refreshPsychologyInsights(true)}
+          isRefreshingPsychologyInsights={isRefreshingPsychologyInsights}
+          psychologyAnalyzeLimitReached={psychologyAnalyzeLimitReached}
+          cashTransactions={cashTransactions}
           onDeduplicate={handleDeduplicate}
           migrationVersion={currentMigrationVersion}
         />
@@ -1394,7 +1457,10 @@ const onDirectLogout = async () => {
                   isDemoMode={isDemoMode}
                   onTradeAdded={(newTrade) => {
                     if (isDemoMode) { blockDemoAction('Cannot save trade'); return; }
-                    setTrades(prev => [newTrade, ...prev]);
+                    // Preserve the active-portfolio assignment (server round-trip
+                    // drops portfolio_id) so broker imports stay visible in History.
+                    const withPortfolio = (newTrade as any)?.portfolio_id ? newTrade : { ...newTrade, portfolio_id: activePortfolioId || defaultPortfolioId || undefined };
+                    setTrades(prev => [withPortfolio, ...prev.filter(t => t.id !== withPortfolio.id)]);
                   }}
                   onEditTrade={handleEditTrade}
                   onAddOffline={(trade) => {
@@ -1408,6 +1474,13 @@ const onDirectLogout = async () => {
                     setEditingTrade(null);
                     setCurrentView('history');
                   }}
+                  linkPortfolio={linkPortfolio}
+                  onLinkAccount={handleLinkPortfolioAccount}
+                  linkCollisionCheck={findLinkCollision}
+                  onDoneLink={() => setCurrentView('dashboard')}
+                  activePortfolioId={activePortfolioId}
+                  defaultPortfolioId={defaultPortfolioId}
+                  activePortfolioName={activePortfolio?.name}
                 />
               )}
               {currentView === 'settings' && activeUserProfile && (
@@ -1431,7 +1504,7 @@ const onDirectLogout = async () => {
                   canAddPortfolio={canAddPortfolio}
                   tradeCounts={tradeCounts}
                   onSelectPortfolioId={setActivePortfolioId}
-                  onAddPortfolio={addPortfolio}
+                  onAddPortfolio={handleAddPortfolioAndConnect}
                   onRemovePortfolio={handleRemovePortfolio}
                 />
               )}
@@ -1465,8 +1538,16 @@ const onDirectLogout = async () => {
 };
 
 const App: React.FC = () => {
+  const { isOnline, isChecking, checkConnection } = useNetworkStatus();
+
   return (
     <ToastProvider>
+      {!isOnline && (
+        <OfflineBlocker
+          isChecking={isChecking}
+          onRetry={checkConnection}
+        />
+      )}
       <AppContent />
     </ToastProvider>
   );

@@ -66,7 +66,9 @@ type PsychologyBriefSection = {
 };
 
 const parsePsychologyBrief = (content: string): PsychologyBriefSection[] => {
-    const lines = content.split(/\r?\n/).map((line) => line.trim());
+    // Strip markdown code fences if wrapped in ```markdown ... ```
+    const cleanContent = content.replace(/^```[a-z]*\s*/i, '').replace(/\s*```$/i, '');
+    const lines = cleanContent.split(/\r?\n/).map((line) => line.trim());
     const sections: PsychologyBriefSection[] = [];
     let currentSection: PsychologyBriefSection | null = null;
 
@@ -77,24 +79,26 @@ const parsePsychologyBrief = (content: string): PsychologyBriefSection[] => {
         currentSection = null;
     };
 
-    const getTone = (label: string): PsychologyBriefTone => {
-        if (/warning|risk/i.test(label)) return 'warning';
-        if (/action/i.test(label)) return 'action';
-        return 'insight';
-    };
+    const cleanMarkdown = (s: string) => s.replace(/^\*+|\*+$/g, '').replace(/^_+|_+$/g, '').trim();
 
     for (const rawLine of lines) {
         if (!rawLine) continue;
 
         const headingMatch = rawLine.match(/^#{1,6}\s*(.+)$/);
-        const heading = (headingMatch?.[1] ?? rawLine).trim();
-        const normalizedHeading = heading.toLowerCase();
+        const headingText = (headingMatch?.[1] ?? rawLine).trim();
+        const cleanHeading = headingText.replace(/^[*_#\s\d.)]+|[*_#:\s]+$/g, '').toLowerCase();
 
-        if (normalizedHeading === 'key insights' || normalizedHeading === 'warnings' || normalizedHeading === 'immediate action') {
+        const isKeyInsights = /key\s*insight/i.test(cleanHeading);
+        const isWarnings = /warning|risk/i.test(cleanHeading);
+        const isAction = /action|step/i.test(cleanHeading);
+
+        if (isKeyInsights || isWarnings || isAction) {
             flushSection();
+            const sectionTitle = isKeyInsights ? 'Key Insights' : isWarnings ? 'Warnings' : 'Immediate Action';
+            const tone: PsychologyBriefTone = isWarnings ? 'warning' : isAction ? 'action' : 'insight';
             currentSection = {
-                title: heading,
-                tone: getTone(heading),
+                title: sectionTitle,
+                tone,
                 items: [],
             };
             continue;
@@ -104,16 +108,32 @@ const parsePsychologyBrief = (content: string): PsychologyBriefSection[] => {
             continue;
         }
 
-        const cleanedLine = stripLocalFilePaths(rawLine.replace(/^[-*•]\s+/, '').trim());
+        const cleanedLine = stripLocalFilePaths(rawLine.replace(/^[-*•\d.)]\s*/, '').trim());
         if (!cleanedLine) continue;
         if (isLocalFilePathText(cleanedLine)) continue;
 
-        const colonIndex = cleanedLine.indexOf(':');
-        const rawTitle = colonIndex > 0 ? cleanedLine.slice(0, colonIndex).trim() : cleanedLine;
-        const rawBody = colonIndex > 0 ? cleanedLine.slice(colonIndex + 1).trim() : '';
+        let rawTitle = '';
+        let rawBody = '';
+
+        // Check for bold title like **Title**: detail or **Title:** detail
+        const boldMatch = cleanedLine.match(/^\*\*([^*]+)\*\*[:\s–—-]*(.*)$/);
+        if (boldMatch) {
+            rawTitle = boldMatch[1].replace(/[:\s–—-]+$/, '').trim();
+            rawBody = boldMatch[2].trim();
+        } else {
+            const separatorIndex = cleanedLine.search(/[:–—-]/);
+            if (separatorIndex > 0) {
+                rawTitle = cleanedLine.slice(0, separatorIndex).trim();
+                rawBody = cleanedLine.slice(separatorIndex + 1).trim();
+            } else {
+                rawTitle = cleanedLine;
+                rawBody = '';
+            }
+        }
+
         if (isLocalFilePathText(rawTitle) && !rawBody) continue;
-        const title = stripLocalFilePaths(rawTitle);
-        const body = stripLocalFilePaths(rawBody);
+        const title = cleanMarkdown(stripLocalFilePaths(rawTitle));
+        const body = cleanMarkdown(stripLocalFilePaths(rawBody));
         if (!title && !body) continue;
 
         currentSection.items.push({
@@ -506,7 +526,7 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
     const renderPsychologyLayout = () => (
         <div className="space-y-6 pb-20">
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,0.95fr)_minmax(0,2.05fr)]">
-                <section className="flex min-h-[380px] flex-col rounded-[20px] border-0 bg-[#0a0a0a] text-white px-7 py-7">
+                <section className="flex h-[380px] max-h-[380px] min-h-[380px] flex-col overflow-hidden rounded-[20px] border-0 bg-[#0a0a0a] text-white px-6 py-6">
                     <div className="flex items-center justify-between">
                         <div className="flex items-center gap-2">
                             <h2 className="text-[15px] font-semibold tracking-tight text-left text-white">{scoreToggled ? 'Performance Radar' : 'Tilt Score'}</h2>
@@ -551,16 +571,16 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                         </div>
                     </div>
 
-                    <div className="flex flex-1 flex-col items-center justify-center gap-6 pt-2">
+                    <div className="flex flex-1 flex-col items-center justify-center min-h-0 overflow-hidden">
                         {scoreToggled ? (
                             <Tooltip
                                 content={radarTooltipContent}
                                 isDarkMode={true}
                                 compact
                             >
-                                <div className="mx-auto h-[320px] w-[320px] cursor-help">
+                                <div className="mx-auto h-[280px] w-[280px] max-w-full cursor-help flex items-center justify-center">
                                     <ResponsiveContainer width="100%" height="100%">
-                                        <RadarChart cx="50%" cy="50%" outerRadius="74%" data={radarData} margin={{ top: 28, right: 28, bottom: 28, left: 28 }}>
+                                        <RadarChart cx="50%" cy="50%" outerRadius="68%" data={radarData} margin={{ top: 22, right: 22, bottom: 22, left: 22 }}>
                                             <PolarGrid stroke="#e2e8f0" />
                                             <PolarAngleAxis dataKey="name" tick={renderRadarAngleTick} />
                                             <PolarRadiusAxis
@@ -583,9 +603,9 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                                 </div>
                             </Tooltip>
                         ) : (
-                            <>
+                            <div className="flex flex-col items-center justify-center gap-5">
                                 <DonutChart value={disciplineScore} />
-                                <p className="max-w-[280px] text-center text-[14px] leading-7 text-[#cbd5e1]">
+                                <p className="max-w-[280px] text-center text-[13px] leading-6 text-[#cbd5e1]">
                                     {disciplineScore >= 90
                                         ? 'Your rule-following is strong. Keep protecting that consistency.'
                                         : disciplineScore >= 75
@@ -594,38 +614,38 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                                                 ? 'Your discipline is improving, but emotional execution is still leaking returns.'
                                                 : 'Your discipline is inconsistent. Tighten your process before adding size.'}
                                 </p>
-                            </>
+                            </div>
                         )}
                     </div>
                 </section>
 
                 <section className="flex h-[380px] max-h-[380px] min-h-[380px] flex-col overflow-hidden rounded-[14px] border-0 bg-[#0a0a0a] text-white p-[18px]">
-                    <div className="mb-3.5 flex items-start justify-between gap-4">
-                        <div className="flex items-center gap-2">
-                            <h2 className="text-[15px] font-semibold tracking-tight text-left text-white">Key Insights & Warnings</h2>
-                            <Tooltip content="AI-generated breakdown of your cognitive strengths, warning patterns, and suggested improvements based on your trade psychology." isDarkMode={true} onInfoClick={() => handleOpenHelp('psychSlip')}>
-                                <HelpCircle size={14} className="opacity-40 cursor-help hover:opacity-100 text-white" />
-                            </Tooltip>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-2.5">
+                    <div className="mb-3 flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                                <h2 className="text-sm sm:text-[15px] font-semibold tracking-tight text-white whitespace-nowrap">Key Insights & Warnings</h2>
+                                <Tooltip content="AI-generated breakdown of your cognitive strengths, warning patterns, and suggested improvements based on your trade psychology." isDarkMode={true} onInfoClick={() => handleOpenHelp('psychSlip')}>
+                                    <HelpCircle size={13} className="opacity-40 cursor-help hover:opacity-100 text-white shrink-0" />
+                                </Tooltip>
+                            </div>
                             {dailyPsychologyInsights?.generatedAt && !isRefreshingPsychologyInsights ? (
-                                <span className="text-[10px] text-[#52525b]">
-                                    Last sync: {new Date(dailyPsychologyInsights.generatedAt).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
-                                </span>
+                                <p className="text-[10px] text-zinc-500 mt-0.5 truncate">
+                                    Last sync: {new Date(dailyPsychologyInsights.generatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}, {new Date(dailyPsychologyInsights.generatedAt).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}
+                                </p>
                             ) : null}
-                            {sanitizedPsychologyContent || isRefreshingPsychologyInsights ? (
+                        </div>
+                        {sanitizedPsychologyContent || isRefreshingPsychologyInsights ? (
                             <button
                                 type="button"
                                 onClick={onRefreshPsychologyInsights}
                                 disabled={!onRefreshPsychologyInsights || isRefreshingPsychologyInsights || psychologyAnalyzeLimitReached}
                                 aria-label="Analyze psychology insights"
                                 title={psychologyAnalyzeLimitReached ? 'Daily Analyze limit reached (3/3)' : 'Analyze psychology insights'}
-                                className="group inline-flex items-center justify-center rounded-full p-1.5 text-[#93c5fd] transition-colors hover:bg-white/10 hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
+                                className="group shrink-0 inline-flex items-center justify-center rounded-lg p-1.5 text-zinc-400 hover:text-white hover:bg-white/10 transition-colors disabled:cursor-not-allowed disabled:opacity-40"
                             >
-                                <RotateCcw size={14} className={isRefreshingPsychologyInsights ? 'animate-spin text-white' : 'transition-transform duration-200 group-hover:rotate-12'} />
+                                <RotateCcw size={13} className={isRefreshingPsychologyInsights ? 'animate-spin text-white' : 'transition-transform duration-200 group-hover:rotate-180'} />
                             </button>
-                            ) : null}
-                        </div>
+                        ) : null}
                     </div>
 
                     {sanitizedPsychologyContent ? (

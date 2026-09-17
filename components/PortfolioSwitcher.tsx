@@ -122,6 +122,7 @@ export const PortfolioSwitcher: React.FC<PortfolioSwitcherProps> = ({
           const isDefault = p.id === defaultId || p.isDefault;
           const SourceIcon = sourceOf(p).icon;
           const count = tradeCounts?.[p.id];
+          const needsLink = (p.source || 'manual') !== 'manual' && !(p.accounts && p.accounts.length);
           return (
             <div
               key={p.id}
@@ -149,7 +150,7 @@ export const PortfolioSwitcher: React.FC<PortfolioSwitcherProps> = ({
                     {isDefault && <span className={`ml-1.5 text-[9px] font-black uppercase tracking-widest ${isSelected ? 'text-[#FF4F01]' : 'opacity-50'}`}>Default</span>}
                   </p>
                   <p className="text-[10px] text-zinc-400 truncate">
-                    {p.description || 'Trading Journal'}
+                    {needsLink ? 'Not linked — tap to connect' : ((p.source || 'manual') !== 'manual' ? 'Tap to open connection' : (p.description || 'Trading Journal'))}
                     {typeof count === 'number' ? ` · ${count} trade${count === 1 ? '' : 's'}` : ''}
                   </p>
                 </div>
