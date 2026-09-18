@@ -588,8 +588,10 @@ const {
     }
     try {
       if (editingTrade && editingTrade.id) {
-        const savedTrade = await dataService.updateTrade(trade);
-        setTrades(prev => prev.map(t => t.id === savedTrade.id ? savedTrade : t));
+        const targetPid = trade.portfolio_id || editingTrade.portfolio_id || activePortfolioId || defaultPortfolioId || undefined;
+        const savedTrade = await dataService.updateTrade({ ...trade, portfolio_id: targetPid });
+        const withPortfolio = (savedTrade as any)?.portfolio_id ? savedTrade : { ...savedTrade, portfolio_id: targetPid };
+        setTrades(prev => prev.map(t => t.id === withPortfolio.id ? withPortfolio : t));
         setEditingTrade(null);
       } else {
         const sastNow = getSASTDateTime();
@@ -641,7 +643,8 @@ const {
         (error as any).message?.includes('Failed to fetch');
 
       if (isNetworkError && !editingTrade) {
-        addToOfflineQueue(trade);
+        const targetPid = trade.portfolio_id || activePortfolioId || defaultPortfolioId || undefined;
+        addToOfflineQueue({ ...trade, portfolio_id: targetPid });
         setCurrentView('history');
         return;
       }
@@ -1163,18 +1166,32 @@ const onDirectLogout = async () => {
   }
 
   const totalPnL = activeTrades.reduce((acc, t) => acc + getSafePnL(t.pnl), 0);
+  const activeInitialBalance = activePortfolio?.startingBalance ?? (
+    (activePortfolio?.isDefault || activePortfolio?.id === defaultPortfolioId)
+      ? activeUserProfile?.initialBalance
+      : 0
+  ) ?? 0;
+
   // Balance priority:
-  //  1. Bridge is live → use live balance from eaSession
-  //  2. Bridge just went offline → show last known synced balance (from localStorage)
-  //  3. Never synced → fall back to initialBalance + PnL
-  const currentBalance = resolveBridgeBackedBalance({
-    userProfile: activeUserProfile,
-    totalPnL,
-    eaSession: activeEaSession,
-    lastKnownBridgeBalance,
-    isBridgeOnline,
-    isDemoMode,
-  });
+  //  1. If active portfolio is a Desktop Bridge portfolio (or Default with EA connected) and bridge is configured:
+  //     Bridge is live → use live balance from eaSession; Bridge offline → show last known synced balance
+  //  2. Manual or cTrader portfolio:
+  //     Never leak EA bridge balance into a manual or cTrader portfolio; always use its own startingBalance + PnL
+  const isBridgePortfolio = activePortfolio?.source === 'bridge' || (
+    (!activePortfolio || activePortfolio?.isDefault || activePortfolio?.id === defaultPortfolioId) &&
+    Boolean(activeUserProfile?.eaConnected)
+  );
+
+  const currentBalance = (!isDemoMode && isBridgePortfolio)
+    ? resolveBridgeBackedBalance({
+        userProfile: activeUserProfile,
+        totalPnL,
+        eaSession: activeEaSession,
+        lastKnownBridgeBalance,
+        isBridgeOnline,
+        isDemoMode,
+      })
+    : activeInitialBalance + totalPnL;
 
   const { date: sastDate } = getSASTDateTime();
   const [year, month] = sastDate.split('-').map(Number);

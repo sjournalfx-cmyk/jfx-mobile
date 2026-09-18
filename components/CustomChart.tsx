@@ -1,7 +1,8 @@
 
 import React, { useEffect, useRef, useLayoutEffect, useCallback, useState, useMemo } from 'react';
+import { ArrowRightToLine } from 'lucide-react';
 import { Candle, Trade, Drawing, Point } from '../types';
-import { getRayCoordinates, extendSegmentToBounds, timeToLogicalIndex } from './backtest/utils';
+import { getRayCoordinates, extendSegmentToBounds, timeToLogicalIndex, positionToolMinWidth } from './backtest/utils';
 
 interface CustomChartProps {
   data: Candle[];
@@ -31,12 +32,14 @@ interface CustomChartProps {
   previewDrawing?: Drawing | null;
   previewMouse?: { x: number; y: number } | null;
   snapIndicator?: { x: number; y: number } | null;
+  showScrollToRealtime?: boolean;
+  onScrollToRealtime?: () => void;
 }
 
-const PADDING_RIGHT = 60;
+export const PADDING_RIGHT = 60;
 // Lifted so the bottom date axis + lower price-scale labels sit a little
 // higher with breathing room above the mobile replay dock.
-const PADDING_BOTTOM = 30;
+export const PADDING_BOTTOM = 30;
 
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -107,6 +110,8 @@ const CustomChart: React.FC<CustomChartProps> = ({
   previewDrawing,
   previewMouse,
   snapIndicator,
+  showScrollToRealtime = true,
+  onScrollToRealtime,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -256,10 +261,15 @@ const CustomChart: React.FC<CustomChartProps> = ({
             viewState.current.scaleX = (viewState.current.width - PADDING_RIGHT) / Math.max(data.length, 1);
             viewState.current.isManualPriceRange = false;
             setChartRevision(r => r + 1);
+            draw();
+            notifyViewStateChange();
           },
           scrollToRealtime: () => {
             viewState.current.offsetX = 0;
+            viewState.current.isManualPriceRange = false;
             setChartRevision(r => r + 1);
+            draw();
+            notifyViewStateChange();
           },
           applyOptions: (options: any) => {
             if (options.barSpacing !== undefined) {
@@ -509,18 +519,17 @@ const CustomChart: React.FC<CustomChartProps> = ({
     }
 
     // 5. Drawings (Canvas Layer) — Full visual rendering (SVG is hit-area only)
+    // Clipped to the plot (full height, chart width): no drawing — lines,
+    // boxes, fills, ghosts, snap dots — may ever paint over the price scale.
+    // (The selected-vertical time badge lives in the bottom date strip, so
+    // the clip keeps full height and only cuts the right scale region.)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, chartWidth, height);
+    ctx.clip();
     const selectedSet: Set<string> = new Set(selectedIds ?? (selectedDrawingId ? [selectedDrawingId] : []));
-    const drawPriceBadge = (price: number, y: number, color: string) => {
-        if (y < -20 || y > chartHeight + 20) return;
-        ctx.setLineDash([]);
-        ctx.fillStyle = color;
-        ctx.fillRect(chartWidth - 68, y - 10, 64, 20);
-        ctx.fillStyle = '#ffffff';
-        ctx.font = 'bold 10px sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(formatPrice(price), chartWidth - 36, y);
-    };
+    // NOTE: price-tip badges on drawings are intentionally disabled — drawings
+    // render as bare lines/shapes with no axis price tags (all tools).
     drawings.forEach(d => {
       // Calculate coords
       let x1: number, x2: number;
@@ -687,9 +696,6 @@ const CustomChart: React.FC<CustomChartProps> = ({
         ctx.moveTo(0, y1);
         ctx.lineTo(chartWidth, y1);
         ctx.stroke();
-
-        // Price label badge
-        drawPriceBadge(d.p1.price, y1, isSelected ? '#2962ff' : drawColor);
       }
       else if (d.type === 'vertical') {
         if (isSelected) { ctx.moveTo(x1, 0); ctx.lineTo(x1, chartHeight); ctx.stroke(); ctx.restore(); ctx.strokeStyle = drawColor; ctx.lineWidth = baseWidth; ctx.setLineDash([]); ctx.beginPath(); }
@@ -797,8 +803,8 @@ const CustomChart: React.FC<CustomChartProps> = ({
         const targetY = getY(targetPrice);
         const stopY = getY(stopPrice);
 
-        const w = Math.max(Math.abs(x2 - x1), 80);
-        const left = Math.min(x1, x2 || x1 + 80);
+        const w = Math.max(Math.abs(x2 - x1), positionToolMinWidth(typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches));
+        const left = Math.min(x1, x2 || x1 + w);
         const right = left + w;
         const centerX = left + (w / 2);
 
@@ -923,6 +929,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
         ctx.stroke();
       }
     }
+    ctx.restore(); // End plot clip — axes/scale paint after this.
 
     // 5. Trade Entry & Exit Markers & Arrows
     if (trades && trades.length > 0) {
@@ -1716,6 +1723,27 @@ const CustomChart: React.FC<CustomChartProps> = ({
     });
   }, [children, mockApi, chartRevision]);
 
+  // Scroll to Most Recent Bar (Real-Time Bar) handler
+  const handleScrollToRealtime = useCallback((e?: React.MouseEvent | React.TouchEvent) => {
+    if (e) {
+      e.stopPropagation();
+      e.preventDefault();
+    }
+    viewState.current.offsetX = 0;
+    viewState.current.isManualPriceRange = false;
+    setChartRevision(r => r + 1);
+    draw();
+    notifyViewStateChange();
+    if (onScrollToRealtime) {
+      onScrollToRealtime();
+    }
+  }, [draw, notifyViewStateChange, onScrollToRealtime]);
+
+  // User has manually scrolled back to inspect historical chart data:
+  // When scrolled back, latest bar (index = data.length - 1) moves rightward past the chart edge.
+  // getX(data.length - 1) = chartWidth - offsetX. When offsetX < -20, latest bar is scrolled off/away from right edge.
+  const isScrolledBack = data.length > 0 && viewState.current.offsetX < -20;
+
   return (
     <div ref={containerRef} className="w-full h-full relative overflow-hidden bg-black cursor-crosshair">
       <canvas
@@ -1730,6 +1758,30 @@ const CustomChart: React.FC<CustomChartProps> = ({
         className="w-full h-full block touch-none"
       />
       {liveChildren}
+      {showScrollToRealtime && (
+        <button
+          type="button"
+          onPointerDown={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={handleScrollToRealtime}
+          title="Scroll to Most Recent Bar"
+          aria-label="Scroll to Most Recent Bar"
+          className={`absolute z-20 flex items-center justify-center w-8 h-8 rounded-lg shadow-lg border backdrop-blur-md cursor-pointer transition-all duration-200 active:scale-90 ${
+            isScrolledBack ? 'opacity-100 scale-100 pointer-events-auto' : 'opacity-0 scale-75 pointer-events-none'
+          } ${
+            isDarkMode
+              ? 'bg-[#18181b]/90 border-white/15 text-zinc-300 hover:text-white hover:bg-zinc-800'
+              : 'bg-white/95 border-slate-300 text-slate-700 hover:text-slate-900 hover:bg-slate-100'
+          }`}
+          style={{
+            right: PADDING_RIGHT + 8,
+            bottom: PADDING_BOTTOM + 8,
+          }}
+        >
+          <ArrowRightToLine size={16} strokeWidth={2.2} />
+        </button>
+      )}
     </div>
   );
 };

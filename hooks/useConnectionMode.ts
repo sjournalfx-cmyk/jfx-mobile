@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { UserProfile } from '../types';
-import { hasActiveSession } from '../services/ctraderService';
+import { hasActiveSession, hasLoggedOut } from '../services/ctraderService';
 
 export type ConnectionMode = 'bridge' | 'ctrader' | null;
 
@@ -37,8 +37,9 @@ export function useConnectionMode(userId: string, userProfile: UserProfile) {
         // No explicit preference — resume the bridge if the EA is connected,
         // otherwise resume an existing cTrader OAuth session (covers sessions
         // created before mode persistence existed) instead of showing the
-        // method-choice screen again.
+        // method-choice screen again. An explicit Disconnect always wins.
         if (userProfile.eaConnected) return 'bridge';
+        try { if (hasLoggedOut()) return null; } catch { /* blocked */ }
         return hasActiveSession() ? 'ctrader' : null;
     });
 

@@ -1350,6 +1350,16 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
           }
         });
       });
+
+      // DEV-ONLY: /api/ctrader/logout — expires the dev refresh cookie.
+      // Never deployed: Vercel production uses api/ctrader/logout.ts.
+      server.middlewares.use('/api/ctrader/logout', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.method !== 'POST') { res.statusCode = 405; res.end(JSON.stringify({ error: 'Method not allowed' })); return; }
+        res.setHeader('Set-Cookie', 'jfx_ctrader_refresh=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax');
+        res.statusCode = 200;
+        res.end(JSON.stringify({ ok: true }));
+      });
     },
   };
 }

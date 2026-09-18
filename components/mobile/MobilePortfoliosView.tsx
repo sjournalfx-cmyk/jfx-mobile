@@ -1,6 +1,6 @@
 import React from 'react';
 import { X } from 'lucide-react';
-import { Portfolio } from '../../types';
+import { Portfolio, MAX_PORTFOLIOS } from '../../types';
 import { PortfolioSwitcher } from '../PortfolioSwitcher';
 
 interface MobilePortfoliosViewProps {
@@ -39,7 +39,7 @@ export const MobilePortfoliosView: React.FC<MobilePortfoliosViewProps> = ({
         <div className="flex-1 min-w-0">
           <h1 className="text-lg font-black tracking-tight text-white leading-tight">Portfolios</h1>
           <p className="text-[11px] text-zinc-500">
-            {portfolios.length} of 3 slots · each keeps its own journal & connection
+            {portfolios.length} of {MAX_PORTFOLIOS} slots · each keeps its own journal & connection
           </p>
         </div>
         <button

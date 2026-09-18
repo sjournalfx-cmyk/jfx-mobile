@@ -61,12 +61,9 @@ export const extractMissingColumnName = (error: any): string | null => {
   return null;
 };
 
-// --- Client-side portfolio overlay (portfolios are localStorage-mode until a
-// portfolios table + RLS lands; the `trades` table has no portfolio column,
-// so assignments survive reloads via per-user localStorage) ---
 const tradePortfolioKey = (userId: string) => `jfx_trade_portfolios_${userId}`;
 
-const readTradePortfolioOverlay = (userId: string): Record<string, string> => {
+export const readTradePortfolioOverlay = (userId: string): Record<string, string> => {
   try {
     if (typeof window === 'undefined') return {};
     const raw = window.localStorage.getItem(tradePortfolioKey(userId));
@@ -76,7 +73,7 @@ const readTradePortfolioOverlay = (userId: string): Record<string, string> => {
   } catch { return {}; }
 };
 
-const writeTradePortfolioOverlay = (userId: string, tradeId: string, portfolioId: string) => {
+export const writeTradePortfolioOverlay = (userId: string, tradeId: string, portfolioId: string) => {
   try {
     if (typeof window === 'undefined' || !tradeId || !portfolioId) return;
     const overlay = readTradePortfolioOverlay(userId);
@@ -86,6 +83,40 @@ const writeTradePortfolioOverlay = (userId: string, tradeId: string, portfolioId
     for (const k of keys) capped[k] = overlay[k];
     window.localStorage.setItem(tradePortfolioKey(userId), JSON.stringify(capped));
   } catch { /* storage blocked — non-fatal */ }
+};
+
+export const reassignTradePortfolioOverlay = (userId: string, fromPortfolioId: string, toPortfolioId: string) => {
+  try {
+    if (typeof window === 'undefined' || !userId || !fromPortfolioId) return;
+    const overlay = readTradePortfolioOverlay(userId);
+    let modified = false;
+    for (const [tradeId, pid] of Object.entries(overlay)) {
+      if (pid === fromPortfolioId) {
+        overlay[tradeId] = toPortfolioId;
+        modified = true;
+      }
+    }
+    if (modified) {
+      window.localStorage.setItem(tradePortfolioKey(userId), JSON.stringify(overlay));
+    }
+  } catch { /* ignore */ }
+};
+
+export const clearTradePortfolioOverlayForPortfolio = (userId: string, portfolioId: string) => {
+  try {
+    if (typeof window === 'undefined' || !userId || !portfolioId) return;
+    const overlay = readTradePortfolioOverlay(userId);
+    let modified = false;
+    for (const [tradeId, pid] of Object.entries(overlay)) {
+      if (pid === portfolioId) {
+        delete overlay[tradeId];
+        modified = true;
+      }
+    }
+    if (modified) {
+      window.localStorage.setItem(tradePortfolioKey(userId), JSON.stringify(overlay));
+    }
+  } catch { /* ignore */ }
 };
 
 const withClientPortfolio = <T extends Trade>(trade: T, portfolioId?: string): T => {
@@ -744,7 +775,10 @@ export const deletePortfolioRow = async (_id: string): Promise<void> => {
   return portfolioOffline();
 };
 
-export const reassignTradesPortfolio = async (_userId: string, _fromId: string, _toId: string): Promise<void> => {
+export const reassignTradesPortfolio = async (userId: string, fromId: string, toId: string): Promise<void> => {
+  if (userId && fromId && toId) {
+    reassignTradePortfolioOverlay(userId, fromId, toId);
+  }
   return portfolioOffline();
 };
 
@@ -978,9 +1012,9 @@ export const dataService = {
     for (const t of freshTrades) {
       if (t.ticketId && t.portfolio_id) portfolioByTicket.set(t.ticketId, t.portfolio_id);
     }
-    return (data || []).map(row => {
+    return (data || []).map((row, index) => {
       const mapped = mapTradeFromDB(row);
-      const pid = (row.ticket_id && portfolioByTicket.get(row.ticket_id)) || undefined;
+      const pid = (row.ticket_id && portfolioByTicket.get(row.ticket_id)) || freshTrades[index]?.portfolio_id || undefined;
       withClientPortfolio(mapped, pid);
       if (mapped.id && pid) writeTradePortfolioOverlay(user.id, mapped.id, pid);
       return mapped;
@@ -1085,7 +1119,13 @@ export const dataService = {
     };
 
     const refreshedTrade = await performUpdate(updateData);
-    return mapTradeFromDB(refreshedTrade);
+    const mapped = mapTradeFromDB(refreshedTrade);
+    const pid = trade.portfolio_id || (user.id ? readTradePortfolioOverlay(user.id)[trade.id] : undefined);
+    withClientPortfolio(mapped, pid);
+    if (mapped.id && pid && user.id) {
+      writeTradePortfolioOverlay(user.id, mapped.id, pid);
+    }
+    return mapped;
   },
 
   async updateTradeComments(tradeId: string, notes: string | undefined, exitComment: string | undefined): Promise<Trade> {
@@ -1101,7 +1141,10 @@ export const dataService = {
       .single();
 
     if (error) throw error;
-    return mapTradeFromDB(data as DBTrade);
+    const mapped = mapTradeFromDB(data as DBTrade);
+    const pid = user.id ? readTradePortfolioOverlay(user.id)[tradeId] : undefined;
+    withClientPortfolio(mapped, pid);
+    return mapped;
   },
 
   async batchUpdateTrades(trades: Trade[]) {

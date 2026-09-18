@@ -1,6 +1,6 @@
 import React from 'react';
 import { Check, Layers, ChevronRight } from 'lucide-react';
-import { Portfolio } from '../../types';
+import { Portfolio, MAX_PORTFOLIOS } from '../../types';
 import { haptic } from '../../lib/haptics';
 
 interface MobilePortfolioSheetProps {
@@ -58,7 +58,7 @@ export const MobilePortfolioSheet: React.FC<MobilePortfolioSheetProps> = ({
         <div className="mx-auto my-2 h-1 w-10 rounded-full bg-white/15 shrink-0" />
         <div className="flex items-center justify-between px-1 pb-2 shrink-0">
           <p className="text-[15px] font-black tracking-tight text-white">
-            Portfolios <span className="ml-1 text-[11px] font-bold text-zinc-500">{portfolios.length} of 3</span>
+            Portfolios <span className="ml-1 text-[11px] font-bold text-zinc-500">{portfolios.length} of {MAX_PORTFOLIOS}</span>
           </p>
           <button
             onClick={() => {

@@ -138,3 +138,10 @@ export const calculateFibLevels = (y1: number, y2: number) => {
         y: y1 + diff * level
     }));
 };
+
+// Minimum box width for the Long/Short position tool: just wide enough that
+// the 3 entry-line dots (left edge, center entry, right edge) touch each
+// other. The dots sit w/2 apart with radius r, so they touch at w = 4r
+// (r = 6 mouse, 8.5 touch).
+export const positionToolMinWidth = (isCoarse: boolean): number =>
+    isCoarse ? 34 : 24;

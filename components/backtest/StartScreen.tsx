@@ -1,6 +1,5 @@
 import React from 'react';
-import { motion } from 'framer-motion';
-import { Play, History, ListMusic } from 'lucide-react';
+import { Play, History } from 'lucide-react';
 import type { CachedSeriesInfo } from '../../lib/candleStore';
 
 interface StartScreenProps {
@@ -35,7 +34,7 @@ const StartScreen: React.FC<StartScreenProps> = ({
     onStartFresh,
 }) => {
     const sub = isDarkMode ? 'text-zinc-500' : 'text-slate-400';
-    const card = isDarkMode ? 'bg-white/[0.04] border-white/10 hover:bg-white/[0.08]' : 'bg-white border-slate-200 hover:bg-slate-50';
+    const card = isDarkMode ? 'bg-white/[0.04] hover:bg-white/[0.08]' : 'bg-white hover:bg-slate-50';
     const recent = [...cachedSeries].sort((a, b) => (b.lastAccess || 0) - (a.lastAccess || 0)).slice(0, 4);
 
     return (
@@ -68,12 +67,12 @@ const StartScreen: React.FC<StartScreenProps> = ({
                             <p className={`text-[10px] font-black uppercase tracking-[0.2em] flex items-center gap-1.5 ${sub}`}>
                                 <History size={12} /> Continue where you left off
                             </p>
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                {recent.map(s => (
+                            <div className="grid grid-cols-1 gap-2">
+                                {recent.slice(0, 1).map(s => (
                                     <button
                                         key={`${s.symbol}_${s.timeframe}`}
                                         onClick={() => onResume?.(s.symbol, s.timeframe)}
-                                        className={`flex items-center justify-between gap-2 px-4 py-3 rounded-2xl border text-left transition-all active:scale-[0.98] touch-manipulation ${card}`}
+                                        className={`flex items-center justify-between gap-2 px-4 py-3 rounded-2xl text-left transition-all active:scale-[0.98] touch-manipulation ${card}`}
                                     >
                                         <span>
                                             <span className={`block text-sm font-black ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
@@ -89,15 +88,6 @@ const StartScreen: React.FC<StartScreenProps> = ({
                             </div>
                         </div>
                     )}
-
-                    {/* Quick start from the default pair */}
-                    <button
-                        onClick={() => (recent.length > 0 ? onStartFresh?.(defaultSymbol, defaultTimeframe) : onOpenWatchlist())}
-                        className={`w-full py-3 rounded-2xl text-[11px] font-black uppercase tracking-[0.15em] flex items-center justify-center gap-2 transition-all active:scale-[0.98] border ${isDarkMode ? 'border-white/10 text-zinc-300 hover:bg-white/5' : 'border-slate-200 text-slate-600 hover:bg-slate-100'}`}
-                    >
-                        <ListMusic size={14} />
-                        Fresh session: {defaultSymbol} · {defaultTimeframe}
-                    </button>
                 </div>
             </div>
         </div>

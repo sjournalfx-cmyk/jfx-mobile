@@ -119,9 +119,27 @@ export function __setTokensForTesting(tokens: { accessToken: string; expiresAt: 
 // ------------------------------------------------------------------
 const SESSION_FLAG_KEY = 'jfx_ctrader_session';
 const DEV_REFRESH_KEY = 'jfx_ctrader_dev_refresh';
+// Explicit-logout intent marker. Set by logout(), cleared by the next
+// handleConnect()/exchangeCode(). While set, all silent auto-reconnect
+// paths (mount refresh, focus listeners, session-flag init) must stay idle.
+const LOGGED_OUT_KEY = 'jfx_ctrader_logged_out';
 
 function markSession() {
   try { localStorage.setItem(SESSION_FLAG_KEY, '1'); } catch { /* blocked */ }
+  try { localStorage.removeItem(LOGGED_OUT_KEY); } catch { /* blocked */ }
+}
+
+/** True when the user explicitly clicked Disconnect and hasn't reconnected. */
+export function hasLoggedOut(): boolean {
+  try { return localStorage.getItem(LOGGED_OUT_KEY) === '1'; } catch { return false; }
+}
+
+function markLoggedOut() {
+  try { localStorage.setItem(LOGGED_OUT_KEY, '1'); } catch { /* blocked */ }
+}
+
+export function clearLoggedOut() {
+  try { localStorage.removeItem(LOGGED_OUT_KEY); } catch { /* blocked */ }
 }
 
 /** True when a cTrader OAuth session exists for this browser. */
@@ -555,13 +573,27 @@ export function clearSelectedAccountId() {
   try { localStorage.removeItem(SELECTED_ACCOUNT_KEY); } catch { /* blocked */ }
 }
 
-export function logout() {
+export async function logout(): Promise<void> {
   memoryTokens = null;
   clearSelectedAccountId();
   try { localStorage.removeItem(SESSION_FLAG_KEY); } catch { /* blocked */ }
   try { localStorage.removeItem(DEV_REFRESH_KEY); } catch { /* blocked */ }
-  // Clear the server-side refresh cookie (best-effort).
-  try { void fetch(apiUrl('/api/ctrader/logout'), { method: 'POST' }); } catch { /* ignore */ }
+  try { localStorage.removeItem('ctrader_just_authorized'); } catch { /* blocked */ }
+  try { sessionStorage.removeItem('ctrader_just_authorized'); } catch { /* blocked */ }
+  markLoggedOut();
+  // Clear the server-side refresh credential (httpOnly cookie + Supabase
+  // user_ctrader_tokens row). Best-effort — local state is already cleared
+  // so the UI stays logged out even if the network call fails.
+  try {
+    let supabaseJwt: string | null = null;
+    try {
+      const { getSessionToken } = await import('../lib/supabase');
+      supabaseJwt = await getSessionToken();
+    } catch { /* session unavailable */ }
+    const headers: Record<string, string> = {};
+    if (supabaseJwt) headers['Authorization'] = `Bearer ${supabaseJwt}`;
+    await fetch(apiUrl('/api/ctrader/logout'), { method: 'POST', headers });
+  } catch { /* ignore */ }
   appAuthDone.clear();
   appAuthPromises.clear();
   accountAuthPromises.clear();
