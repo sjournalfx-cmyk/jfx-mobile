@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Trade, UserProfile, DailyBias, EASession, Note } from '../types';
-import { modalResearchService, ModalModelType, getAssistantMode, AssistantContextSummary } from '../services/nvidiaAiService';
+import { modalResearchService, ModalModelType, getAssistantMode, AssistantContextSummary, describeAiError } from '../services/nvidiaAiService';
 import { browserSpeechService } from '../services/voiceInputService';
 import { calculateStats } from '../lib/statsUtils';
 import { buildAnalyticsAiSnapshot } from '../lib/analyticsAiSnapshot';
@@ -31,6 +31,11 @@ const authedFetch = async (url: string): Promise<Response> => {
 
 // --- Utilities ---
 const DAILY_CREDIT_MAX = 10;
+// Longest single message accepted. Keeps payloads far below the proxy's
+// 512KB cap and bounds model latency for everyone sharing the quota.
+const MAX_INPUT_CHARS = 6000;
+// Cap persisted history so power users can never blow the localStorage quota.
+const MAX_STORED_MESSAGES = 150;
 
 type DailyCreditState = {
   date: string;
@@ -288,7 +293,11 @@ const useSessionMessages = (storageKey: string): [Message[], React.Dispatch<Reac
 
   useEffect(() => {
     try {
-      window.localStorage.setItem(storageKey, JSON.stringify(stripAudioForStorage(messages)));
+      const capped = stripAudioForStorage(messages);
+      window.localStorage.setItem(
+        storageKey,
+        JSON.stringify(capped.length > MAX_STORED_MESSAGES ? capped.slice(-MAX_STORED_MESSAGES) : capped)
+      );
     } catch (error) {
       console.warn(`Error saving chat history key "${storageKey}":`, error);
     }
@@ -585,6 +594,16 @@ const MessageRow = React.memo(({ message, isDarkMode, userProfile, renderMessage
                     title={message.contextSummary.promptScope}
                   >
                     {modeLabel}
+                  </span>
+                )}
+                {!isUser && message.contextSummary?.fellBack && (
+                  <span
+                    className={`text-[10px] px-1.5 py-0.5 rounded-full ${
+                      isDarkMode ? 'bg-amber-500/20 text-amber-300' : 'bg-amber-100 text-amber-700'
+                    }`}
+                    title={`Primary model unavailable — answered by backup model${message.contextSummary.modelUsed ? ` (${message.contextSummary.modelUsed})` : ''}.`}
+                  >
+                    BACKUP
                   </span>
                 )}
                 {message.kind === 'strategy' && (
@@ -985,6 +1004,8 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
   const [wizardData, setWizardData] = useState<WizardData>(() => createInitialWizardData());
   
   const [selectedModel, setSelectedModel] = useLocalStorage<ModalModelType>('jfx_ai_selected_model', 'deepseek');
+  const [selectedChatModelId, setSelectedChatModelId] = useLocalStorage<string>('jfx_ai_chat_model_id', 'muse-spark-1.2-contributor-free');
+  const [showModelDrawer, setShowModelDrawer] = useState(false);
   const [recallMemory, setRecallMemory] = useLocalStorage<boolean>('jfx_ai_recall_memory', true);
   const [dailyCredits, setDailyCredits] = useLocalStorage<DailyCreditState>('jfx_ai_daily_credits', createDailyCreditState());
   const assistantMode = useMemo(() => getAssistantMode(selectedModel), [selectedModel]);
@@ -1020,6 +1041,10 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const chatContainerRef = useRef<HTMLElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  // Streaming bookkeeping: the placeholder message id plus the latest partial
+  // text, so abort/stop can finalize (or discard) exactly the right bubble.
+  const streamIdRef = useRef<string | null>(null);
+  const streamedTextRef = useRef('');
   const inputRef = useRef<HTMLInputElement>(null);
   const isProcessingRef = useRef(false);
   useEffect(() => {
@@ -1144,6 +1169,9 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
 
   const handleModelSwitch = useCallback((nextModel: ModalModelType) => {
     if (nextModel === selectedModel) return;
+    // Never let an in-flight answer land in the wrong mode's history.
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     setShowForgeMenu(false);
     setShowFeaturesMenu(false);
     if (getAssistantMode(nextModel) === 'research') {
@@ -1154,6 +1182,9 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
   }, [selectedModel, setSelectedModel]);
 
   const handleNewChat = useCallback(() => {
+    // Abort first so a late completion can't resurrect into the fresh chat.
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     setMessages([]);
   }, [setMessages]);
 
@@ -1538,7 +1569,15 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
     }
 
     const hasAudioAttachment = Boolean(nextAudioAttachment);
-    const normalizedInput = finalInput.trim();
+    let normalizedInput = finalInput.trim();
+    if (normalizedInput.length > MAX_INPUT_CHARS) {
+      normalizedInput = normalizedInput.slice(0, MAX_INPUT_CHARS);
+      addToast({
+        type: 'info',
+        title: 'Message shortened',
+        message: `Kept the first ${MAX_INPUT_CHARS} characters so the request stays fast and within service limits.`,
+      });
+    }
     if ((!normalizedInput && !hasAudioAttachment) || isGenerating) return;
 
     const activeCreditMode: 'research' | 'mentor' = isResearchMode ? 'research' : 'mentor';
@@ -1633,7 +1672,20 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
 
     try {
       consumeDailyCredit(activeCreditMode);
-      const res = await modalResearchService.generateResponse(
+      // Streaming placeholder: tokens render as they arrive (fast perceived
+      // response) and the finished answer swaps into the same bubble.
+      const streamId = `stream-${Date.now()}`;
+      streamIdRef.current = streamId;
+      streamedTextRef.current = '';
+      setMessages(prev => [...prev, {
+        id: streamId,
+        role: 'assistant',
+        content: '',
+        timestamp: new Date(),
+        isStreaming: true,
+        contextSummary,
+      }]);
+      const res = await modalResearchService.generateResponseWithMeta(
         normalizedInput || 'Analyze and respond to this attached voice recording.',
         requestContext.trades,
         requestContext.userProfile,
@@ -1643,28 +1695,39 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
         requestHistory,
         selectedModel,
         isPlanMode,
-        undefined,
+        (partial) => {
+          streamedTextRef.current = partial;
+          setMessages(prev => prev.map(m => m.id === streamId ? { ...m, content: partial } : m));
+        },
         abortControllerRef.current.signal
       );
-      processResponse(res, (Date.now() + 1).toString(), { contextSummary });
+      processResponse(res.text, (Date.now() + 1).toString(), {
+        replaceId: streamId,
+        contextSummary: { ...contextSummary, modelUsed: res.modelId, fellBack: res.fellBack },
+      });
     } catch (error: any) {
+      const streamId = streamIdRef.current;
+      const partial = streamedTextRef.current.trim();
       // Give the credit back — it was only spent on a successful answer.
       refundDailyCredit(activeCreditMode);
-      if (error?.message === "Generation aborted") return;
+      if (error?.message === "Generation aborted") {
+        // Stopped by the user: keep what had already streamed (if anything)
+        // instead of leaving an empty bubble behind.
+        if (streamId && partial) {
+          processResponse(partial, (Date.now() + 1).toString(), { replaceId: streamId, contextSummary });
+        } else if (streamId) {
+          removeMessage(streamId);
+        }
+        return;
+      }
+      if (streamId) {
+        removeMessage(streamId);
+      }
       console.error("AI Error:", error);
-      const errorMessage = error?.message?.includes('NETWORK_UNREACHABLE')
-        ? 'Could not reach the AI service. Check your internet connection and try again. (Your message was not sent and no credit was used.)'
-        : error?.message?.includes('API_KEY')
-        ? 'AI not configured. Please add the NVIDIA API key to the service.'
-        : error?.message?.includes('timeout') || error?.message?.includes('504')
-        ? `The AI service took too long to respond (over ${isResearchMode ? '90' : '120'}s). Your credit was refunded — try again or use a shorter prompt.`
-        : error?.message?.includes('quota')
-        ? 'API quota exceeded. Please try again later.'
-        : error?.message?.includes('rate')
-        ? 'Rate limit hit. Please wait a moment.'
-        : 'Failed to generate response. Please try again.';
-      addToast({ type: 'error', title: 'AI Error', message: errorMessage });
+      addToast({ type: 'error', title: 'AI Error', message: describeAiError(error) });
     } finally {
+      streamIdRef.current = null;
+      streamedTextRef.current = '';
       setIsGenerating(false);
       abortControllerRef.current = null;
       isProcessingRef.current = false;
@@ -1817,9 +1880,10 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
       scalingSnapshot?: Message['scalingSnapshot'];
       strategyProfile?: Message['strategyProfile'];
       contextSummary?: AssistantContextSummary;
+      replaceId?: string;
     } = {}
   ) => {
-    const { isDeepAnalysis = false, kind = isDeepAnalysis ? 'analysis' : 'chat', psychologySnapshot, scalingSnapshot, strategyProfile, contextSummary } = options;
+    const { isDeepAnalysis = false, kind = isDeepAnalysis ? 'analysis' : 'chat', psychologySnapshot, scalingSnapshot, strategyProfile, contextSummary, replaceId } = options;
     let cleanContent = cleanAssistantResponse(fullResponse).replace(/\n\n\n+/g, '\n\n').trim();
     if (!cleanContent) {
       cleanContent = 'I couldn\'t prepare a safe final response. Please try again.';
@@ -1834,9 +1898,18 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
       cleanContent = cleanContent.replace(/\[SECTION:([A-Z_]+)\]([\s\S]*?)(?=\[SECTION:[A-Z_]+\]|$)/g, '').trim();
     }
 
-    setMessages(prev => [...prev, { id: messageId, role: 'assistant', content: cleanContent, timestamp: new Date(), sections, isDeepAnalysis, kind, psychologySnapshot, scalingSnapshot, strategyProfile, contextSummary }]);
+    const node: Message = { id: messageId, role: 'assistant', content: cleanContent, timestamp: new Date(), sections, isDeepAnalysis, kind, psychologySnapshot, scalingSnapshot, strategyProfile, contextSummary };
+    // Streaming flow swaps the live placeholder for the finished bubble so
+    // the message keeps its position and history stays coherent.
+    setMessages(prev => replaceId
+      ? prev.map(m => m.id === replaceId ? { ...node, id: replaceId } : m)
+      : [...prev, node]);
     playEarcon(kind === 'chat' ? 'thinking-done' : 'task-complete');
   };
+
+  const removeMessage = useCallback((id: string) => {
+    setMessages(prev => prev.filter(m => m.id !== id));
+  }, [setMessages]);
 
   const handleFeatureRequest = async (mode: 'psychology' | 'scaling', userRequest: string) => {
     if (isGenerating) return;
@@ -1845,6 +1918,17 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
         type: 'info',
         title: 'Mentor Only',
         message: 'Switch to Mentor mode for psychology and scaling analysis based on your private trading data.',
+      });
+      return;
+    }
+
+    // Check credits BEFORE mutating anything so a rejection leaves no ghost
+    // user message and no stuck generation spinner.
+    if (dailyCredits.mentorRemaining <= 0) {
+      addToast({
+        type: 'error',
+        title: 'Daily credits used up',
+        message: 'You have used all mentor credits for today. Try again tomorrow.',
       });
       return;
     }
@@ -1898,20 +1982,11 @@ FORMAT REQUIREMENTS
 - SCALING_ROADMAP must be plain Markdown bullets grouped by phase.
 - CAPITAL_RULES and TARGETS must be concise plain Markdown bullets.
 
-User request: ${userRequest}`;
-
-    if (dailyCredits.mentorRemaining <= 0) {
-      addToast({
-        type: 'error',
-        title: 'Daily credits used up',
-        message: 'You have used all mentor credits for today. Try again tomorrow.',
-      });
-      return;
-    }
+ User request: ${userRequest}`;
 
     try {
       consumeDailyCredit('mentor');
-      const res = await modalResearchService.generateResponse(
+      const res = await modalResearchService.generateResponseWithMeta(
         prompt,
         trades,
         userProfile,
@@ -1924,7 +1999,13 @@ User request: ${userRequest}`;
         undefined,
         abortControllerRef.current.signal
       );
-      processResponse(res, (Date.now() + 1).toString(), { isDeepAnalysis: true, kind: mode, psychologySnapshot, scalingSnapshot, contextSummary });
+      processResponse(res.text, (Date.now() + 1).toString(), {
+        isDeepAnalysis: true,
+        kind: mode,
+        psychologySnapshot,
+        scalingSnapshot,
+        contextSummary: { ...contextSummary, modelUsed: res.modelId, fellBack: res.fellBack },
+      });
     } catch (error: any) {
       // Refund the credit — it is only spent on a successful answer.
       refundDailyCredit('mentor');
@@ -1932,9 +2013,7 @@ User request: ${userRequest}`;
       addToast({
         type: 'error',
         title: `${mode === 'psychology' ? 'Psychology' : 'Scaling'} Error`,
-        message: error?.message?.includes('timeout') || error?.message?.includes('504')
-          ? 'The AI service took too long to respond (over 120s). Your credit was refunded — try again with a shorter prompt.'
-          : `Failed to generate ${mode} plan. Please try again.`,
+        message: describeAiError(error),
       });
     } finally {
       setIsGenerating(false);
@@ -2078,7 +2157,7 @@ ${strategyProfile.whyITrade}`;
 
     try {
       consumeDailyCredit('mentor');
-      const res = await modalResearchService.generateResponse(
+      const res = await modalResearchService.generateResponseWithMeta(
         prompt,
         trades,
         userProfile,
@@ -2091,7 +2170,12 @@ ${strategyProfile.whyITrade}`;
         undefined,
         abortControllerRef.current.signal
       );
-      processResponse(res, Date.now().toString(), { isDeepAnalysis: true, kind: 'trading-plan', strategyProfile, contextSummary });
+      processResponse(res.text, Date.now().toString(), {
+        isDeepAnalysis: true,
+        kind: 'trading-plan',
+        strategyProfile,
+        contextSummary: { ...contextSummary, modelUsed: res.modelId, fellBack: res.fellBack },
+      });
     } catch (error: any) {
       // Refund the credit — it is only spent on a successful answer.
       refundDailyCredit('mentor');
@@ -2100,9 +2184,7 @@ ${strategyProfile.whyITrade}`;
       addToast({
         type: 'error',
         title: 'Plan Error',
-        message: error?.message?.includes('timeout') || error?.message?.includes('504')
-          ? 'The AI service took too long to respond (over 120s). Your credit was refunded — try again with a shorter prompt.'
-          : 'Failed to architect trading plan.',
+        message: describeAiError(error),
       });
     } finally {
       setIsGenerating(false);
@@ -2410,9 +2492,9 @@ ${strategyProfile.whyITrade}`;
             <Plus size={18} />
           </button>
           <button
-            onClick={() => onOpenSettings?.()}
+            onClick={() => setShowModelDrawer(true)}
             className={`p-2 rounded-lg transition-colors ${isDarkMode ? 'hover:bg-black text-zinc-300' : 'hover:bg-slate-100 text-slate-700'}`}
-            title="Settings"
+            title="Model Settings"
           >
             <Settings size={18} />
           </button>
@@ -3293,6 +3375,46 @@ ${strategyProfile.whyITrade}`;
       </div>
       )}
 
+      {/* Model Settings Bottom Drawer */}
+      <AnimatePresence>
+        {showModelDrawer && (
+          <>
+            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setShowModelDrawer(false)} className="fixed inset-0 bg-black/50 z-[60]" />
+            <motion.div initial={{ y: '100%' }} animate={{ y: 0 }} exit={{ y: '100%' }} transition={{ type: 'spring', damping: 28, stiffness: 320 }} className={`fixed bottom-0 left-0 right-0 z-[61] rounded-t-[24px] max-h-[75vh] overflow-hidden flex flex-col ${isDarkMode ? 'bg-zinc-900 border border-zinc-800' : 'bg-white border border-slate-200'}`}>
+              <div className="flex justify-center pt-3 pb-2"><div className={`w-10 h-1 rounded-full ${isDarkMode ? 'bg-zinc-700' : 'bg-slate-200'}`} /></div>
+              <div className="px-5 pb-3 flex items-center justify-between">
+                <h3 className={`text-[15px] font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>Model</h3>
+                <button onClick={() => setShowModelDrawer(false)} className={`w-8 h-8 rounded-full grid place-items-center ${isDarkMode ? 'bg-zinc-800 text-zinc-400' : 'bg-slate-100 text-slate-500'}`}><X size={14} /></button>
+              </div>
+              <p className={`px-5 pb-3 text-xs ${isDarkMode ? 'text-zinc-500' : 'text-slate-500'}`}>Switch any time. Applies to next message.</p>
+              <div className="px-3 pb-6 overflow-y-auto space-y-2">
+                {[
+                  { id: 'nvidia/nemotron-3-super-120b-a12b', label: 'Nemotron 3.5 Super', desc: 'Balanced reasoning & speed', badge: 'FAST', provider: 'NVIDIA' },
+                  { id: 'nvidia/nemotron-3-ultra-550b-a55b', label: 'Nemotron 3.5 Ultra', desc: 'Strongest reasoning', badge: 'POWERFUL', provider: 'NVIDIA' },
+                  { id: 'z-ai/glm-5.3-flash', label: 'GLM 5.3 Flash', desc: 'Ultra-fast responses', badge: 'FLASH', provider: 'Z-AI' },
+                  { id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', label: 'Nemotron 3 Nano 30B', desc: 'Fastest reasoning 30B', badge: 'FAST', provider: 'NVIDIA' },
+                  { id: 'meta/llama-3.2-11b-vision-instruct', label: 'Llama 3.2 11B Vision', desc: 'Vision + fast text', badge: 'LIGHTNING', provider: 'Meta' },
+                  { id: 'muse-spark-1.2-contributor-free', label: 'Muse Spark 1.2 Free', desc: 'Free - Meta • default', badge: 'FREE', provider: 'Zen / Meta' },
+                  { id: 'big-pickle', label: 'Big Pickle', desc: 'Free - stealth model', badge: 'FREE', provider: 'Zen' },
+                  { id: 'mimo-v2.5-free', label: 'MiMo V2.5 Free', desc: 'Free - Xiaomi', badge: 'FREE', provider: 'Zen / Xiaomi' },
+                  { id: 'ling-3.0-flash-fin-free', label: 'Ling 3.0 Flash Fin Free', desc: 'Free - finance', badge: 'FREE', provider: 'Zen' },
+                  { id: 'nemotron-3-ultra-free', label: 'Nemotron 3 Ultra Free', desc: 'Free - NVIDIA', badge: 'FREE', provider: 'Zen / NVIDIA' },
+                  { id: 'nemotron-3.5-lightning-free', label: 'Nemotron 3.5 Lightning Free', desc: 'Free - NVIDIA', badge: 'FREE', provider: 'Zen / NVIDIA' },
+                  { id: 'muse-spark-1.3-contributor-free', label: 'Muse Spark 1.3 Free', desc: 'Free - Meta', badge: 'FREE', provider: 'Zen / Meta' },
+                ].map(m => {
+                  const active = selectedChatModelId === m.id;
+                  return (
+                    <button key={m.id} onClick={() => { setSelectedChatModelId(m.id); setShowModelDrawer(false); addToast(`Model: ${m.label}`); }} className={`w-full text-left px-4 py-3.5 rounded-2xl border flex items-center justify-between transition-all ${active ? (isDarkMode ? 'bg-white text-black border-white' : 'bg-slate-900 text-white border-slate-900') : (isDarkMode ? 'bg-zinc-800 border-zinc-700 text-white' : 'bg-slate-50 border-slate-200 text-slate-900')}`}>
+                      <div className="min-w-0 flex-1"><div className="text-[14px] font-semibold flex items-center gap-2 flex-wrap">{m.label} <span className={`text-[9px] px-1.5 py-0.5 rounded font-bold tracking-widest ${active ? 'bg-white/20' : isDarkMode ? 'bg-zinc-700 text-zinc-300' : 'bg-slate-200 text-slate-600'}`}>{m.badge}</span><span className={`text-[9px] px-1.5 py-0.5 rounded-full font-medium tracking-wide ${active ? 'bg-black/10 text-black/60' : isDarkMode ? 'bg-zinc-700/60 text-zinc-400' : 'bg-slate-100 text-slate-500'}`}>{(m as any).provider}</span></div><div className={`text-xs mt-0.5 ${active ? 'opacity-70' : isDarkMode ? 'text-zinc-400' : 'text-slate-500'}`}>{m.desc}</div><div className={`text-[10px] mt-1 font-mono truncate ${active ? 'opacity-50' : 'opacity-40'}`}>{m.id}</div></div>
+                      {active && <Check size={18} className="shrink-0 ml-3" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </motion.div>
+          </>
+        )}
+      </AnimatePresence>
       </div>
   );
 };
