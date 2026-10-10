@@ -155,18 +155,10 @@ const AppContent: React.FC = () => {
     }
   }, []);
 
-  // Web OAuth return (/auth/callback or ?code= in URL).
+  // Web OAuth return (?code= in URL for cTrader).
   useEffect(() => {
     if (window.location.pathname === '/auth/callback') {
-      const searchParams = new URLSearchParams(window.location.search);
-      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-      const code = searchParams.get('code') || hashParams.get('code');
-      const err = searchParams.get('error_description') || searchParams.get('error') || hashParams.get('error_description') || hashParams.get('error');
-
-      // Clear URL synchronously
       window.history.replaceState({}, '', '/');
-
-      void handleGoogleOAuthReturn(code, err);
       return;
     }
 
@@ -181,81 +173,7 @@ const AppContent: React.FC = () => {
     const state = params.get('state');
     window.history.replaceState({}, '', window.location.pathname);
     void handleOAuthCode(code, state);
-  }, [handleOAuthCode, handleGoogleOAuthReturn]);
-
-  // Google OAuth return (site.jfxjournal.app://auth-callback?code=...).
-  // Completes the PKCE code exchange, closes the Custom Tab and signs in.
-  const handleGoogleOAuthReturn = React.useCallback(async (code: string | null, oauthError: string | null) => {
-    // Close the Custom Tab opened for Google sign-in first.
-    const closeBrowser = () => {
-      void import('@capacitor/browser').then(({ Browser }) => Browser.close().catch(() => {})).catch(() => {});
-    };
-    if (oauthError) {
-      addToast({
-        type: 'error',
-        title: 'Google Sign-In Failed',
-        message: oauthError,
-        duration: 7000,
-      });
-      closeBrowser();
-      return;
-    }
-    if (!code) {
-      // Check if session already exists before declaring cancel
-      try {
-        const { supabase } = await import('./lib/supabase');
-        const { data: { session } } = await supabase.auth.getSession();
-        if (session?.user) {
-          setUserId(session.user.id);
-          setUserEmail(session.user.email || '');
-          await loadUserData(session.user.id);
-          setIsAuthenticated(true);
-          posthog.identify(session.user.id, { email: session.user.email || '' });
-          closeBrowser();
-          return;
-        }
-      } catch { /* ignore */ }
-
-      addToast({
-        type: 'info',
-        title: 'Sign-In Cancelled',
-        message: 'Google sign-in was cancelled. Try again when ready.',
-        duration: 5000,
-      });
-      closeBrowser();
-      return;
-    }
-    try {
-      const { supabase } = await import('./lib/supabase');
-      // If a session already exists, proceed directly
-      const { data: { session: existingSession } } = await supabase.auth.getSession();
-      if (!existingSession?.user) {
-        const { error } = await supabase.auth.exchangeCodeForSession(code);
-        if (error) {
-          // Check if session landed despite exchange error
-          const { data: { session: retrySession } } = await supabase.auth.getSession();
-          if (!retrySession?.user) throw error;
-        }
-      }
-      const { data: { user } } = await supabase.auth.getUser();
-      if (user) {
-        setUserId(user.id);
-        setUserEmail(user.email || '');
-        await loadUserData(user.id);
-        setIsAuthenticated(true);
-        posthog.identify(user.id, { email: user.email || '' });
-      }
-    } catch (e: any) {
-      addToast({
-        type: 'error',
-        title: 'Google Sign-In Failed',
-        message: e?.message || 'Could not complete sign-in. Please try again.',
-        duration: 7000,
-      });
-    } finally {
-      closeBrowser();
-    }
-  }, [addToast, loadUserData, setIsAuthenticated, setUserEmail, setUserId]);
+  }, [handleOAuthCode]);
 
   // Native deep-link OAuth return (jfxjournal://ctrader-callback?code=...).
   // Fired when the system browser bounces back into the installed app.
@@ -267,17 +185,6 @@ const AppContent: React.FC = () => {
         listener = await CapApp.addListener('appUrlOpen', (data: { url: string }) => {
           try {
             const url = data?.url || '';
-            // Google sign-in return — handled separately from cTrader.
-            if (url.includes('auth-callback')) {
-              const queryString = url.includes('?') ? url.split('?').slice(1).join('?') : '';
-              const hashString = url.includes('#') ? url.split('#').slice(1).join('#') : '';
-              const searchParams = new URLSearchParams(queryString);
-              const hashParams = new URLSearchParams(hashString);
-              const code = searchParams.get('code') || hashParams.get('code');
-              const err = searchParams.get('error_description') || searchParams.get('error') || hashParams.get('error_description') || hashParams.get('error');
-              void handleGoogleOAuthReturn(code, err);
-              return;
-            }
             const query = url.includes('?') ? url.split('?').slice(1).join('?') : '';
             const deepCode = new URLSearchParams(query).get('code');
             const deepState = new URLSearchParams(query).get('state');
@@ -289,7 +196,7 @@ const AppContent: React.FC = () => {
       } catch { /* @capacitor/app unavailable on web */ }
     })();
     return () => { try { listener?.remove(); } catch { /* ignore */ } };
-  }, [handleOAuthCode, handleGoogleOAuthReturn]);
+  }, [handleOAuthCode]);
 
   // Goals for the AI mentor's full-context bundle. Fetched once per user;
   // mentor-only (Research mode never receives private data).

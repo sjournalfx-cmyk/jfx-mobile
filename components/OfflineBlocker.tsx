@@ -35,8 +35,8 @@ export async function testInternetConnectivity(): Promise<boolean> {
       return !!res;
     }
   } catch {
-    // If the ping fails, fall back to navigator.onLine or false
-    return false;
+    // If the ping fails (e.g. CORS or DNS delay), default to navigator.onLine rather than falsely locking user out
+    return typeof navigator !== 'undefined' ? navigator.onLine : true;
   }
 }
 
