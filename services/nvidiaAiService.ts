@@ -1,5 +1,6 @@
-import { Trade, UserProfile, DailyBias } from "../types";
+import { Trade, UserProfile, DailyBias, Note, Goal } from "../types";
 import { calculateStats } from "../lib/statsUtils";
+import { overallComplianceRate, topViolation, costOfViolations } from "../lib/disciplineChecklist";
 import { cleanAssistantResponse, isInsideThinkingBlock } from "../lib/thinkingCleaner";
 import { apiUrl, isNative } from "../lib/capacitor";
 
@@ -85,6 +86,23 @@ export type AiAttemptOptions = {
   timeoutMs?: number;
   firstTokenTimeoutMs?: number;
   retryDelayMs?: number;
+  /** Extra private context for Mentor mode (ignored by Research mode). */
+  extraContext?: MentorExtraContextInput;
+};
+
+/** Raw extra inputs the UI may pass for Mentor mode. Everything is optional;
+ *  whatever is present gets summarized into the mentor system prompt. */
+export type MentorExtraContextInput = {
+  notes?: Note[];
+  goals?: Goal[];
+  openPositions?: Array<{
+    symbol: string;
+    side: string;
+    volume: number;
+    openPrice: number;
+    currentPrice: number;
+    profit: number;
+  }>;
 };
 
 export const classifyAiError = (error: any): AiErrorCode => {
@@ -249,11 +267,132 @@ const buildCompactAnalyticsSnapshot = (analyticsSnapshot: any = null) => {
   };
 };
 
+const stripHtmlText = (html?: string | null): string => {
+  if (!html) return "";
+  return html.replace(/<[^>]*>?/gm, " ").replace(/\s+/g, " ").trim();
+};
+
+const CHECKLIST_TEMPLATES_KEY = "jfx_checklist_templates";
+const ACTIVE_CHECKLIST_TEMPLATE_KEY = "jfx_active_checklist_template";
+
+/** Read the trader's active rules checklist (pre-entry / in-trade / post-trade
+ *  rules). Local-only read; returns null when no template exists. */
+const readActiveChecklistTemplate = ():
+  | { name: string; items: { text: string; phase: string }[] }
+  | null => {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(CHECKLIST_TEMPLATES_KEY);
+    if (!raw) return null;
+    const templates = JSON.parse(raw);
+    if (!Array.isArray(templates) || templates.length === 0) return null;
+    const activeId = window.localStorage.getItem(ACTIVE_CHECKLIST_TEMPLATE_KEY);
+    const active =
+      templates.find((t: any) => t && t.id === activeId) ??
+      templates.find((t: any) => t && t.isActive) ??
+      templates[0];
+    if (!active || !Array.isArray(active.items)) return null;
+    const items = active.items
+      .filter((item: any) => item && item.text)
+      .map((item: any) => ({
+        text: truncateText(String(item.text), 120),
+        phase: String(item.phase || "pre-entry"),
+      }));
+    if (items.length === 0) return null;
+    return { name: String(active.name || "Trading Checklist"), items };
+  } catch {
+    return null;
+  }
+};
+
+const summarizeNote = (note: Note) => {
+  const listText = (note.listItems ?? [])
+    .map((item) => item?.text)
+    .filter(Boolean)
+    .join("; ");
+  const tableText = (note.tableData?.rows ?? [])
+    .flatMap((row) => row.map((cell) => cell?.text))
+    .filter(Boolean)
+    .join(" | ");
+  const content =
+    stripHtmlText(note.content) || listText || tableText || "";
+  return {
+    title: truncateText(note.title || "Untitled", 80),
+    content: truncateText(content, 400) || null,
+    tags: (note.tags ?? []).slice(0, 6),
+    date: note.date || null,
+    pinned: Boolean(note.isPinned),
+  };
+};
+
+const summarizeGoal = (goal: Goal) => {
+  const achievedMilestones = (goal.milestones ?? []).filter((m) => m?.isAchieved).length;
+  const totalMilestones = (goal.milestones ?? []).length;
+  return {
+    title: truncateText(goal.title || "Untitled goal", 100),
+    type: goal.type || null,
+    status: goal.status || null,
+    target: goal.targetValue ?? null,
+    progress:
+      goal.manualProgress ?? (totalMilestones > 0 ? `${achievedMilestones}/${totalMilestones} milestones` : null),
+    endDate: goal.endDate || null,
+    description: truncateText(stripHtmlText(goal.description), 200) || null,
+  };
+};
+
+/** Summarize rules, compliance, notebook, goals and live positions for the
+ *  mentor system prompt. Sizes are capped so the bundle stays ~10-30KB. */
+const buildMentorExtraContext = (
+  trades: Trade[],
+  extra?: MentorExtraContextInput
+) => {
+  const template = readActiveChecklistTemplate();
+  const allNotes = Array.isArray(extra?.notes)
+    ? extra.notes.filter((n) => n && !n.isTrashed && !n.isArchived)
+    : [];
+  const orderedNotes = [
+    ...allNotes.filter((n) => n.isPinned),
+    ...allNotes.filter((n) => !n.isPinned),
+  ].slice(0, 8);
+  const allGoals = Array.isArray(extra?.goals) ? extra.goals : [];
+  const orderedGoals = [
+    ...allGoals.filter((g) => g && g.status === "active"),
+    ...allGoals.filter((g) => g && g.status !== "active"),
+  ].slice(0, 6);
+  const positions = Array.isArray(extra?.openPositions)
+    ? extra.openPositions.slice(0, 10)
+    : [];
+
+  return {
+    rules: template
+      ? { activeChecklist: template.name, items: template.items }
+      : null,
+    compliance: {
+      overallComplianceRate: overallComplianceRate(trades),
+      topViolation: topViolation(trades),
+      costOfViolations: costOfViolations(trades)
+        .slice(0, 5)
+        .map((v) => ({
+          tag: v.tag,
+          count: v.count,
+          wins: v.wins,
+          winRate: v.winRate,
+          totalPnl: v.totalPnl,
+          avgPnl: v.avgPnl,
+        })),
+    },
+    notebook: orderedNotes.map(summarizeNote),
+    goals: orderedGoals.map(summarizeGoal),
+    liveAccount: positions.length > 0 ? { openPositions: positions } : null,
+  };
+};
+
 const buildMentorDataSummary = (
   trades: Trade[],
   userProfile: UserProfile | null,
   dailyBias: DailyBias[] = [],
-  analyticsSnapshot: any = null
+  analyticsSnapshot: any = null,
+  extra?: MentorExtraContextInput
 ) => {
   const sortedTrades = [...trades].sort((a, b) => {
     const dateTimeA = new Date(`${a.date}T${a.time || "00:00"}`);
@@ -319,17 +458,36 @@ const buildMentorDataSummary = (
       emotionPnl: emotionData,
       dailyBias: dailyBias.slice(-5),
     },
-    recentTrades: sortedTrades.slice(0, 8).map((trade) => ({
+    recentTrades: sortedTrades.slice(0, 15).map((trade) => ({
       id: trade.ticketId || trade.id.slice(0, 8),
       date: trade.date,
       pair: trade.pair,
       direction: trade.direction,
+      entry: trade.entryPrice ?? null,
+      exit: trade.exitPrice ?? null,
+      stopLoss: trade.stopLoss ?? null,
+      takeProfit: trade.takeProfit ?? null,
+      lots: trade.lots ?? null,
+      rr: trade.rr ?? null,
       pnl: Number(trade.pnl.toFixed(2)),
       result: trade.result,
+      session: trade.session || null,
+      setup: trade.setupName || null,
+      rating: trade.rating ?? null,
+      tags: (trade.tags ?? []).slice(0, 6),
+      emotions: (trade.emotions ?? []).slice(0, 6),
       emotion: trade.mindset || "Neutral",
       mistake: trade.tradingMistake || "",
       adherence: trade.planAdherence || "No Plan",
+      adherenceRate: trade.adherenceRate ?? null,
+      grade: trade.executionGrade ?? null,
+      violations: (trade.behaviorTags ?? []).slice(0, 6),
+      entryNotes: truncateText(stripHtmlText(trade.notes), 500) || null,
+      exitNotes: truncateText(stripHtmlText(trade.exitComment), 300) || null,
+      hasVoiceNote: Boolean(trade.voiceNote),
+      hasScreenshots: Boolean(trade.beforeScreenshot || trade.afterScreenshot),
     })),
+    extraContext: buildMentorExtraContext(trades, extra),
     analytics: buildCompactAnalyticsSnapshot(analyticsSnapshot),
   };
 };
@@ -417,6 +575,17 @@ CORE RULES
 - Do not invent trades, numbers, or account settings.
 - Never include internal reasoning or chain-of-thought.
 
+GROUNDING (use the full context below — rules, compliance, notebook, goals, trade notes)
+- The context includes the trader's own rules checklist, per-trade compliance
+  (adherence %, execution grades, violation tags), notebook entries, active
+  goals, live open positions, and entry/exit notes on recent trades.
+- When coaching, cite specifics: trade dates and pairs, the trader's own words
+  from entry/exit notes, which rule was broken and what it cost in P&L.
+- Connect patterns across sources (e.g. a notebook entry about impatience plus
+  FOMO violations on losing trades means more than either alone).
+- If asked about something not present in the context, say it is unavailable
+  rather than inventing it.
+
 RESPONSE MODES
 - If this is a deep analysis request (${isSpecialAnalysis}), use exact section tags when the prompt asks for them.
 - If strategy plan mode is ${isPlanMode}, favor structure, rules, and checklists over narrative.
@@ -449,6 +618,7 @@ export const buildAiRequestPayload = ({
   history = [],
   modelType = "deepseek",
   isPlanMode = false,
+  extraContext,
 }: {
   query: string;
   trades: Trade[];
@@ -459,6 +629,8 @@ export const buildAiRequestPayload = ({
   history?: HistoryMessage[];
   modelType?: ModalModelType;
   isPlanMode?: boolean;
+  /** Extra Mentor-mode context (notes, goals, positions). Ignored in Research. */
+  extraContext?: MentorExtraContextInput;
 }) => {
   const modelConfig = MODAL_MODELS[modelType];
   const assistantMode = modelConfig.assistantMode;
@@ -484,7 +656,7 @@ export const buildAiRequestPayload = ({
   if (assistantMode === "research") {
     messages.push({ role: "system", content: buildResearchSystemPrompt() });
   } else {
-    const mentorDataSummary = buildMentorDataSummary(trades, userProfile, dailyBias, analyticsSnapshot);
+    const mentorDataSummary = buildMentorDataSummary(trades, userProfile, dailyBias, analyticsSnapshot, extraContext);
     messages.push({
       role: "system",
       content: buildMentorSystemPrompt(query, userProfile, mentorDataSummary, isPlanMode, isSpecialAnalysis),
@@ -913,6 +1085,7 @@ export const modalResearchService = {
         history,
         modelType,
         isPlanMode,
+        extraContext: opts.extraContext,
       });
 
       const streaming = typeof onStream === "function";

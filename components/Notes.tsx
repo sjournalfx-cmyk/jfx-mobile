@@ -100,7 +100,8 @@ const Notes: React.FC<NotesProps> = ({
     color: (n.color?.toUpperCase() as NoteColor) || NoteColor.DEFAULT,
     labels: n.tags || [],
     createdAt: new Date((n as any).created_at || n.date).getTime(),
-    updatedAt: new Date((n as any).updated_at || (n as any).created_at || n.date).getTime(),
+    updatedAt: new Date(n.updatedAt || (n as any).updated_at || (n as any).created_at || n.date).getTime(),
+    serverUpdatedAt: (n as any).updatedAt || (n as any).updated_at || undefined,
     isList: (n as any).isList || false,
     listItems: (n as any).listItems || [],
     image: (n as any).image,
@@ -168,6 +169,9 @@ const Notes: React.FC<NotesProps> = ({
       color: updatedNote.color.toLowerCase() as any,
       tags: updatedNote.labels,
       position: updatedNote.position,
+      // Preserve the server revision so the guarded update does not mistake
+      // this edit for a stale write.
+      updatedAt: updatedNote.serverUpdatedAt,
     };
 
     // Add extra fields
@@ -182,18 +186,19 @@ const Notes: React.FC<NotesProps> = ({
       await onUpdateNote(update);
     } catch (error) {
       console.error('Failed to update note', error);
-      pushToast('error', 'Update failed', 'Your changes could not be saved.');
+      pushToast('error', 'Update failed', error instanceof Error ? error.message : 'Your changes could not be saved.');
+      throw error;
     }
   };
 
   const handlePinNote = (e: React.MouseEvent, note: KeepNote) => {
     e.stopPropagation();
-    void handleUpdateKeepNote({ ...note, isPinned: !note.isPinned });
+    void handleUpdateKeepNote({ ...note, isPinned: !note.isPinned }).catch(() => undefined);
   };
 
   const handleArchiveNote = (e: React.MouseEvent, note: KeepNote) => {
     e.stopPropagation();
-    void handleUpdateKeepNote({ ...note, isArchived: !note.isArchived });
+    void handleUpdateKeepNote({ ...note, isArchived: !note.isArchived }).catch(() => undefined);
   };
 
   const trashNote = async (note: KeepNote) => {
@@ -202,7 +207,7 @@ const Notes: React.FC<NotesProps> = ({
       return;
     }
     try {
-      await onUpdateNote({ ...note, isTrashed: true } as any);
+      await handleUpdateKeepNote({ ...note, isTrashed: true });
       if (selectedNoteId === note.id) setSelectedNoteId(null);
       pushToast('success', 'Note deleted', `"${note.title || 'Untitled'}" moved to trash.`, {
         label: 'Undo',
@@ -210,7 +215,7 @@ const Notes: React.FC<NotesProps> = ({
       });
     } catch (error) {
       console.error('Failed to delete note', error);
-      pushToast('error', 'Delete failed', 'An error occurred while deleting the note.');
+      pushToast('error', 'Delete failed', error instanceof Error ? error.message : 'An error occurred while deleting the note.');
     }
   };
 
@@ -220,11 +225,11 @@ const Notes: React.FC<NotesProps> = ({
       return;
     }
     try {
-      await onUpdateNote({ ...note, isTrashed: false } as any);
+      await handleUpdateKeepNote({ ...note, isTrashed: false });
       pushToast('success', 'Note restored', `"${note.title || 'Untitled'}" is back in your library.`);
     } catch (error) {
       console.error('Failed to restore note', error);
-      pushToast('error', 'Restore failed', 'The note could not be restored.');
+      pushToast('error', 'Restore failed', error instanceof Error ? error.message : 'The note could not be restored.');
     }
   };
 

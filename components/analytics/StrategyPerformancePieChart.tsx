@@ -15,9 +15,6 @@ import {
 } from "../ui/Card"
 import {
   ChartContainer,
-  ChartStyle,
-  ChartTooltip,
-  ChartTooltipContent,
   type ChartConfig,
 } from "../ui/chart"
 import { Select } from "../Select"
@@ -150,45 +147,6 @@ export function StrategyPerformancePieChart({ trades = [], isDarkMode, currencyS
     [activeIndex]
   )
 
-  const totalPnl = React.useMemo(() => 
-    strategyData.reduce((acc, curr) => acc + curr.pnl, 0), 
-  [strategyData]);
-
-  const CustomTooltip = ({ active, payload }: any) => {
-    if (active && payload && payload.length) {
-      const data = payload[0].payload;
-      const pnlPercentage = totalPnl > 0 ? (data.pnl / totalPnl) * 100 : 0;
-      
-      return (
-        <div className={`p-2.5 rounded-xl border shadow-xl backdrop-blur-md min-w-[120px] max-w-[160px] ${isDarkMode ? 'bg-zinc-950/95 border-zinc-800/90 text-zinc-100' : 'bg-white/95 border-slate-200 text-slate-900'}`}>
-          <div className="flex items-center gap-1.5 mb-1.5 pb-1 border-b border-zinc-500/15">
-            <div className="h-2 w-2 rounded-full shrink-0" style={{ backgroundColor: data.fill }} />
-            <span className="font-bold text-xs uppercase tracking-tight truncate">{data.strategy}</span>
-          </div>
-          <div className="space-y-1">
-            <div className="flex items-center justify-between gap-3 text-[10px]">
-              <span className={`${isDarkMode ? 'text-zinc-400' : 'text-slate-500'} font-semibold uppercase tracking-wider`}>Trades</span>
-              <span className="font-bold">{data.trades}</span>
-            </div>
-            <div className="flex items-center justify-between gap-3 text-[10px]">
-              <span className={`${isDarkMode ? 'text-zinc-400' : 'text-slate-500'} font-semibold uppercase tracking-wider`}>Net P&L</span>
-              <span className={`font-bold ${data.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                {data.pnl >= 0 ? '+' : ''}{currencySymbol}{Math.round(data.pnl).toLocaleString()}
-              </span>
-            </div>
-            {totalPnl > 0 && data.pnl > 0 && (
-              <div className="flex items-center justify-between gap-3 text-[10px] pt-1 border-t border-zinc-500/15">
-                <span className={`${isDarkMode ? 'text-zinc-400' : 'text-slate-500'} font-semibold uppercase tracking-wider`}>Share</span>
-                <span className="font-bold text-indigo-400">{pnlPercentage.toFixed(1)}%</span>
-              </div>
-            )}
-          </div>
-        </div>
-      );
-    }
-    return null;
-  };
-
   if (strategyData.length === 0) {
     return (
       <Card className="flex h-[320px] flex-col items-center justify-center !bg-[#0a0a0a] !border-0 text-white" isDarkMode={isDarkMode}>
@@ -224,14 +182,9 @@ export function StrategyPerformancePieChart({ trades = [], isDarkMode, currencyS
       <CardContent className="flex flex-1 justify-center pb-0">
         <ChartContainer
           config={chartConfig}
-          className="mx-auto aspect-square w-full max-w-[230px]"
+          className="mx-auto aspect-square w-full max-w-[230px] scale-[0.75]"
         >
           <PieChart>
-            <ChartTooltip
-              cursor={false}
-              wrapperStyle={{ pointerEvents: 'none', zIndex: 50 }}
-              content={<CustomTooltip />}
-            />
             <Pie
               data={strategyData}
               dataKey="trades"
@@ -241,6 +194,7 @@ export function StrategyPerformancePieChart({ trades = [], isDarkMode, currencyS
               stroke={isDarkMode ? "#000000" : "#e2e8f0"}
               shape={renderPieShape}
               onClick={(_, index) => setActiveStrategy(strategyData[index].strategy)}
+              onMouseEnter={(_, index) => setActiveStrategy(strategyData[index].strategy)}
               isAnimationActive={false}
               className="cursor-pointer"
             >
@@ -249,26 +203,39 @@ export function StrategyPerformancePieChart({ trades = [], isDarkMode, currencyS
                   if (viewBox && "cx" in viewBox && "cy" in viewBox) {
                     const currentData = strategyData[activeIndex];
                     if (!currentData) return null;
+                    const cx = viewBox.cx;
+                    const cy = viewBox.cy || 0;
+                    const displayName = currentData.strategy.length > 10
+                      ? `${currentData.strategy.slice(0, 9)}…`
+                      : currentData.strategy;
                     return (
                       <text
-                        x={viewBox.cx}
-                        y={viewBox.cy}
+                        x={cx}
+                        y={cy}
                         textAnchor="middle"
                         dominantBaseline="middle"
                       >
                         <tspan
-                          x={viewBox.cx}
-                          y={viewBox.cy}
-                          className={`${isDarkMode ? 'fill-white' : 'fill-slate-900'} text-3xl font-bold`}
+                          x={cx}
+                          y={cy - 22}
+                          className={`${isDarkMode ? 'fill-slate-400' : 'fill-slate-500'} text-[10px] font-semibold uppercase tracking-wider`}
+                        >
+                          {displayName}
+                        </tspan>
+                        <tspan
+                          x={cx}
+                          y={cy + 4}
+                          className={`${isDarkMode ? 'fill-white' : 'fill-slate-900'} text-2xl font-bold`}
                         >
                           {currentData.trades.toLocaleString()}
                         </tspan>
                         <tspan
-                          x={viewBox.cx}
-                          y={(viewBox.cy || 0) + 24}
-                          className={`${isDarkMode ? 'fill-slate-500' : 'fill-slate-400'} text-xs uppercase tracking-wider`}
+                          x={cx}
+                          y={cy + 28}
+                          className={`${currentData.pnl >= 0 ? 'fill-emerald-500' : 'fill-rose-500'} text-[11px] font-bold`}
                         >
-                          Trades
+                          {currentData.pnl >= 0 ? '+' : '-'}
+                          {currencySymbol}{Math.abs(Math.round(currentData.pnl)).toLocaleString()}
                         </tspan>
                       </text>
                     )

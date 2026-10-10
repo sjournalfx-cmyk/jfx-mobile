@@ -2,7 +2,7 @@ import React from 'react';
 import { Menu, ChevronDown } from 'lucide-react';
 import { haptic } from '../../lib/haptics';
 
-export type HomeSubTab = 'dashboard' | 'analytics' | 'overview' | 'trades' | 'psychology' | 'session' | 'advanced' | 'comparison' | 'reports' | 'cash';
+export type HomeSubTab = 'dashboard' | 'analytics' | 'overview' | 'trades' | 'psychology' | 'compliance' | 'session' | 'comparison' | 'reports' | 'cash';
 interface MobileTopHeaderProps {
   isDarkMode?: boolean;
   activeMainTab: string;
@@ -72,8 +72,8 @@ export const MobileTopHeader: React.FC<MobileTopHeaderProps> = ({
             { id: 'overview' as const, label: 'Overview' },
             { id: 'trades' as const, label: 'Trade Analysis' },
             { id: 'psychology' as const, label: 'Psychology' },
+            { id: 'compliance' as const, label: 'Rules Compliance' },
             { id: 'session' as const, label: 'Session' },
-            { id: 'advanced' as const, label: 'Advanced' },
             { id: 'comparison' as const, label: 'Reports' },
             { id: 'reports' as const, label: 'Comparison' },
             { id: 'cash' as const, label: 'Transactions' },

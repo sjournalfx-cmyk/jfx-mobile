@@ -112,6 +112,16 @@ export const useAuth = () => {
   }, []);
 
   const handleLogout = async () => {
+    // Disconnect the broker first (while the session JWT is still valid) so
+    // a trading session cannot silently survive app sign-out via the
+    // httpOnly refresh cookie / server token row. Best-effort: sign-out
+    // itself must never fail because of this.
+    try {
+      const m = await import('../services/ctraderService');
+      await m.logout();
+    } catch {
+      /* broker already disconnected / offline */
+    }
     await authService.signOut();
     setIsAuthenticated(false);
     setUserProfile(null);

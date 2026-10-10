@@ -1,59 +1,24 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { applyCorsHeaders } from '../_lib/cors.js';
+import { requireUser } from '../_lib/auth.js';
+import { persistRotatedCtraderToken } from '../_lib/ctraderTokens.js';
+import { setCtraderRefreshLease } from '../_lib/ctraderTokenLock.js';
 
 const CTRADER_TOKEN_URL = 'https://openapi.ctrader.com/apps/token';
 const REFRESH_COOKIE = 'jfx_ctrader_refresh';
 
 function getCredentials() {
   return {
-    clientId: process.env.CTRADER_CLIENT_ID || process.env.VITE_CTRADER_CLIENT_ID || '',
-    clientSecret: process.env.CTRADER_CLIENT_SECRET || process.env.VITE_CTRADER_CLIENT_SECRET || '',
+    clientId: process.env.CTRADER_CLIENT_ID || '',
+    clientSecret: process.env.CTRADER_CLIENT_SECRET || '',
   };
 }
 
-async function updateStoredRefreshToken(
+async function getStoredRefreshTokenForUser(
+  supabaseUrl: string,
+  serviceKey: string,
   userId: string,
-  newRefreshToken: string,
-): Promise<void> {
-  const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
-  if (!supabaseUrl || !serviceKey || !userId || !newRefreshToken) return;
-
-  try {
-    await fetch(`${supabaseUrl}/rest/v1/user_ctrader_tokens?user_id=eq.${userId}`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        'apikey': serviceKey,
-        'Authorization': `Bearer ${serviceKey}`,
-      },
-      body: JSON.stringify({
-        refresh_token: newRefreshToken,
-        updated_at: new Date().toISOString(),
-      }),
-    });
-  } catch (err) {
-    console.error('[cTrader] Error updating stored refresh token:', err);
-  }
-}
-
-function decodeSubFromAuthHeader(authHeader: unknown): string | undefined {
-  try {
-    const raw = Array.isArray(authHeader) ? authHeader[0] : authHeader;
-    const jwt = String(raw || '').replace(/^Bearer\s+/i, '').trim();
-    const part = jwt.split('.')[1] || '';
-    const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
-    const payload = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
-    return typeof payload.sub === 'string' ? payload.sub : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-async function getStoredRefreshTokenForRequest(authHeader: unknown): Promise<string> {
-  const userId = decodeSubFromAuthHeader(authHeader);
-  const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+): Promise<string> {
   if (!userId || !supabaseUrl || !serviceKey) return '';
   try {
     const r = await fetch(
@@ -85,12 +50,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return;
   }
 
+  const auth = await requireUser(req.headers);
+  if (!auth.ok || !auth.userId) {
+    res.status(auth.status).json({ error: auth.error });
+    return;
+  }
+
+  const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+  if (!supabaseUrl || !serviceKey) {
+    res.status(503).json({ error: 'Database service is required to refresh cTrader securely' });
+    return;
+  }
+
   let refreshToken = (req.cookies?.[REFRESH_COOKIE] || '') as string;
   if (!refreshToken) {
     // Native-app fallback: the Capacitor WebView cannot persist third-party
     // httpOnly cookies, so resolve the server-stored refresh token for the
-    // authenticated Supabase user instead.
-    refreshToken = await getStoredRefreshTokenForRequest(req.headers['authorization']);
+    // verified Supabase user instead.
+    refreshToken = await getStoredRefreshTokenForUser(supabaseUrl, serviceKey, auth.userId);
     if (!refreshToken) {
       res.status(401).json({ error: 'Missing cTrader session' });
       return;
@@ -103,10 +81,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return;
   }
 
-  const authHeader = (req.headers['authorization'] || '') as string;
-  const supabaseJwt = authHeader.replace(/^Bearer\s+/i, '').trim();
-
+  let leaseAcquired = false;
   try {
+    leaseAcquired = await setCtraderRefreshLease(supabaseUrl, serviceKey, auth.userId, true);
+    if (!leaseAcquired) {
+      res.setHeader('Retry-After', '1');
+      res.status(503).json({ error: 'ctrader_refresh_in_progress' });
+      return;
+    }
+
     const body = new URLSearchParams({
       grant_type: 'refresh_token',
       refresh_token: refreshToken,
@@ -131,31 +114,68 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const tokens = await tokenRes.json();
 
-    if (tokens.refresh_token) {
-      res.setHeader('Set-Cookie', [
-        `${REFRESH_COOKIE}=${encodeURIComponent(String(tokens.refresh_token))}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=31536000`,
-      ]);
-
-      if (supabaseJwt) {
-        try {
-          const [, payloadB64] = supabaseJwt.split('.');
-          const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
-          const userId = payload.sub as string | undefined;
-          if (userId) {
-            void updateStoredRefreshToken(userId, String(tokens.refresh_token));
-          }
-        } catch {}
-      }
+    // cTrader answers HTTP 200 with an errorCode body on grant failures —
+    // surface it instead of returning empty tokens (which also silently
+    // burned the single-use refresh token with nothing persisted).
+    if (tokens.errorCode || tokens.error) {
+      console.error('cTrader refresh errorCode:', tokens.errorCode, tokens.description);
+      res.status(502).json({
+        error: tokens.description || tokens.error_description || tokens.errorCode || tokens.error || 'Token refresh failed',
+        errorCode: tokens.errorCode,
+      });
+      return;
     }
 
-    res.json({
-      access_token: tokens.access_token,
-      expires_in: tokens.expires_in,
-    });
+    // cTrader uses camelCase (accessToken/refreshToken/expiresIn); accept
+    // snake_case too so a successful mint is never mistaken for a failure.
+    const accessToken = tokens.accessToken || tokens.access_token;
+    const newRefreshToken = tokens.refreshToken || tokens.refresh_token;
+    if (!accessToken) {
+      res.status(502).json({ error: 'cTrader refresh returned no access token' });
+      return;
+    }
+
+    if (!newRefreshToken) {
+      res.status(502).json({ error: 'cTrader refresh returned no replacement refresh token' });
+      return;
+    }
+
+    try {
+      await persistRotatedCtraderToken({
+        supabaseUrl,
+        serviceKey,
+        userId: auth.userId,
+        newRefreshToken: String(newRefreshToken),
+        newAccessToken: String(accessToken),
+        accessTokenExpiresAt: new Date(Date.now() + (Number.isFinite(Number(tokens.expiresIn || tokens.expires_in)) ? Math.max(60, Number(tokens.expiresIn || tokens.expires_in)) : 300) * 1000).toISOString(),
+      });
+    } catch (error) {
+      console.error('[cTrader] Refresh: failed to persist token', error);
+      res.status(503).json({ error: 'Could not securely rotate the cTrader connection. Please reconnect.' });
+      return;
+    }
+
+    res.setHeader('Set-Cookie', [
+      `${REFRESH_COOKIE}=${encodeURIComponent(String(newRefreshToken))}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=31536000`,
+    ]);
+
+    // The long-lived refresh credential never leaves the server. Return only
+    // a short-lived access token (held in client memory, never persisted) so
+    // the mobile app can open direct broker WebSockets for live data and
+    // trading. Mobile adaptation: the web app uses {ok:true} alone because
+    // all its broker traffic goes through the server proxy.
+    const expiresIn = Number.isFinite(Number(tokens.expiresIn || tokens.expires_in))
+      ? Math.max(60, Number(tokens.expiresIn || tokens.expires_in))
+      : 300;
+    res.json({ ok: true, access_token: String(accessToken), expires_in: expiresIn });
   } catch (err) {
     console.error('cTrader refresh error:', err);
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Unexpected error during token refresh',
     });
+  } finally {
+    if (leaseAcquired) {
+      await setCtraderRefreshLease(supabaseUrl, serviceKey, auth.userId, false).catch(() => undefined);
+    }
   }
 }

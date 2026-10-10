@@ -1,7 +1,8 @@
 import React, { useMemo } from 'react';
-import { Trade, UserProfile, EASession } from '../../../types';
+import { Trade, UserProfile, EASession, Portfolio } from '../../../types';
 import { calculateStats } from '../../../lib/statsUtils';
 import { getCompletedTrades } from '../../../lib/analyticsUtils';
+import { resolveBridgeBackedBalance } from '../../../lib/bridgeBalance';
 import SessionClock from '../../SessionClock';
 import DailyQuote from '../../DailyQuote';
 import OpenPositions from '../../OpenPositions';
@@ -12,7 +13,19 @@ interface MobileDashboardViewProps {
   userProfile?: UserProfile;
   eaSession?: EASession | null;
   lastKnownBridgeBalance?: import('../../../lib/bridgeBalance').StoredBridgeBalance | number | null;
+  isBridgeOnline?: boolean;
+  isDemoMode?: boolean;
   isDarkMode?: boolean;
+  activePortfolio?: Portfolio | null;
+  defaultPortfolioId?: string | null;
+  // Pre-computed by App.tsx (single source of truth, already portfolio-scoped).
+  // When provided, the card uses these verbatim instead of deriving locally.
+  initialBalance?: number;
+  currentBalance?: number;
+  // When the card shows a live broker balance (cTrader / bridge) instead of
+  // journal math, the caption says so rather than a misleading PnL/ROI line.
+  liveBalanceSource?: 'bridge' | 'ctrader' | null;
+  isLiveBalance?: boolean;
 }
 
 export const MobileDashboardView: React.FC<MobileDashboardViewProps> = ({
@@ -20,6 +33,14 @@ export const MobileDashboardView: React.FC<MobileDashboardViewProps> = ({
   userProfile,
   eaSession,
   lastKnownBridgeBalance,
+  isBridgeOnline = false,
+  isDemoMode = false,
+  activePortfolio = null,
+  defaultPortfolioId = null,
+  initialBalance: initialBalanceOverride,
+  currentBalance: currentBalanceOverride,
+  liveBalanceSource = null,
+  isLiveBalance = false,
 }) => {
   const completedTrades = useMemo(() => getCompletedTrades(trades), [trades]);
   const stats = useMemo(() => calculateStats(completedTrades), [completedTrades]);
@@ -32,6 +53,11 @@ export const MobileDashboardView: React.FC<MobileDashboardViewProps> = ({
     return `${currencySymbol}${abs}`;
   };
 
+  const fmtMoney2 = (val: number): string => {
+    const abs = Math.abs(val).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return `${val < 0 ? '-' : ''}${currencySymbol}${abs}`;
+  };
+
   const totalTrades = completedTrades.length;
   const realizedPnL = stats.netProfit || 0;
   const profitFactor = (stats.profitFactor && Number.isFinite(stats.profitFactor))
@@ -40,12 +66,41 @@ export const MobileDashboardView: React.FC<MobileDashboardViewProps> = ({
   const wins = completedTrades.filter(t => t.result === 'Win').length;
   const losses = completedTrades.filter(t => t.result === 'Loss').length;
 
-  // Balance
-  const initialBal = userProfile?.initialBalance || 0;
-  const rawBridgeBalance = typeof lastKnownBridgeBalance === 'number'
-    ? lastKnownBridgeBalance
-    : (lastKnownBridgeBalance as any)?.balance;
-  const currentBalance = rawBridgeBalance ?? (initialBal + realizedPnL);
+  // ── Account Balance (portfolio-aware) ──────────────────────────────
+  // `trades` here are already scoped to the active portfolio by App.tsx,
+  // so realizedPnL is per-portfolio. Initial comes from the portfolio's own
+  // startingBalance (Default falls back to the profile initialBalance).
+  const isDefaultPortfolio =
+    !activePortfolio ||
+    activePortfolio.isDefault ||
+    (defaultPortfolioId != null && activePortfolio.id === defaultPortfolioId);
+
+  const initialBal = initialBalanceOverride ?? (
+    activePortfolio?.startingBalance ??
+    (isDefaultPortfolio ? userProfile?.initialBalance : undefined) ??
+    0
+  );
+
+  // Only bridge-sourced portfolios may consume the EA bridge balance.
+  // Manual / cTrader portfolios must never leak the global bridge snapshot.
+  const isBridgePortfolio =
+    activePortfolio?.source === 'bridge' ||
+    (isDefaultPortfolio && Boolean(userProfile?.eaConnected));
+
+  const derivedBalance = (!isDemoMode && isBridgePortfolio)
+    ? resolveBridgeBackedBalance({
+        userProfile,
+        totalPnL: realizedPnL,
+        eaSession,
+        lastKnownBridgeBalance,
+        isBridgeOnline,
+        isDemoMode,
+      })
+    : initialBal + realizedPnL;
+
+  const currentBalance = currentBalanceOverride ?? derivedBalance;
+  const balanceDelta = currentBalance - initialBal;
+  const roiPct = initialBal > 0 ? (balanceDelta / initialBal) * 100 : 0;
 
   // Live positions
   const openPositionsData = useMemo(() => {
@@ -106,13 +161,32 @@ export const MobileDashboardView: React.FC<MobileDashboardViewProps> = ({
         </div>
       )}
 
-      {/* 6. Account Balance */}
+      {/* 6. Account Balance — functional, per-portfolio */}
       <div className="jfx-card p-4">
-        <p className="jfx-label mb-2">Account Balance</p>
-        <p className="text-[22px] font-black jfx-value-mono text-white">{fmt(currentBalance)}</p>
-        {initialBal > 0 && (
+        <div className="flex items-center justify-between mb-2">
+          <p className="jfx-label">Account Balance</p>
+          {activePortfolio?.name ? (
+            <span className="text-[10px] font-bold uppercase tracking-widest text-zinc-500 truncate max-w-[50%]">
+              {activePortfolio.name}
+            </span>
+          ) : null}
+        </div>
+        <p className="text-[28px] leading-none font-black jfx-value-mono text-white">{fmtMoney2(currentBalance)}</p>
+        {liveBalanceSource === 'ctrader' ? (
           <p className="jfx-caption mt-1.5">
-            Initial {fmt(initialBal)} · {realizedPnL >= 0 ? '+' : ''}{((realizedPnL / initialBal) * 100).toFixed(1)}% ROI
+            Live broker balance · cTrader{isLiveBalance ? '' : ' · last synced'}
+          </p>
+        ) : liveBalanceSource === 'bridge' ? (
+          <p className="jfx-caption mt-1.5">
+            Live broker balance · Bridge{isLiveBalance ? '' : ' · last synced'}
+          </p>
+        ) : initialBal > 0 ? (
+          <p className="jfx-caption mt-1.5">
+            Initial {fmtMoney2(initialBal)} · {balanceDelta >= 0 ? '+' : ''}{roiPct.toFixed(1)}% ROI
+          </p>
+        ) : (
+          <p className="jfx-caption mt-1.5">
+            No starting balance set{activePortfolio?.name ? ` for ${activePortfolio.name}` : ''} · {fmtMoney2(balanceDelta)} PnL
           </p>
         )}
       </div>

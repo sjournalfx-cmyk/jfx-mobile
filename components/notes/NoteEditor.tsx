@@ -11,7 +11,7 @@ import { useAutosave } from './shared/useAutosave';
 interface NoteEditorProps {
   note: Note;
   onClose: (info?: { saved?: boolean }) => void;
-  onUpdate: (updatedNote: Note) => void;
+  onUpdate: (updatedNote: Note) => void | Promise<void>;
   onDelete: (id: string) => void;
   onRestore?: (id: string) => void;
   onDuplicate?: (note: Note) => void;
@@ -138,10 +138,9 @@ const NoteEditor: React.FC<NoteEditorProps> = ({ note, onClose, onUpdate, onDele
 
   const autosave = useAutosave(
     buildFullNote,
-    (full) => {
-      if (!dirtyRef.current) return;
+    async (full) => {
       dirtyRef.current = false;
-      onUpdateRef.current(full);
+      await onUpdateRef.current(full);
     },
     [version],
     AUTOSAVE_DELAY_MS
@@ -204,19 +203,27 @@ const NoteEditor: React.FC<NoteEditorProps> = ({ note, onClose, onUpdate, onDele
       if (!dirtyRef.current) return;
       const s = stateRef.current;
       dirtyRef.current = false;
-      onUpdateRef.current({
-        ...s.note,
-        title: s.title,
-        content: s.content,
-        isList: s.isList,
-        listItems: s.listItems,
-        image: s.image,
-        color: s.color,
-        labels: s.labels,
-        tableData: s.tableData,
-        isPinned: s.isPinned,
-        updatedAt: Date.now(),
-      });
+      // Fire-and-forget with error reporting: works whether onUpdate is
+      // sync or async (mobile prop type allows both).
+      void (async () => {
+        try {
+          await onUpdateRef.current({
+            ...s.note,
+            title: s.title,
+            content: s.content,
+            isList: s.isList,
+            listItems: s.listItems,
+            image: s.image,
+            color: s.color,
+            labels: s.labels,
+            tableData: s.tableData,
+            isPinned: s.isPinned,
+            updatedAt: Date.now(),
+          });
+        } catch (error) {
+          console.error('Failed to save note while closing the editor', error);
+        }
+      })();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [note.id]);
@@ -249,7 +256,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({ note, onClose, onUpdate, onDele
   const persistNow = (overrides?: Partial<Note>) => {
     dirtyRef.current = true;
     autosave.cancel();
-    onUpdateRef.current({ ...buildFullNote(), ...overrides });
+    void autosave.saveNow({ ...buildFullNote(), ...overrides });
     dirtyRef.current = false;
   };
 
@@ -322,6 +329,8 @@ const NoteEditor: React.FC<NoteEditorProps> = ({ note, onClose, onUpdate, onDele
   };
 
   const handleToggleArchive = () => {
+    dirtyRef.current = false;
+    autosave.cancel();
     persistNow({ isArchived: !note.isArchived });
     onClose();
   };
@@ -386,6 +395,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({ note, onClose, onUpdate, onDele
 
   const handleDelete = () => {
     dirtyRef.current = false;
+    autosave.cancel();
     onDelete(note.id);
     onClose();
   };

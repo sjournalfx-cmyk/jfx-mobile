@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { CalendarDays, RefreshCw, AlertTriangle } from 'lucide-react';
-import { fetchEconomicCalendar } from '../../lib/economicCalendarClient';
+import { fetchEconomicCalendar, getCalendarWindow } from '../../lib/economicCalendarClient';
 
 type EconomicCalendarItem = {
   event?: string; Event?: string;
@@ -31,6 +31,8 @@ export const MobileEconomicCalendarWidget: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const hasEventsRef = useRef(false);
+  // Window: [today-3, today+7] always visible via scroll; opens on today.
+  const { from: windowFrom, to: windowTo, today: todayStr } = getCalendarWindow();
 
   const loadCalendar = useCallback(async (options?: { silent?: boolean }) => {
     const silent = options?.silent ?? false;
@@ -41,11 +43,8 @@ export const MobileEconomicCalendarWidget: React.FC = () => {
     }
     setError(null);
     try {
-      const now = new Date();
-      const monday = new Date(now);
-      monday.setDate(now.getDate() - ((now.getDay() + 6) % 7));
-      const from = monday.toISOString().split('T')[0];
-      const to = new Date(now.getTime() + 14 * 86400000).toISOString().split('T')[0];
+      // Today-first window: max 3 days back + 7 days ahead, all scrollable.
+      const { from, to } = getCalendarWindow(new Date());
       const userTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
       // Native-safe: hosted /api first, then direct ForexFactory CDN fallback for APK.
       const payload = await fetchEconomicCalendar({ from, to, tz: userTz });
@@ -93,12 +92,15 @@ export const MobileEconomicCalendarWidget: React.FC = () => {
 
   const filteredEvents = useMemo(() => {
     return events.filter((e) => {
+      if (!e?.date) return false;
+      // Hard cap: never older than 3 days back, never beyond 7 days ahead.
+      if (e.date < windowFrom || e.date > windowTo) return false;
       const imp = (e.impact || e.Impact || '').toLowerCase();
       if (impactFilter === 'high') return imp === 'high';
       if (impactFilter === 'med-high') return imp === 'high' || imp === 'medium';
       return true;
     });
-  }, [events, impactFilter]);
+  }, [events, impactFilter, windowFrom, windowTo]);
 
   const EVENTS_PER_PAGE = 3;
   const pages = useMemo(() => {
@@ -106,8 +108,14 @@ export const MobileEconomicCalendarWidget: React.FC = () => {
     for (let i = 0; i < filteredEvents.length; i += EVENTS_PER_PAGE) chunks.push(filteredEvents.slice(i, i + EVENTS_PER_PAGE));
     return chunks;
   }, [filteredEvents]);
+  // Open on today's page (not the 3-day-old history): first page with date >= today.
+  const todayPageIndex = useMemo(() => {
+    const idx = filteredEvents.findIndex((e) => e?.date && e.date >= todayStr);
+    if (idx === -1) return Math.max(0, pages.length - 1);
+    return Math.floor(idx / EVENTS_PER_PAGE);
+  }, [filteredEvents, pages.length, todayStr]);
   const [page, setPage] = useState(0);
-  useEffect(() => { setPage(0); }, [impactFilter, filteredEvents.length]);
+  useEffect(() => { setPage(todayPageIndex); }, [impactFilter, filteredEvents.length, todayPageIndex]);
   const touchStartX = useRef<number | null>(null);
   const onTouchStart = (e: React.TouchEvent) => { touchStartX.current = e.touches[0].clientX; };
   const onTouchEnd = (e: React.TouchEvent) => {
@@ -183,6 +191,7 @@ export const MobileEconomicCalendarWidget: React.FC = () => {
             const actualVal = event.actual || event.Actual || '--';
             const forecastVal = event.forecast || event.Forecast || '--';
             const previousVal = event.previous || event.Previous || '--';
+            const isToday = event.date === todayStr;
             return (
               <div key={`${currency}-${event.date}-${eventName}-${index}`} className="p-3 rounded-xl border border-zinc-800 bg-white/[0.02]">
                 <div className="flex items-start justify-between gap-2 mb-2">
@@ -192,7 +201,7 @@ export const MobileEconomicCalendarWidget: React.FC = () => {
                       <span className="text-[10px] font-black uppercase text-zinc-300">{currency}</span>
                       <p className="text-xs font-bold truncate flex-1 min-w-0">{eventName}</p>
                     </div>
-                    <p className="text-[10px] font-bold uppercase tracking-widest mt-1 text-zinc-500">{formatDateLabel(event.date)} {event.time ? `| ${event.time}` : ''}</p>
+                    <p className="text-[10px] font-bold uppercase tracking-widest mt-1 text-zinc-500">{isToday ? (<><span className="text-sky-300">Today</span>{event.time ? ` | ${event.time}` : ''}</>) : (<>{formatDateLabel(event.date)} {event.time ? `| ${event.time}` : ''}</>)}</p>
                   </div>
                   <span className={`text-[10px] font-black uppercase tracking-widest shrink-0 ${impactStyle.pill}`}>{impactKey}</span>
                 </div>
@@ -206,17 +215,30 @@ export const MobileEconomicCalendarWidget: React.FC = () => {
           })}
           </div>
           {pages.length > 1 && (
-            <div className="flex items-center justify-between mt-3">
-              <button onClick={() => setPage(p => Math.max(0, p - 1))} disabled={page === 0} className="text-[10px] font-bold px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 text-zinc-200 disabled:opacity-30 active:scale-95 transition-all">← Prev</button>
-              <div className="flex items-center gap-1">
-                {pages.map((_, i) => (
-                  <div key={i} className={`h-1 rounded-full transition-all ${i === page ? 'w-4 bg-white' : 'w-1 bg-zinc-700'}`} />
-                ))}
+            <div className="flex items-center justify-between gap-2 mt-3 min-w-0">
+              <button onClick={() => setPage(p => Math.max(0, p - 1))} disabled={page === 0} className="shrink-0 text-[10px] font-bold px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 text-zinc-200 disabled:opacity-30 active:scale-95 transition-all">← Prev</button>
+              <div className="flex-1 min-w-0 flex items-center justify-center gap-1 overflow-hidden">
+                {(() => {
+                  const MAX_DOTS = 7;
+                  const total = pages.length;
+                  if (total <= MAX_DOTS) {
+                    return pages.map((_, i) => (
+                      <div key={i} className={`h-1 rounded-full transition-all shrink-0 ${i === page ? 'w-4 bg-white' : 'w-1 bg-zinc-700'}`} />
+                    ));
+                  }
+                  let start = page - Math.floor(MAX_DOTS / 2);
+                  start = Math.max(0, Math.min(start, total - MAX_DOTS));
+                  const end = start + MAX_DOTS;
+                  return Array.from({ length: end - start }, (_, k) => {
+                    const i = start + k;
+                    return <div key={i} className={`h-1 rounded-full transition-all shrink-0 ${i === page ? 'w-4 bg-white' : 'w-1 bg-zinc-700'}`} />;
+                  });
+                })()}
               </div>
-              <button onClick={() => setPage(p => Math.min(pages.length - 1, p + 1))} disabled={page === pages.length - 1} className="text-[10px] font-bold px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 text-zinc-200 disabled:opacity-30 active:scale-95 transition-all">Next →</button>
+              <button onClick={() => setPage(p => Math.min(pages.length - 1, p + 1))} disabled={page === pages.length - 1} className="shrink-0 text-[10px] font-bold px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 text-zinc-200 disabled:opacity-30 active:scale-95 transition-all">Next →</button>
             </div>
           )}
-          <p className="text-center text-[10px] text-zinc-600 mt-2">Swipe left/right for upcoming / previous</p>
+          <p className="text-center text-[10px] text-zinc-600 mt-2">Swipe for upcoming / last 3 days</p>
         </div>
       )}
     </div>

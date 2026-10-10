@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertCircle, Trash2, LogOut, X } from 'lucide-react';
 
 export interface ConfirmationModalProps {
@@ -8,7 +8,7 @@ export interface ConfirmationModalProps {
   confirmText?: string;
   cancelText?: string;
   variant?: 'danger' | 'warning' | 'info';
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<void>;
   onCancel: () => void;
   isDarkMode: boolean;
   showCancel?: boolean;
@@ -26,6 +26,7 @@ const ConfirmationModal: React.FC<ConfirmationModalProps> = ({
   isDarkMode,
   showCancel = true
 }) => {
+  const [isConfirming, setIsConfirming] = useState(false);
   const modalRef = useRef<HTMLDivElement>(null);
   const confirmButtonRef = useRef<HTMLButtonElement>(null);
   const cancelButtonRef = useRef<HTMLButtonElement>(null);
@@ -48,7 +49,7 @@ const ConfirmationModal: React.FC<ConfirmationModalProps> = ({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!isOpen) return;
       
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !isConfirming) {
         e.preventDefault();
         onCancel();
         return;
@@ -75,7 +76,21 @@ const ConfirmationModal: React.FC<ConfirmationModalProps> = ({
 
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onCancel]);
+  }, [isOpen, isConfirming, onCancel]);
+
+  useEffect(() => {
+    if (!isOpen) setIsConfirming(false);
+  }, [isOpen]);
+
+  const handleConfirm = async () => {
+    if (isConfirming) return;
+    setIsConfirming(true);
+    try {
+      await onConfirm();
+    } finally {
+      setIsConfirming(false);
+    }
+  };
 
   if (!isOpen) return null;
 
@@ -165,6 +180,7 @@ const ConfirmationModal: React.FC<ConfirmationModalProps> = ({
                 {showCancel && (
                   <button
                     onClick={onCancel}
+                    disabled={isConfirming}
                     className="inline-flex min-h-[44px] items-center justify-center rounded-xl border border-zinc-700 bg-black px-4 text-sm font-medium text-zinc-100 transition-colors hover:bg-zinc-900 active:scale-[0.98] touch-manipulation"
                     ref={cancelButtonRef}
                   >
@@ -172,12 +188,13 @@ const ConfirmationModal: React.FC<ConfirmationModalProps> = ({
                   </button>
                 )}
                 <button
-                  onClick={onConfirm}
+                  onClick={() => { void handleConfirm(); }}
+                  disabled={isConfirming}
                   className={`inline-flex min-h-[44px] items-center justify-center rounded-xl px-4 text-sm font-semibold transition-colors active:scale-[0.98] touch-manipulation shadow-[0_4px_16px_rgba(0,0,0,0.35)] ${getConfirmButtonClass()}`}
                   ref={confirmButtonRef}
                   autoFocus={!showCancel}
                 >
-                  {confirmText}
+                  {isConfirming ? 'Working…' : confirmText}
                 </button>
               </div>
             </div>

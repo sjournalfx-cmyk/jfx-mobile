@@ -9,11 +9,55 @@ import {
   backfillNullTradesToPortfolio,
   reassignTradePortfolioOverlay,
 } from '../services/dataService';
+import { persistentGetSync, persistentSet, persistentRemove, hydrateUserKeysFromNative } from '../lib/persistentStore';
 
 const cacheKey = (userId: string | null) => `jfx_portfolios_${userId || 'guest'}`;
 const activeKey = (userId: string | null) => `jfx_active_portfolio_${userId || 'guest'}`;
 
+// Dual-write helpers: sync mirror + durable native copy so portfolio config
+// survives APK restarts that clear the WebView's localStorage.
+const storeSet = (key: string, value: string) => {
+  try {
+    persistentSet(key, value);
+  } catch {
+    try { localStorage.setItem(key, value); } catch { /* blocked */ }
+  }
+};
+const storeRemove = (key: string) => {
+  try {
+    persistentRemove(key);
+  } catch {
+    try { localStorage.removeItem(key); } catch { /* blocked */ }
+  }
+};
+const storeGet = (key: string): string | null => {
+  try {
+    return persistentGetSync(key);
+  } catch {
+    try { return localStorage.getItem(key); } catch { return null; }
+  }
+};
+
 const nowIso = () => new Date().toISOString();
+
+export const generateUUID = (): string => {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+    const r = Math.random() * 16 | 0;
+    const v = c === 'x' ? r : (r & 0x3 | 0x8);
+    return v.toString(16);
+  });
+};
 
 export const seedDefaultPortfolio = (): Portfolio => ({
   id: 'default',
@@ -28,7 +72,7 @@ export const seedDefaultPortfolio = (): Portfolio => ({
 const readCache = (userId: string | null): Portfolio[] => {
   try {
     const key = cacheKey(userId);
-    const raw = localStorage.getItem(key);
+    const raw = storeGet(key);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) return parsed;
@@ -37,14 +81,14 @@ const readCache = (userId: string | null): Portfolio[] => {
     // If user is authenticated and has no cached portfolios yet,
     // check if any custom portfolios were created in 'guest' mode before auth completed.
     if (userId && userId !== 'guest') {
-      const guestRaw = localStorage.getItem(cacheKey(null));
+      const guestRaw = storeGet(cacheKey(null));
       if (guestRaw) {
         const guestParsed = JSON.parse(guestRaw);
         if (Array.isArray(guestParsed) && guestParsed.length > 0) {
           const hasCustom = guestParsed.some(p => !p.isArchived && p.id !== 'default');
           if (hasCustom) {
-            localStorage.setItem(key, guestRaw);
-            try { localStorage.removeItem(cacheKey(null)); } catch { /* ignore */ }
+            storeSet(key, guestRaw);
+            storeRemove(cacheKey(null));
             return guestParsed;
           }
         }
@@ -59,14 +103,14 @@ const readCache = (userId: string | null): Portfolio[] => {
 const readActive = (userId: string | null): string | null => {
   try {
     const key = activeKey(userId);
-    const val = localStorage.getItem(key);
+    const val = storeGet(key);
     if (val) return val;
 
     if (userId && userId !== 'guest') {
-      const guestVal = localStorage.getItem(activeKey(null));
+      const guestVal = storeGet(activeKey(null));
       if (guestVal) {
-        localStorage.setItem(key, guestVal);
-        try { localStorage.removeItem(activeKey(null)); } catch { /* ignore */ }
+        storeSet(key, guestVal);
+        storeRemove(activeKey(null));
         return guestVal;
       }
     }
@@ -102,22 +146,29 @@ export const usePortfolios = (userId: string | null) => {
   useEffect(() => {
     if (userRef.current !== userId) return;
     try {
-      localStorage.setItem(cacheKey(userId), JSON.stringify(portfolios));
+      storeSet(cacheKey(userId), JSON.stringify(portfolios));
     } catch { /* storage blocked */ }
   }, [portfolios, userId]);
 
   useEffect(() => {
     if (userRef.current !== userId) return;
     try {
-      if (activeId) localStorage.setItem(activeKey(userId), activeId);
-      else localStorage.removeItem(activeKey(userId));
+      if (activeId) storeSet(activeKey(userId), activeId);
+      else storeRemove(activeKey(userId));
     } catch { /* storage blocked */ }
   }, [activeId, userId]);
 
-  const syncWithServer = useCallback(async (uid: string | null) => {
-    if (!uid || syncedOnce.current) return;
+  // Native boot: hydrate durable copies into the sync mirror.
+  useEffect(() => {
+    void hydrateUserKeysFromNative(userId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const syncWithServer = useCallback(async (uid: string | null, attempt = 0) => {
+    if (!uid) return;
+    // Allow retry: only skip if we've already successfully synced.
+    if (syncedOnce.current) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-    syncedOnce.current = true;
     setIsLoading(true);
     try {
       const server = await fetchPortfolios(uid);
@@ -149,11 +200,11 @@ export const usePortfolios = (userId: string | null) => {
           }
         }
         setPortfolios(list);
-        try { localStorage.setItem(cacheKey(uid), JSON.stringify(list)); } catch {}
+        try { storeSet(cacheKey(uid), JSON.stringify(list)); } catch {}
         const defId = resolveDefaultId(list);
         if (defId) {
           try { await backfillNullTradesToPortfolio(uid, defId); } catch {}
-          setActiveIdState(prev => prev || defId);
+          setActiveIdState(prev => (prev && (prev === 'all' || list.some(p => p.id === prev)) ? prev : defId));
         }
       } else {
         // Server wins; keep local-only rows (created offline) alongside.
@@ -175,15 +226,25 @@ export const usePortfolios = (userId: string | null) => {
         const realDefault = merged.find(p => p.id !== 'default' && p.isDefault) || merged.find(p => p.id !== 'default');
         const finalList = realDefault ? merged.filter(p => p.id !== 'default') : merged;
         setPortfolios(finalList);
-        try { localStorage.setItem(cacheKey(uid), JSON.stringify(finalList)); } catch {}
+        try { storeSet(cacheKey(uid), JSON.stringify(finalList)); } catch {}
         const defId = resolveDefaultId(finalList);
         if (defId) {
           try { await backfillNullTradesToPortfolio(uid, defId); } catch {}
-          setActiveIdState(prev => (prev && finalList.some(p => p.id === prev) ? prev : defId));
+          setActiveIdState(prev => (prev && (prev === 'all' || finalList.some(p => p.id === prev)) ? prev : defId));
         }
       }
-    } catch {
-      // PORTFOLIO_OFFLINE or network: local cache keeps the UI working.
+      // Mark sync as successful — prevents repeated fetches.
+      syncedOnce.current = true;
+    } catch (syncErr) {
+      // Transient failure (network, auth timing, table missing): retry once
+      // after a short delay so portfolios aren't permanently lost after reinstall.
+      console.warn('[usePortfolios] syncWithServer failed (attempt', attempt, '):', syncErr);
+      if (attempt < 2) {
+        const delay = (attempt + 1) * 3000; // 3s, 6s
+        setTimeout(() => void syncWithServer(uid, attempt + 1), delay);
+      } else {
+        console.error('[usePortfolios] syncWithServer gave up after', attempt + 1, 'attempts');
+      }
     } finally {
       setIsLoading(false);
     }
@@ -209,10 +270,22 @@ export const usePortfolios = (userId: string | null) => {
   const livePortfolios = useMemo(() => portfolios.filter(p => !p.isArchived), [portfolios]);
   const canAdd = livePortfolios.length < MAX_PORTFOLIOS;
   const activePortfolio: Portfolio | null = useMemo(
-    () => portfolios.find(p => p.id === activeId && !p.isArchived)
-      || portfolios.find(p => p.id === defaultId)
-      || livePortfolios[0]
-      || null,
+    () => {
+      if (activeId === 'all') {
+        return {
+          id: 'all',
+          name: 'All Portfolios',
+          description: 'Combined view of all trades across portfolios',
+          source: 'manual',
+          isDefault: false,
+          createdAt: '2020-01-01T00:00:00.000Z',
+        };
+      }
+      return portfolios.find(p => p.id === activeId && !p.isArchived)
+        || portfolios.find(p => p.id === defaultId)
+        || livePortfolios[0]
+        || null;
+    },
     [portfolios, activeId, defaultId, livePortfolios]
   );
   const activePortfolioId = activePortfolio?.id || null;
@@ -220,8 +293,8 @@ export const usePortfolios = (userId: string | null) => {
   const setActiveId = useCallback((id: string) => {
     setActiveIdState(id);
     try {
-      if (id) localStorage.setItem(activeKey(userId), id);
-      else localStorage.removeItem(activeKey(userId));
+      if (id) storeSet(activeKey(userId), id);
+      else storeRemove(activeKey(userId));
     } catch {}
   }, [userId]);
 
@@ -245,9 +318,7 @@ export const usePortfolios = (userId: string | null) => {
       throw err;
     }
     const draft: Portfolio = {
-      id: (typeof crypto !== 'undefined' && 'randomUUID' in crypto)
-        ? crypto.randomUUID()
-        : `local_${Date.now()}_${Math.floor(Math.random() * 1e6)}`,
+      id: generateUUID(),
       name,
       description: (input.description || '').trim().slice(0, 280) || undefined,
       purpose: input.purpose || 'Journal',
@@ -260,11 +331,11 @@ export const usePortfolios = (userId: string | null) => {
     // Synchronously write to localStorage immediately so data is never lost if route transitions or app restarts
     setPortfolios(prev => {
       const next = [...prev, draft];
-      try { localStorage.setItem(cacheKey(userId), JSON.stringify(next)); } catch {}
+      try { storeSet(cacheKey(userId), JSON.stringify(next)); } catch {}
       return next;
     });
     setActiveIdState(draft.id);
-    try { localStorage.setItem(activeKey(userId), draft.id); } catch {}
+    try { storeSet(activeKey(userId), draft.id); } catch {}
 
     if (userId) {
       try {
@@ -272,18 +343,21 @@ export const usePortfolios = (userId: string | null) => {
         if (saved && saved.id) {
           setPortfolios(prev => {
             const next = prev.map(p => (p.id === draft.id ? { ...saved, createdAt: draft.createdAt } : p));
-            try { localStorage.setItem(cacheKey(userId), JSON.stringify(next)); } catch {}
+            try { storeSet(cacheKey(userId), JSON.stringify(next)); } catch {}
             return next;
           });
           setActiveIdState(prev => {
             const nextId = (prev === draft.id ? saved.id : prev);
-            try { if (nextId) localStorage.setItem(activeKey(userId), nextId); } catch {}
+            try { if (nextId) storeSet(activeKey(userId), nextId); } catch {}
             return nextId;
           });
           return { ...saved, createdAt: draft.createdAt };
         }
-      } catch {
-        // stays local-only; draft is already safely committed to localStorage
+      } catch (insertErr) {
+        // Server insert failed — portfolio stays local-only for now.
+        // Reset syncedOnce so next syncWithServer attempt will flush it.
+        console.warn('[usePortfolios] addPortfolio server insert failed, will retry on next sync:', insertErr);
+        syncedOnce.current = false;
       }
     }
     return draft;
@@ -293,7 +367,7 @@ export const usePortfolios = (userId: string | null) => {
     const { id: _drop, isDefault: _keep, createdAt: _pin, ...safe } = patch;
     setPortfolios(prev => {
       const next = prev.map(p => (p.id === id ? { ...p, ...safe, updatedAt: nowIso() } : p));
-      try { localStorage.setItem(cacheKey(userId), JSON.stringify(next)); } catch {}
+      try { storeSet(cacheKey(userId), JSON.stringify(next)); } catch {}
       return next;
     });
     if (userId && id !== 'default') {
@@ -326,14 +400,14 @@ export const usePortfolios = (userId: string | null) => {
     }
     setPortfolios(prev => {
       const next = prev.filter(p => p.id !== id);
-      try { localStorage.setItem(cacheKey(userId), JSON.stringify(next)); } catch {}
+      try { storeSet(cacheKey(userId), JSON.stringify(next)); } catch {}
       return next;
     });
     setActiveIdState(prev => {
       const nextId = (prev === id ? to : prev);
       try {
-        if (nextId) localStorage.setItem(activeKey(userId), nextId);
-        else localStorage.removeItem(activeKey(userId));
+        if (nextId) storeSet(activeKey(userId), nextId);
+        else storeRemove(activeKey(userId));
       } catch {}
       return nextId;
     });
@@ -366,6 +440,6 @@ export const usePortfolios = (userId: string | null) => {
     updatePortfolio,
     removePortfolio,
     findLinkCollision,
-    refresh: () => syncWithServer(userId),
+    refresh: () => { syncedOnce.current = false; return syncWithServer(userId); },
   };
 };

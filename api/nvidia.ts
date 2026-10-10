@@ -44,7 +44,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   // Per-user rate limit so one account cannot burn the paid NVIDIA quota.
-  const rl = rateLimit(`nvidia:${auth.userId}`, 60, 60_000);
+  const rl = await rateLimit(`nvidia:${auth.userId}`, 60, 60_000);
+  if (rl.unavailable) {
+    res.status(503).json({ error: 'Rate limiter is temporarily unavailable. Please try again shortly.' });
+    return;
+  }
   if (!rl.allowed) {
     res.setHeader('Retry-After', String(Math.ceil((rl.retryAfterMs ?? 0) / 1000)));
     res.status(429).json({ error: 'Rate limit exceeded. Please slow down and try again in a moment.' });
@@ -61,6 +65,30 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   // Clamp request size / token budget to limit abuse of the paid quota.
   const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+  // Model allowlist: the client may request any of the app's known models,
+  // but an arbitrary model id must never reach the paid upstream (a crafted
+  // id could burn quota on expensive models). Mirrors CHAT_MODELS +
+  // NVIDIA_CHAT_MODEL_ID/FALLBACK in services/nvidiaAiService.ts.
+  const ALLOWED_MODELS = new Set([
+    'nvidia/nemotron-3-super-120b-a12b',
+    'nvidia/nemotron-3-ultra-550b-a55b',
+    'z-ai/glm-5.3-flash',
+    'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+    'meta/llama-3.2-11b-vision-instruct',
+    'big-pickle',
+    'mimo-v2.5-free',
+    'ling-3.0-flash-fin-free',
+    'nemotron-3-ultra-free',
+    'nemotron-3.5-lightning-free',
+    'muse-spark-1.3-contributor-free',
+    'muse-spark-1.2-contributor-free',
+    'nvidia/nemotron-3.5-lightning-30b-a3b',
+    'openai/gpt-oss-20b',
+  ]);
+  if (body.model !== undefined && !ALLOWED_MODELS.has(String(body.model))) {
+    res.status(400).json({ error: 'model_not_allowed' });
+    return;
+  }
   const maxTokens = Number(body.max_tokens);
   if (Number.isFinite(maxTokens) && maxTokens > 4096) {
     body.max_tokens = 4096;

@@ -1,5 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { applyCorsHeaders } from './_lib/cors.js';
+import { requireUser } from './_lib/auth.js';
 
 const FF_HEADERS = {
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -17,7 +18,7 @@ const getSingle = (value: string | string[] | undefined): string | undefined =>
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   applyCorsHeaders(res, req.headers);
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
   if (req.method === 'OPTIONS') {
     res.status(204).end();
@@ -26,6 +27,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   if (req.method !== 'GET') {
     res.status(405).json({ error: 'Method not allowed' });
+    return;
+  }
+
+  // Authenticated proxy (no paid quota here, but this stops other sites
+  // hotlinking the endpoint). The client falls back to direct CDN on 401.
+  const auth = await requireUser(req.headers);
+  if (!auth.ok) {
+    res.status(auth.status).json({ error: auth.error });
     return;
   }
 

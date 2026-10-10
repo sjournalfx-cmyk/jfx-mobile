@@ -4,16 +4,24 @@ import {
   Calendar as CalendarIcon, ChevronLeft, ChevronRight, Activity, 
   Brain, ShieldCheck, ArrowUpRight, ArrowDownRight, Edit3,
   ChevronDown, Clock, CheckCircle2, Trash2, CheckSquare, Square, 
-  Trophy, CheckCircle, LayoutPanelTop, Target, Star, Eye, Layers, Link, Unlink, RefreshCw, Mic,
+  Trophy, CheckCircle, LayoutPanelTop, Target, Star, Eye, Link, Unlink, RefreshCw, Mic,
   Pencil, Check, XCircle
 } from 'lucide-react';
-import { Trade, UserProfile } from '../types';
+import { Trade, UserProfile, Portfolio } from '../types';
 import { haptic } from '../lib/haptics';
 import { getSASTDateTime, getDefaultTimezone } from '../lib/timeUtils';
 import { sanitizeRichTextHtml } from '../lib/htmlSanitizer';
 import { JournalSkeleton, EmptyState } from './ui/Skeleton';
 import TradeChartView from './TradeChartView';
 import { AudioNote, isAudioSource } from './ui/AudioNote';
+import { LinkTradesCard } from './journal/link-trades/LinkTradesCard';
+import { TradeChecklistPanel, GradePill } from './discipline/TradeChecklistPanel';
+import { useChecklistTemplates } from '../lib/useChecklistTemplates';
+import { computeAdherence, derivePlanAdherence, gradeFor, isViolationTag } from '../lib/disciplineChecklist';
+import { getPipSize } from '../lib/tradeDirectionRepair';
+
+// Set false to fall back to the legacy Link Trades modal below (kept intact).
+const USE_NEW_LINK_CARD = true;
 
 interface JournalProps {
   isDarkMode: boolean;
@@ -27,6 +35,11 @@ interface JournalProps {
   isLoading?: boolean;
   offlineQueue?: Trade[];
   isDemoMode?: boolean;
+  portfolios?: Portfolio[];
+  activePortfolioId?: string;
+  defaultPortfolioId?: string;
+  activePortfolioName?: string;
+  onSelectPortfolioId?: (id: string) => void;
 }
 
 interface GroupedTrade {
@@ -114,7 +127,7 @@ const ReadOnlyStarRating = ({ rating, isDarkMode }: { rating: number, isDarkMode
   </div>
 );
 
-type DetailTab = 'overview' | 'chart' | 'journal';
+type DetailTab = 'overview' | 'chart' | 'journal' | 'rules';
 
 interface MobileTradeDetailSheetProps {
   trade: Trade;
@@ -125,6 +138,7 @@ interface MobileTradeDetailSheetProps {
   onEdit: (trade: Trade) => void;
   onDelete: (tradeId: string) => void;
   onUpdateTrade: (trade: Trade) => void;
+  onViewChange: (view: string) => void;
   editingComment: { tradeId: string; field: 'notes' | 'exitComment'; value: string } | null;
   onBeginCommentEdit: (trade: Trade, field: 'notes' | 'exitComment') => void;
   onSaveCommentEdit: (trade: Trade) => void;
@@ -135,9 +149,70 @@ interface MobileTradeDetailSheetProps {
   onDeleteImage: (trade: Trade, type: 'before' | 'after') => void;
 }
 
+// Rules tab body: interactive discipline checklist for one trade.
+// Persists live via onUpdateTrade (same pattern as chart candles) — every
+// tap recomputes adherence, grade and the derived planAdherence tier.
+const RulesTabBody: React.FC<{
+  trade: Trade;
+  isDarkMode: boolean;
+  onUpdateTrade: (trade: Trade) => void;
+  onViewChange: (view: string) => void;
+}> = ({ trade, isDarkMode, onUpdateTrade, onViewChange }) => {
+  const { activeTemplate } = useChecklistTemplates();
+  const checks = trade.checklistChecks ?? {};
+  const tags = trade.behaviorTags ?? [];
+  const hasSnapshot = !!trade.checklistChecks;
+
+  const persist = (nextChecks: Record<string, boolean>, nextTags: string[]) => {
+    const rate = computeAdherence(nextChecks, activeTemplate.items) ?? 0;
+    onUpdateTrade({
+      ...trade,
+      checklistTemplateId: activeTemplate.id,
+      checklistChecks: nextChecks,
+      adherenceRate: rate,
+      executionGrade: gradeFor(rate),
+      planAdherence: derivePlanAdherence(rate),
+      behaviorTags: nextTags,
+    });
+  };
+
+  if (!activeTemplate.items.length) {
+    return (
+      <div className={`rounded-xl border-0 p-4 flex flex-col items-center text-center gap-1.5 ${isDarkMode ? 'bg-[#0a0a0a] text-zinc-500' : 'bg-slate-50 text-slate-400'}`}>
+        <p className="text-[13px] font-bold">No rules yet</p>
+        <p className="text-[11px] leading-snug">Build your checklist first — then grade this trade.</p>
+        <button
+          onClick={() => { try { haptic.selection(); } catch {} onViewChange('discipline'); }}
+          className="mt-1 px-4 py-2 rounded-lg text-xs font-bold bg-[#FF4F01] text-white touch-manipulation min-h-[36px]"
+        >
+          Open Rules
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-2">
+      {!hasSnapshot && (
+        <p className={`text-[10px] leading-snug ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>
+          Tap rules to grade this trade.
+        </p>
+      )}
+      <TradeChecklistPanel
+        template={activeTemplate}
+        checks={checks}
+        behaviorTags={tags}
+        onChecksChange={(c) => persist(c, tags)}
+        onTagsChange={(t) => persist(checks, t)}
+        isDarkMode={isDarkMode}
+      />
+    </div>
+  );
+};
+
 // Full-screen mobile trade detail sheet (header + tab pills + bottom actions).
 const MobileTradeDetailSheet: React.FC<MobileTradeDetailSheetProps> = ({
-  trade, isDarkMode, userProfile, isDemoMode, onClose, onEdit, onDelete, onUpdateTrade,
+  trade, isDarkMode, userProfile, isDemoMode, onClose, onEdit, onDelete, onUpdateTrade, onViewChange,
   editingComment, onBeginCommentEdit, onSaveCommentEdit, onCancelCommentEdit, onCommentChange,
   onPreviewImage, onUploadImage, onDeleteImage,
 }) => {
@@ -150,9 +225,10 @@ const MobileTradeDetailSheet: React.FC<MobileTradeDetailSheetProps> = ({
     { id: 'overview', label: 'Overview' },
     { id: 'chart', label: 'Chart' },
     { id: 'journal', label: 'Journal' },
+    { id: 'rules', label: 'Rules' },
   ];
 
-  const pipSize = trade.pair.includes('JPY') ? 0.01 : 0.0001;
+  const pipSize = getPipSize(trade.pair);
   const pipMovement = trade.exitPrice ? (isLong ? trade.exitPrice - trade.entryPrice : trade.entryPrice - trade.exitPrice) / pipSize : 0;
 
   const Cell = ({ label, value, valueClassName = '', align = 'left' }: { label: string; value: React.ReactNode; valueClassName?: string; align?: 'left' | 'right' }) => (
@@ -357,32 +433,29 @@ const MobileTradeDetailSheet: React.FC<MobileTradeDetailSheetProps> = ({
               <Cell label="Mistake" value={trade.tradingMistake || 'None'} />
               <Cell align="right" label="Plan" value={trade.planAdherence || 'N/A'} />
             </div>
+            {(trade.executionGrade || trade.adherenceRate != null) && (
+              <div className="grid grid-cols-2 gap-3 py-4">
+                <div>
+                  <p className={`text-[11px] font-medium tracking-wide ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>Grade</p>
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <GradePill grade={trade.executionGrade} adherenceRate={trade.adherenceRate} size="sm" />
+                    {trade.adherenceRate != null && (
+                      <span className={`text-[14px] font-bold ${isDarkMode ? 'text-zinc-200' : 'text-slate-800'}`}>{trade.adherenceRate}%</span>
+                    )}
+                  </div>
+                </div>
+                <div className="text-right">
+                  <Cell align="right" label="Violations" value={(trade.behaviorTags ?? []).filter(isViolationTag).join(', ') || 'None'} />
+                </div>
+              </div>
+            )}
           </div>
         )}
+        {tab === 'rules' && (
+          <RulesTabBody trade={trade} isDarkMode={isDarkMode} onUpdateTrade={onUpdateTrade} onViewChange={onViewChange} />
+        )}
       </div>
-      {/* Bottom actions */}
-      <div className={`absolute bottom-0 left-0 right-0 px-5 pt-3 safe-area-inset-bottom ${isDarkMode ? 'bg-gradient-to-t from-[#050505] via-[#050505] to-transparent' : 'bg-gradient-to-t from-white via-white to-transparent'}`}>
-        <div className="flex items-center gap-3 pb-5">
-          {!isDemoMode && (
-            <button
-              onClick={() => { if (window.confirm('Delete this trade?')) { onDelete(trade.id); } }}
-              aria-label="Delete trade"
-              className={`w-[52px] h-[52px] rounded-2xl flex items-center justify-center ${isDarkMode ? 'bg-zinc-800 text-zinc-200' : 'bg-slate-900 text-white'}`}
-            >
-              <Trash2 size={22} />
-            </button>
-          )}
-          {!isDemoMode && (
-            <button
-              onClick={() => onEdit(trade)}
-              aria-label="Edit trade"
-              className={`w-[52px] h-[52px] rounded-2xl flex items-center justify-center ${isDarkMode ? 'bg-zinc-800 text-zinc-200' : 'bg-slate-900 text-white'}`}
-            >
-              <Pencil size={22} />
-            </button>
-          )}
-        </div>
-      </div>
+
     </div>
   );
 };
@@ -430,10 +503,11 @@ const MiniCalendar = ({ year, month, trades, isDarkMode, onClick }: any) => {
     );
 };
 
-const CalendarView = ({ isDarkMode, trades, userProfile }: { isDarkMode: boolean, trades: Trade[], userProfile: UserProfile }) => {
+const CalendarView = ({ isDarkMode, trades, userProfile, onSelectTrade }: { isDarkMode: boolean, trades: Trade[], userProfile: UserProfile, onSelectTrade: (trade: Trade) => void }) => {
     const [currentDate, setCurrentDate] = useState(new Date());
     const [mode, setMode] = useState<'month' | 'year'>('month');
     const [isSummaryOpen, setIsSummaryOpen] = useState(false);
+    const [selectedDateStr, setSelectedDateStr] = useState<string | null>(null);
     // Swipe navigation refs for whole calendar canvas (mobile)
     const calSwipeX = React.useRef<number | null>(null);
     const calSwipeY = React.useRef<number | null>(null);
@@ -488,6 +562,48 @@ const CalendarView = ({ isDarkMode, trades, userProfile }: { isDarkMode: boolean
         const currentSASTDate = getSASTDateTime().date;
         const targetDate = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
         return currentSASTDate === targetDate;
+    };
+
+    const dateStrForDay = (day: number) => `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+
+    // Day drawer (replay-speed sheet pattern): Escape to close + lock body scroll.
+    useEffect(() => {
+        if (!selectedDateStr) return;
+        const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setSelectedDateStr(null); };
+        window.addEventListener('keydown', onKey);
+        const prevOverflow = document.body.style.overflow;
+        document.body.style.overflow = 'hidden';
+        return () => {
+            window.removeEventListener('keydown', onKey);
+            document.body.style.overflow = prevOverflow;
+        };
+    }, [selectedDateStr]);
+
+    const selectedDayTrades = useMemo(() => {
+        if (!selectedDateStr) return [];
+        return trades
+            .filter(t => t.date === selectedDateStr)
+            .slice()
+            .sort((a, b) => (a.time || '').localeCompare(b.time || ''));
+    }, [trades, selectedDateStr]);
+
+    const selectedDayPnL = useMemo(
+        () => selectedDayTrades.reduce((acc, t) => acc + safePnL(t.pnl), 0),
+        [selectedDayTrades]
+    );
+
+    const selectedDateLabel = useMemo(() => {
+        if (!selectedDateStr) return '';
+        try {
+            return new Date(`${selectedDateStr}T12:00:00`).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+        } catch { return selectedDateStr; }
+    }, [selectedDateStr]);
+
+    const formatSheetPnL = (pnl: number) => {
+        const sym = userProfile?.currencySymbol || '$';
+        if (pnl < 0) return `-${sym}${Math.abs(pnl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+        if (pnl > 0) return `+${sym}${Math.abs(pnl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+        return `${sym}0.00`;
     };
 
     return (
@@ -581,7 +697,7 @@ const CalendarView = ({ isDarkMode, trades, userProfile }: { isDarkMode: boolean
                                             <tr key={wd.name} className="group">
                                                 <td className="py-2.5 opacity-80">{wd.name}</td>
                                                 <td className={`py-2.5 font-mono font-black ${wd.netProfits > 0 ? 'text-emerald-500' : wd.netProfits < 0 ? 'text-rose-500' : (isDarkMode ? 'opacity-40' : 'text-slate-400')}`}>
-                                                    {wd.netProfits === 0 ? userProfile.currencySymbol + '0.00' : (wd.netProfits > 0 ? '+' : '-') + userProfile.currencySymbol + Math.abs(wd.netProfits).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                                    {wd.netProfits === 0 ? userProfile.currencySymbol + '0' : (wd.netProfits > 0 ? '+' : '-') + userProfile.currencySymbol + Math.abs(wd.netProfits).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
                                                 </td>
                                                 <td className="py-2.5">
                                                     <div className="flex items-center justify-center">
@@ -597,10 +713,10 @@ const CalendarView = ({ isDarkMode, trades, userProfile }: { isDarkMode: boolean
                                                     </div>
                                                 </td>
                                                 <td className="py-2.5 text-right font-mono text-emerald-500">
-                                                    {userProfile.currencySymbol}{wd.totalProfits.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                                    {userProfile.currencySymbol}{wd.totalProfits.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
                                                 </td>
                                                 <td className="py-2.5 text-right pr-3 font-mono text-rose-500">
-                                                    -{userProfile.currencySymbol}{Math.abs(wd.totalLoss).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                                    {wd.totalLoss === 0 ? `${userProfile.currencySymbol}0` : `-${userProfile.currencySymbol}${Math.abs(wd.totalLoss).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`}
                                                 </td>
                                             </tr>
                                         ))}
@@ -653,7 +769,13 @@ const CalendarView = ({ isDarkMode, trades, userProfile }: { isDarkMode: boolean
                                 };
 
                                 return (
-                                    <div key={day} className={`relative rounded-lg border p-1.5 sm:p-2 flex flex-col items-center justify-center min-h-[92px] sm:min-h-[80px] transition-all duration-200 overflow-hidden group ${getBgColor()} ${isDarkMode ? 'hover:border-zinc-600' : 'hover:shadow-md hover:-translate-y-0.5'} ${isCurrentDay ? 'ring-1.5 ring-indigo-500 ring-offset-1 ring-offset-[#000000]' : ''}`}>
+                                    <button
+                                        key={day}
+                                        type="button"
+                                        disabled={!hasTrades}
+                                        aria-label={hasTrades ? `View ${dayTrades.length} ${dayTrades.length === 1 ? 'trade' : 'trades'} on ${dateStrForDay(day)}` : `No trades on ${dateStrForDay(day)}`}
+                                        onClick={() => { if (!hasTrades) return; try { haptic.selection(); } catch {} setSelectedDateStr(dateStrForDay(day)); }}
+                                        className={`relative rounded-lg border p-1.5 sm:p-2 flex flex-col items-center justify-center min-h-[92px] sm:min-h-[80px] transition-all duration-200 overflow-hidden group w-full text-center ${getBgColor()} ${hasTrades ? 'cursor-pointer active:scale-[0.98]' : 'cursor-default'} ${isDarkMode ? 'hover:border-zinc-600' : 'hover:shadow-md hover:-translate-y-0.5'} ${isCurrentDay ? 'ring-1.5 ring-indigo-500 ring-offset-1 ring-offset-[#000000]' : ''} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF4F01]`}>
                                         <div className="absolute top-1.5 right-2 z-10">
                                             <span className={`text-[9px] font-bold ${isCurrentDay ? 'text-indigo-400 font-black' : isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>{day}</span>
                                         </div>
@@ -668,7 +790,7 @@ const CalendarView = ({ isDarkMode, trades, userProfile }: { isDarkMode: boolean
                                                 </div>
                                             </div>
                                         ) : null}
-                                    </div>
+                                    </button>
                                 )
                             })}                        
                         </div>
@@ -681,13 +803,72 @@ const CalendarView = ({ isDarkMode, trades, userProfile }: { isDarkMode: boolean
                     </div>
                 )}
             </div>
+            {/* Day trades drawer — same bottom-sheet pattern as backtest replay speed */}
+            {selectedDateStr && (
+                <>
+                    <div className="fixed inset-0 z-[500] bg-black/50" onClick={() => setSelectedDateStr(null)} aria-hidden />
+                    <div
+                        role="dialog"
+                        aria-modal="true"
+                        aria-label={`Trades on ${selectedDateLabel}`}
+                        className={`fixed bottom-0 left-0 right-0 z-[510] rounded-t-3xl border-t p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] max-h-[75dvh] flex flex-col ${isDarkMode ? 'bg-black border-white/10' : 'bg-white border-slate-200'}`}
+                    >
+                        <div className="w-10 h-1 rounded-full mx-auto mb-3 bg-zinc-600/40 shrink-0" />
+                        <div className="flex items-start justify-between gap-3 mb-1 shrink-0">
+                            <div className="min-w-0">
+                                <h3 className={`text-[16px] font-black tracking-tight leading-tight ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>{selectedDateLabel}</h3>
+                                <p className={`text-[12px] font-bold mt-0.5 ${isDarkMode ? 'text-zinc-400' : 'text-slate-500'}`}>
+                                    {selectedDayTrades.length} {selectedDayTrades.length === 1 ? 'trade' : 'trades'}
+                                    {' · '}
+                                    <span className={`font-mono ${selectedDayPnL < 0 ? 'text-[#ff4f64]' : selectedDayPnL > 0 ? 'text-emerald-400' : ''}`}>{formatSheetPnL(selectedDayPnL)}</span>
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                aria-label="Close day trades"
+                                onClick={() => setSelectedDateStr(null)}
+                                className={`w-9 h-9 min-w-[36px] rounded-full flex items-center justify-center active:scale-95 transition-all ${isDarkMode ? 'bg-white/[0.06] text-zinc-300' : 'bg-slate-100 text-slate-600'}`}
+                            >
+                                <X size={16} />
+                            </button>
+                        </div>
+                        <div className="overflow-y-auto min-h-0 -mx-1 px-1">
+                            {selectedDayTrades.map((trade) => {
+                                const pnl = safePnL(trade.pnl);
+                                const displayDate = trade.date || '';
+                                const rowPnL = formatSheetPnL(pnl);
+                                return (
+                                    <button
+                                        key={trade.id}
+                                        type="button"
+                                        onClick={() => { const t = trade; setSelectedDateStr(null); try { haptic.selection(); } catch {} onSelectTrade(t); }}
+                                        className="w-full flex items-center justify-between py-3 border-b border-zinc-800/80 text-left cursor-pointer select-none active:bg-white/[0.04] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF4F01]"
+                                    >
+                                        <div className="min-w-0 pr-3 flex-1">
+                                            <h3 className={`text-[16px] font-black uppercase tracking-tight leading-tight ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
+                                                {trade.pair || 'UNKNOWN'}
+                                            </h3>
+                                            <p className={`text-[13px] font-medium leading-tight mt-1 ${isDarkMode ? 'text-zinc-400' : 'text-slate-500'}`}>
+                                                {trade.direction || 'Trade'}{displayDate ? ` · ${displayDate}` : ''}
+                                            </p>
+                                        </div>
+                                        <span className={`text-[16px] font-black jfx-value-mono tracking-tight shrink-0 ${pnl < 0 ? 'text-[#ff4f64]' : pnl > 0 ? 'text-emerald-400' : (isDarkMode ? 'text-zinc-400' : 'text-slate-500')}`}>
+                                            {rowPnL}
+                                        </span>
+                                    </button>
+                                );
+                            })}
+                        </div>
+                    </div>
+                </>
+            )}
         </div>
     );
 };
 
 // Hoisted to module level: stable identity across Journal renders, so rows
 // never unmount/remount (no flash frames) and swipe state survives.
-const MobileTradeCard: React.FC<{ trade: Trade; onToggle: () => void; isSelected: boolean; onSelect: () => void; onDelete: (id: string) => void; onLink: () => void; showCheckbox: boolean; isDarkMode: boolean; currencySymbol: string }> = ({ trade, onToggle, isSelected, onSelect, onDelete, onLink, showCheckbox, isDarkMode, currencySymbol }) => {
+const MobileTradeCard: React.FC<{ trade: Trade; onToggle: () => void; isSelected: boolean; onSelect: () => void; onDelete: (id: string) => void; onEdit: (trade: Trade) => void; showCheckbox: boolean; isDarkMode: boolean; currencySymbol: string }> = ({ trade, onToggle, isSelected, onSelect, onDelete, onEdit, showCheckbox, isDarkMode, currencySymbol }) => {
     const [swipeX, setSwipeX] = useState(0);
     const [dragging, setDragging] = useState(false);
     const touchStartX = React.useRef<number | null>(null);
@@ -704,27 +885,27 @@ const MobileTradeCard: React.FC<{ trade: Trade; onToggle: () => void; isSelected
 
     return (
         <div className="relative overflow-hidden">
-            {/* Swipe-right: link-to-setup action revealed on the left (only side mounted while swiping right) */}
+            {/* Swipe-right: delete */}
             {(dragging || swipeX !== 0) && swipeX >= 0 && (
                 <div className="absolute left-0 top-0 bottom-0 w-[76px] flex items-center justify-start pl-1">
-                    <button
-                        aria-label="Link to setup"
-                        onClick={(e) => { e.stopPropagation(); setSwipeX(0); onLink(); }}
-                        className="w-[60px] h-[44px] rounded-xl bg-violet-600 text-white flex items-center justify-center shadow-lg active:scale-95 transition-transform"
-                    >
-                        <Link size={20} />
-                    </button>
-                </div>
-            )}
-            {/* Swipe-left: delete action revealed on the right (only side mounted while swiping left) */}
-            {(dragging || swipeX !== 0) && swipeX <= 0 && (
-                <div className="absolute right-0 top-0 bottom-0 w-[76px] flex items-center justify-end pr-1">
                     <button
                         aria-label="Delete trade"
                         onClick={(e) => { e.stopPropagation(); if (window.confirm('Delete this trade?')) { onDelete(trade.id); } }}
                         className="w-[60px] h-[44px] rounded-xl bg-[#ff4f64] text-white flex items-center justify-center shadow-lg active:scale-95 transition-transform"
                     >
                         <Trash2 size={20} />
+                    </button>
+                </div>
+            )}
+            {/* Swipe-left: edit */}
+            {(dragging || swipeX !== 0) && swipeX <= 0 && (
+                <div className="absolute right-0 top-0 bottom-0 w-[76px] flex items-center justify-end pr-1">
+                    <button
+                        aria-label="Edit trade"
+                        onClick={(e) => { e.stopPropagation(); setSwipeX(0); onEdit(trade); }}
+                        className="w-[60px] h-[44px] rounded-xl bg-[#FF4F01] text-white flex items-center justify-center shadow-lg active:scale-95 transition-transform"
+                    >
+                        <Pencil size={18} />
                     </button>
                 </div>
             )}
@@ -764,7 +945,7 @@ const MobileTradeCard: React.FC<{ trade: Trade; onToggle: () => void; isSelected
                     {trade.direction || 'Trade'}{displayDate ? ` · ${displayDate}` : ''}
                 </p>
             </div>
-            <div className="text-right shrink-0">
+            <div className="text-right shrink-0 flex flex-col items-end">
                 <span className={`text-[16px] sm:text-[17px] font-black jfx-value-mono tracking-tight ${
                     pnl < 0 ? 'text-[#ff4f64]' : pnl > 0 ? 'text-emerald-400' : (isDarkMode ? 'text-zinc-400' : 'text-slate-500')
                 }`}>
@@ -776,7 +957,24 @@ const MobileTradeCard: React.FC<{ trade: Trade; onToggle: () => void; isSelected
     );
 };
 
-const Journal: React.FC<JournalProps> = ({ isDarkMode, trades, onUpdateTrade, onBatchUpdateTrades, onDeleteTrades, onEditTrade, userProfile, onViewChange, isLoading = false, offlineQueue = [], isDemoMode = false }) => {
+const Journal: React.FC<JournalProps> = ({ 
+    isDarkMode, 
+    trades, 
+    onUpdateTrade, 
+    onBatchUpdateTrades, 
+    onDeleteTrades, 
+    onEditTrade, 
+    userProfile, 
+    onViewChange, 
+    isLoading = false, 
+    offlineQueue = [], 
+    isDemoMode = false,
+    portfolios = [],
+    activePortfolioId,
+    defaultPortfolioId,
+    activePortfolioName,
+    onSelectPortfolioId,
+}) => {
     const [searchTerm, setSearchTerm] = useState('');
     const [viewMode, setViewMode] = useState<'list' | 'calendar'>('list');
     const [expandedTradeId, setExpandedTradeId] = useState<string | null>(null);
@@ -896,6 +1094,15 @@ const Journal: React.FC<JournalProps> = ({ isDarkMode, trades, onUpdateTrade, on
             return matchesSearch && matchesDateRange;
         });
     }, [trades, searchTerm, dateRange]);
+
+    // List windowing: rendering 1000s of rows + charts on every keystroke
+    // is what made edit/delete feel frozen. Render the first page and grow
+    // on demand; edits only ever re-render the visible slice.
+    const GROUP_PAGE_SIZE = 60;
+    const [visibleGroupCount, setVisibleGroupCount] = useState(GROUP_PAGE_SIZE);
+    useEffect(() => {
+        setVisibleGroupCount(GROUP_PAGE_SIZE);
+    }, [searchTerm, dateRange, trades.length]);
 
     const groupedTrades = useMemo(() => {
         const groups: Record<string, GroupedTrade> = {};
@@ -1150,7 +1357,7 @@ const Journal: React.FC<JournalProps> = ({ isDarkMode, trades, onUpdateTrade, on
                                  <div className="flex justify-between"><span className="opacity-50">Take Profit</span><span className="font-mono font-bold text-emerald-500">{trade.takeProfit.toFixed(2)}</span></div>
                                  <div className="h-px bg-current opacity-10 my-2" />
                                  {(() => {
-                                     const pipSize = trade.pair.includes('JPY') ? 0.01 : 0.0001;
+                                     const pipSize = getPipSize(trade.pair);
                                      const pipMovement = trade.exitPrice ? (trade.direction === 'Long' ? trade.exitPrice - trade.entryPrice : trade.entryPrice - trade.exitPrice) / pipSize : 0;
                                      return (
                                           <div className="flex justify-between"><span className="opacity-50">Pip Movement</span><span className={`font-bold ${pipMovement >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>{pipMovement >= 0 ? '+' : ''}{pipMovement.toFixed(2)} pip</span></div>
@@ -1703,6 +1910,7 @@ const Journal: React.FC<JournalProps> = ({ isDarkMode, trades, onUpdateTrade, on
                         onEdit={(t) => { setDetailTradeId(null); onEditTrade(t); }}
                         onDelete={(id) => { onDeleteTrades([id]); setDetailTradeId(null); }}
                         onUpdateTrade={onUpdateTrade}
+                        onViewChange={onViewChange}
                         editingComment={editingComment}
                         onBeginCommentEdit={beginCommentEdit}
                         onSaveCommentEdit={saveCommentEdit}
@@ -1804,7 +2012,7 @@ const Journal: React.FC<JournalProps> = ({ isDarkMode, trades, onUpdateTrade, on
             
             <div className={`flex-1 overflow-hidden flex flex-col ${isDarkMode ? 'bg-[#000000]' : 'bg-white'}`}>
                 {viewMode === 'calendar' ? (
-                    <CalendarView isDarkMode={isDarkMode} trades={trades} userProfile={userProfile} />
+                    <CalendarView isDarkMode={isDarkMode} trades={trades} userProfile={userProfile} onSelectTrade={(t) => setDetailTradeId(t.id)} />
                 ) : (
                     <>
                     {/* Mobile closed trade rows matching screenshot */}
@@ -1812,13 +2020,28 @@ const Journal: React.FC<JournalProps> = ({ isDarkMode, trades, onUpdateTrade, on
                         {filteredTrades.length === 0 ? (
                             <div className="flex flex-col items-center justify-center py-14 px-6 text-center rounded-2xl border border-dashed border-zinc-700/60 bg-zinc-900/20 my-3">
                                 <div className="w-12 h-12 rounded-2xl bg-zinc-900 border border-zinc-800 flex items-center justify-center mb-3 text-zinc-500"><Search size={20} /></div>
-                                <p className="text-[13px] font-black tracking-tight text-white">No trades found</p>
-                                <p className="text-[12px] font-medium leading-relaxed text-zinc-500 mt-1 max-w-[28ch]">Try adjusting your search or date filter — or log your first trade to get started.</p>
-                                <button onClick={() => onViewChange('log-trade')} className="mt-4 h-9 px-5 rounded-xl bg-[#FF4F01] text-white text-[12px] font-black tracking-wide shadow-[0_4px_16px_rgba(255,79,1,0.25)]">Log Trade</button>
+                                <p className="text-[13px] font-black tracking-tight text-white">
+                                    {searchTerm || dateRange ? "No trades match filter" : (activePortfolioName ? `No trades in ${activePortfolioName}` : "No trades found")}
+                                </p>
+                                <p className="text-[12px] font-medium leading-relaxed text-zinc-500 mt-1 max-w-[32ch]">
+                                    {searchTerm || dateRange 
+                                        ? "Try adjusting your search or date filter." 
+                                        : activePortfolioId && activePortfolioId !== 'all'
+                                            ? `This portfolio has no trades yet. Log manual trades to get started.`
+                                            : "Try adjusting your search or date filter — or log manual trades to get started."}
+                                </p>
+                                <div className="flex flex-wrap items-center justify-center gap-2 mt-4">
+                                    <button 
+                                        onClick={() => onViewChange('log-trade')} 
+                                        className="h-9 px-4 rounded-xl bg-[#FF4F01] text-white text-[12px] font-black tracking-wide shadow-[0_4px_16px_rgba(255,79,1,0.25)] flex items-center gap-1.5"
+                                    >
+                                        Log Trade
+                                    </button>
+                                </div>
                             </div>
                         ) : (
                             <>
-                                {groupedTrades.map((group) => (
+                                {groupedTrades.slice(0, visibleGroupCount).map((group) => (
                                     group.type === 'pending' ? (
                                         <div key={group.id} className="flex items-center gap-2 py-3 px-3 border-b border-indigo-500/20 bg-indigo-500/5 min-h-[44px]">
                                             <RefreshCw size={14} className="text-indigo-500 animate-spin shrink-0" />
@@ -1837,18 +2060,26 @@ const Journal: React.FC<JournalProps> = ({ isDarkMode, trades, onUpdateTrade, on
                                             <div>
                                                 {group.trades.map((trade) => (
                                                     <div key={`mob-${group.id}-${trade.id}`}>
-                                                        <MobileTradeCard trade={trade} isDarkMode={isDarkMode} currencySymbol={userProfile?.currencySymbol || '$'} isSelected={selectedIds.includes(trade.id)} onSelect={() => handleSelectOne(trade.id)} onToggle={() => setDetailTradeId(trade.id)} onDelete={(id) => { onDeleteTrades([id]); }} showCheckbox={isLinkMode} onLink={() => { setIsLinkMode(true); const willBe = selectedIds.includes(trade.id) ? selectedIds : [...selectedIds, trade.id]; if (!selectedIds.includes(trade.id)) handleSelectOne(trade.id); if (willBe.length >= 2) setIsLinkModalOpen(true); }} />
+                                                        <MobileTradeCard trade={trade} isDarkMode={isDarkMode} currencySymbol={userProfile?.currencySymbol || '$'} isSelected={selectedIds.includes(trade.id)} onSelect={() => handleSelectOne(trade.id)} onToggle={() => setDetailTradeId(trade.id)} onDelete={(id) => { onDeleteTrades([id]); }} onEdit={(tr) => onEditTrade(tr)} showCheckbox={isLinkMode} />
                                                     </div>
                                                 ))}
                                             </div>
                                         </div>
                                     ) : (
                                         <div key={group.id}>
-                                            <MobileTradeCard trade={group.trades[0]} isDarkMode={isDarkMode} currencySymbol={userProfile?.currencySymbol || '$'} isSelected={selectedIds.includes(group.trades[0].id)} onSelect={() => handleSelectOne(group.trades[0].id)} onToggle={() => setDetailTradeId(group.trades[0].id)} onDelete={(id) => { onDeleteTrades([id]); }} showCheckbox={isLinkMode} onLink={() => { setIsLinkMode(true); const gid = group.trades[0].id; const willBe = selectedIds.includes(gid) ? selectedIds : [...selectedIds, gid]; if (!selectedIds.includes(gid)) handleSelectOne(gid); if (willBe.length >= 2) setIsLinkModalOpen(true); }} />
+                                            <MobileTradeCard trade={group.trades[0]} isDarkMode={isDarkMode} currencySymbol={userProfile?.currencySymbol || '$'} isSelected={selectedIds.includes(group.trades[0].id)} onSelect={() => handleSelectOne(group.trades[0].id)} onToggle={() => setDetailTradeId(group.trades[0].id)} onDelete={(id) => { onDeleteTrades([id]); }} onEdit={(tr) => onEditTrade(tr)} showCheckbox={isLinkMode} />
                                         </div>
                                     )
                                 ))}
-                                <p className="text-center text-[10px] font-bold tracking-widest uppercase text-zinc-600 py-3">Showing {filteredTrades.length} of {trades.length}</p>
+                                <p className="text-center text-[10px] font-bold tracking-widest uppercase text-zinc-600 py-3">Showing {Math.min(visibleGroupCount, groupedTrades.length)} of {groupedTrades.length} groups · {filteredTrades.length} of {trades.length} trades</p>
+                                {visibleGroupCount < groupedTrades.length && (
+                                    <button
+                                        onClick={() => setVisibleGroupCount(c => c + GROUP_PAGE_SIZE)}
+                                        className="mx-auto mb-4 h-10 px-6 rounded-xl bg-white/[0.06] text-white text-[12px] font-black tracking-wide active:scale-95 transition-all"
+                                    >
+                                        Show more ({groupedTrades.length - visibleGroupCount} left)
+                                    </button>
+                                )}
                             </>
                         )}
                     </div>
@@ -1877,15 +2108,15 @@ const Journal: React.FC<JournalProps> = ({ isDarkMode, trades, onUpdateTrade, on
                                 <EmptyState
                                     isDarkMode={isDarkMode}
                                     type="trades"
-                                    title={searchTerm || dateRange ? "No Trades Match Your Filter" : "Your Journal is Empty"}
-                                    description={searchTerm || dateRange ? "Try adjusting your search or date range to find trades." : "Start logging your trades to track your trading performance and build your trading journal."}
+                                    title={searchTerm || dateRange ? "No Trades Match Your Filter" : (activePortfolioName ? `No Trades in ${activePortfolioName}` : "Your Journal is Empty")}
+                                    description={searchTerm || dateRange ? "Try adjusting your search or date range to find trades." : (activePortfolioId && activePortfolioId !== 'all' ? `This portfolio (${activePortfolioName}) doesn't have any trades yet. Log manual trades to get started.` : "Start logging your trades to track your trading performance and build your trading journal.")}
                                     action={!searchTerm && !dateRange ? {
-                                        label: "Log Your First Trade",
+                                        label: "Log Trade",
                                         onClick: () => onViewChange('log-trade')
                                     } : undefined}
                                 />
                             ) : (
-                                groupedTrades.map(group => {
+                                groupedTrades.slice(0, visibleGroupCount).map(group => {
                                     if (group.type === 'pending') {
                                         const trade = group.trades[0];
                                         return (
@@ -1991,12 +2222,22 @@ const Journal: React.FC<JournalProps> = ({ isDarkMode, trades, onUpdateTrade, on
                                             </div>
                                             {isExpanded && (
                                                 <div className="space-y-0 py-0.5">
-                                                    {group.trades.map((trade, idx) => renderTradeRow(trade, true, idx === 0, idx === group.trades.length - 1, `${group.id}-trade-${trade.id}-${idx}`))}
+                                                    {group.trades.map((trade, idx) => renderTradeRow(trade, true, idx === 0, idx === group.trades.length - 1, `${group.id}-trade-${trade.id}`))}
                                                 </div>
                                             )}
                                         </div>
                                     );
                                 })
+                            )}
+                            {visibleGroupCount < groupedTrades.length && (
+                                <div className="hidden sm:flex justify-center py-4">
+                                    <button
+                                        onClick={() => setVisibleGroupCount(c => c + GROUP_PAGE_SIZE)}
+                                        className="h-10 px-6 rounded-xl bg-white/[0.06] text-white text-[12px] font-black tracking-wide active:scale-95 transition-all"
+                                    >
+                                        Show more ({groupedTrades.length - visibleGroupCount} groups left)
+                                    </button>
+                                </div>
                             )}
                         </div>
                     </div>
@@ -2004,8 +2245,22 @@ const Journal: React.FC<JournalProps> = ({ isDarkMode, trades, onUpdateTrade, on
                 )}
             </div>
 
-            {/* Link Setup Modal */}
-            {isLinkModalOpen && (
+            {/* Link Setup Modal — new minimal card (old modal kept below as fallback) */}
+            {isLinkModalOpen && USE_NEW_LINK_CARD && (
+                <LinkTradesCard
+                    count={selectedIds.length}
+                    setupName={draftSetupName}
+                    onSetupNameChange={setDraftSetupName}
+                    placeholderName={selectedSetupSummary?.setupName || 'EURUSD 3-Trade Setup'}
+                    pairCount={selectedSetupSummary ? new Set(selectedTrades.map(t => t.pair)).size : undefined}
+                    mixedState={selectedSetupSummary?.mixedSetupState}
+                    alreadyLinked={selectedSetupSummary?.hasExistingSetup && !selectedSetupSummary?.mixedSetupState}
+                    isDarkMode={isDarkMode}
+                    onClose={() => { setIsLinkModalOpen(false); setSelectedIds([]); }}
+                    onConfirm={handleLinkSelected}
+                />
+            )}
+            {isLinkModalOpen && !USE_NEW_LINK_CARD && (
                 <div className="fixed inset-0 z-[300] flex items-center justify-center p-6">
                     <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => { setIsLinkModalOpen(false); setSelectedIds([]); }} />
                     <div className={`relative w-full max-w-md p-8 rounded-[32px] border shadow-2xl ${isDarkMode ? 'bg-[#000000] border-zinc-800' : 'bg-white border-slate-200'}`}>

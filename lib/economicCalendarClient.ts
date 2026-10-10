@@ -87,18 +87,36 @@ const normalizeFaireconomy = (raw: unknown): EconomicCalendarItem[] => {
   return out;
 };
 
+export const toLocalDateStr = (d: Date): string => {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
+
+export const getTodayStr = (): string => toLocalDateStr(new Date());
+
+/**
+ * Calendar window: today first, max 3 days back, 7 days ahead.
+ * Fetch covers [today-3, today+7]; display defaults to [today, today+7].
+ */
+export const getCalendarWindow = (base: Date = new Date()): { from: string; to: string; today: string } => {
+  const today = toLocalDateStr(base);
+  const fromD = new Date(base);
+  fromD.setDate(base.getDate() - 3);
+  const toD = new Date(base);
+  toD.setDate(base.getDate() + 7);
+  return { from: toLocalDateStr(fromD), to: toLocalDateStr(toD), today };
+};
+
 const filterByRange = (events: EconomicCalendarItem[], from?: string, to?: string) => {
   if (!from && !to) return events;
-  const ranged = events.filter((e) => {
+  return events.filter((e) => {
     if (!e?.date) return false;
     if (from && e.date < from) return false;
     if (to && e.date > to) return false;
     return true;
   });
-  // The CDN only ever holds "this week". If the requested window doesn't
-  // overlap it (e.g. +14 days ahead), return everything rather than empty
-  // so the widget still shows data instead of "no events".
-  return ranged.length > 0 ? ranged : events;
 };
 
 /**
@@ -130,9 +148,19 @@ export const fetchEconomicCalendar = async (
     const qs = params.toString() ? `?${params.toString()}` : '';
 
     // 1) Hosted backend (works on web via relative URL, on native via absolute URL)
+    // Attach the session JWT when signed in; the endpoint requires auth and
+    // the client falls back to direct CDN otherwise.
     try {
       const url = apiUrl(`/api/economic-calendar${qs}`);
-      const res = await fetchWithTimeout(url);
+      let authHeader: Record<string, string> = {};
+      try {
+        const { getSessionToken } = await import('./supabase');
+        const token = await getSessionToken();
+        if (token) authHeader = { Authorization: `Bearer ${token}` };
+      } catch {
+        /* signed out — fall through to unauthenticated request + CDN fallback */
+      }
+      const res = await fetchWithTimeout(url, 12000, Object.keys(authHeader).length > 0 ? { headers: authHeader } : undefined);
       const payload = await res.json().catch(() => ({} as any));
       if (res.ok && !payload?.error) {
         const data = Array.isArray(payload?.data)

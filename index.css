@@ -138,6 +138,10 @@ body {
 .safe-area-inset-bottom { padding-bottom: env(safe-area-inset-bottom); }
 .pb-nav { padding-bottom: calc(5.25rem + env(safe-area-inset-bottom)); }
 .pb-nav-plus-fab { padding-bottom: calc(9rem + env(safe-area-inset-bottom)); }
+/* Analytics fullscreen takeover — lock bg scroll + force-hide the floating
+   MobileNav island even if the React event listener misses (CSS fallback). */
+.jfx-fullscreen-open { overflow: hidden; }
+.jfx-fullscreen-open .jfx-mobile-nav { display: none !important; }
 * { -webkit-tap-highlight-color: transparent; }
 button, a { touch-action: manipulation; }
 button, [role="button"], a { min-height: 44px; }
@@ -632,10 +636,12 @@ canvas, svg {
 .api-key-modal-layer {
   position: fixed;
   inset: 0;
-  z-index: 80;
+  z-index: 9999 !important;
   display: grid;
   place-items: center;
   overflow-y: auto;
+  pointer-events: auto !important;
+  touch-action: pan-y;
 }
 
 .api-key-modal-card {
@@ -719,20 +725,36 @@ canvas, svg {
    becomes a compact stat strip, sections ride a sticky chip rail, and the
    primary Save action docks in the thumb zone above the island nav.
    8pt grid · 60/30/10 · 44pt targets · 16px inputs (no iOS zoom). */
+.mobile-settings {
+  width: 100% !important;
+  max-width: 100% !important;
+  overflow-x: hidden !important;
+  box-sizing: border-box !important;
+}
 .mobile-settings > div {
   height: auto !important;
   min-height: 0 !important;
-  overflow: visible !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  overflow-x: hidden !important;
+  box-sizing: border-box !important;
 }
 .mobile-settings > div > div {
   height: auto !important;
+  width: 100% !important;
+  max-width: 100% !important;
   display: flex !important;
   flex-direction: column !important;
   padding: 0 12px 16px !important;
   gap: 12px !important;
+  overflow-x: hidden !important;
+  box-sizing: border-box !important;
 }
 .mobile-settings .settings-content-scale {
   zoom: 1 !important; /* desktop compacts to 0.78 — mobile stays readable */
+  width: 100% !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
 }
 
 /* Header card removed on mobile — nav bar owns the title, plan/sync/trades
@@ -748,14 +770,20 @@ canvas, svg {
 .mobile-settings .grid[class*="lg:grid-cols"],
 .mobile-settings .grid[class*="md:grid-cols"],
 .mobile-settings .grid[class*="xl:grid-cols"] {
-  grid-template-columns: 1fr !important;
+  grid-template-columns: minmax(0, 1fr) !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
 }
 
-/* Section rail → minimal segmented control: one quiet bar, three equal
-   text-only segments, active segment filled orange. No float, no scroll. */
+/* Section rail → minimal segmented control: one quiet bar, equal
+   text-only segments, active segment filled orange. Scrolls safely if the
+   viewport ever squeezes narrower than the labels (tabs can never strand
+   off-screen with no way to reach them). */
 .mobile-settings aside {
   flex-direction: row !important;
-  overflow-x: visible !important;
+  overflow-x: auto !important;
   margin: 0 !important;
   padding: 4px !important;
   gap: 4px !important;
@@ -764,6 +792,8 @@ canvas, svg {
   border: none !important;
   border-radius: 16px !important;
   box-shadow: none !important;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
 .mobile-settings aside::-webkit-scrollbar { display: none; }
 .mobile-settings aside > div:first-child,  /* "Sections" label */
@@ -772,11 +802,11 @@ canvas, svg {
 }
 .mobile-settings aside > button {
   flex: 1 1 0 !important;
-  min-width: 0 !important;
+  min-width: 76px !important;
   align-items: center;
   justify-content: center;
   min-height: 0 !important;
-  padding: 9px 4px !important;
+  padding: 9px 2px !important;
   border-radius: 12px !important;
   gap: 0 !important;
   background: transparent !important;
@@ -1022,6 +1052,110 @@ canvas, svg {
 /* Mobile: the sticky save-bar dock is obsolete (FAB owns Save) — without its
    button it renders as an empty bordered rectangle, so hide the whole dock. */
 .mobile-settings main > div > div.border-t { display: none !important; }
+
+/* ── DEVELOPER TOOLS ON MOBILE ────────────────────────────────────────
+   Desktop compacts Settings (zoom .78) and counter-zooms dev tools
+   (x1.282). Mobile resets the parent to zoom 1, so neutralize the
+   counter-zoom here — otherwise every dev-tools card renders 28%
+   oversized and overflows the viewport.
+
+   The global mobile rules (.mobile-settings section, .mobile-settings
+   section div.rounded-2xl button, etc.) aggressively compact every
+   settings tab for persona/billing. Dev-tools needs its own full-size
+   treatment — override every leaking global rule with higher specificity
+   so cards, buttons, labels, and inputs stay tappable and visible. */
+
+/* 1. Neutralise the counter-zoom (parent is already zoom:1 on mobile). */
+.mobile-settings .settings-developer-tools {
+  zoom: 1 !important;
+}
+
+/* 2. Hard width containment – prevents horizontal overflow from long
+      key prefixes, curl samples, etc. Clip keeps inner overflow-x:auto
+      scrollers (e.g. the curl row) working. */
+.mobile-settings main > div,
+.mobile-settings .settings-developer-tools,
+.mobile-settings .api-keys-panel,
+.mobile-settings .devtools {
+  min-width: 0 !important;
+  max-width: 100% !important;
+  overflow-x: clip !important;
+  box-sizing: border-box !important;
+}
+.mobile-settings .devtools *,
+.mobile-settings .settings-developer-tools * {
+  min-width: 0;
+  box-sizing: border-box;
+}
+.mobile-settings .devtools .truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 3. Restore the "Developer Tools" section header.
+      The global rule `main > div > div:first-child { display:none }` hides it.
+      Show it back inside the dev-tools wrapper. */
+.mobile-settings main > div > div:first-child:has(~ .settings-developer-tools) {
+  display: flex !important;
+}
+
+/* 4. Override the global `.mobile-settings section` compaction for every
+      section inside the dev-tools tree. Higher specificity wins. */
+.mobile-settings .settings-developer-tools section.devtools,
+.mobile-settings .settings-developer-tools section,
+.mobile-settings .settings-developer-tools .api-keys-panel {
+  background: #0a0a0a !important;
+  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+  border-radius: 20px !important;
+  padding: 16px !important;
+  box-shadow: none !important;
+}
+
+/* 5. Inner guide card + mobile key cards: comfortable spacing. */
+.mobile-settings .settings-developer-tools section section,
+.mobile-settings .settings-developer-tools .api-keys-panel section,
+.mobile-settings .settings-developer-tools div.rounded-2xl {
+  padding: 14px !important;
+  border-radius: 16px !important;
+}
+
+/* 6. Form inputs and labels inside dev-tools: readable text */
+.mobile-settings .settings-developer-tools label {
+  font-size: 11px !important;
+}
+
+.mobile-settings .settings-developer-tools input,
+.mobile-settings .settings-developer-tools select {
+  font-size: 13px !important;
+}
+
+/* 7. Code inside dev tools: maintain horizontal monospace display */
+.mobile-settings .settings-developer-tools code {
+  white-space: nowrap !important;
+  word-break: normal !important;
+  overflow-wrap: normal !important;
+}
+
+/* 8. Scope pills */
+.mobile-settings .settings-developer-tools .rounded-full {
+  border-radius: 9999px !important;
+}
+
+/* API-key modals render in a portal (outside .mobile-settings), so they
+   need their own small-screen treatment: full-width sheet, tighter pad. */
+@media (max-width: 640px) {
+  .api-key-modal-layer {
+    padding: 16px;
+    place-items: center !important;
+    z-index: 9999 !important;
+  }
+  .api-key-modal-card {
+    width: 100%;
+    max-height: calc(100dvh - 32px);
+    border-radius: 20px;
+  }
+}
 
 /* ── PURE BLACK ENFORCEMENT — every page + every card = #000000 ── */
 html, body, #root {

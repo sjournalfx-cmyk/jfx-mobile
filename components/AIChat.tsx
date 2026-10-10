@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Trade, UserProfile, DailyBias, EASession, Note } from '../types';
+import { Trade, UserProfile, DailyBias, EASession, Note, Goal } from '../types';
 import { modalResearchService, ModalModelType, getAssistantMode, AssistantContextSummary, describeAiError } from '../services/nvidiaAiService';
 import { browserSpeechService } from '../services/voiceInputService';
 import { calculateStats } from '../lib/statsUtils';
@@ -467,6 +467,8 @@ interface AIChatProps {
   eaSession?: EASession | null;
   lastKnownBridgeBalance?: import('../lib/bridgeBalance').StoredBridgeBalance | number | null;
   isBridgeOnline?: boolean;
+  notes?: Note[];
+  goals?: Goal[];
   onAddNote?: (note: Note) => Promise<Note | undefined>;
   onOpenSettings?: () => void;
   onBackToHome?: () => void;
@@ -551,7 +553,7 @@ const MessageRow = React.memo(({ message, isDarkMode, userProfile, renderMessage
       initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.3, ease: "easeOut" }}
-      className={`group flex w-full px-4 py-2 hover:bg-zinc-50/50 dark:hover:bg-white/5 transition-colors ${isUser ? 'bg-zinc-50/30 dark:bg-white/[0.02]' : ''}`}
+      className={`group flex w-full px-4 py-2 hover:bg-zinc-50/50 dark:hover:bg-white/5 transition-colors ${isUser ? 'bg-zinc-100 dark:bg-[#0a0a0a]' : ''}`}
     >
       <div className="flex gap-4 max-w-4xl mx-auto w-full">
         {/* Avatar */}
@@ -952,7 +954,22 @@ const formatForexFactoryCalendarMarkdown = (events: ForexFactoryEvent[]): string
 };
 
 // --- Slash Commands --
-const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], userProfile, dailyBias = [], eaSession, lastKnownBridgeBalance, isBridgeOnline = false, onAddNote, onOpenSettings, onBackToHome }) => {
+const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], userProfile, dailyBias = [], eaSession, lastKnownBridgeBalance, isBridgeOnline = false, notes = [], goals = [], onAddNote, onOpenSettings, onBackToHome }) => {
+  // Full mentor context: notebook + goals ride as props, live open positions
+  // come from the already-connected EA session. Rules checklist is read from
+  // localStorage inside the AI service at send time (always fresh).
+  const mentorExtraContext = useMemo(() => ({
+    notes,
+    goals,
+    openPositions: (eaSession?.data?.openPositions ?? []).map((p) => ({
+      symbol: p.symbol,
+      side: p.type,
+      volume: p.volume,
+      openPrice: p.open_price,
+      currentPrice: p.current_price,
+      profit: p.profit,
+    })),
+  }), [notes, goals, eaSession]);
   const challengeOptions = useMemo(() => ([
     { id: 'emotions', label: 'Emotional Trading', desc: 'FOMO, revenge trading, fear of missing out', icon: <Brain size={20} /> },
     { id: 'discipline', label: 'Lack of Discipline', desc: 'Skipping trades, not following rules', icon: <ListChecks size={20} /> },
@@ -1699,7 +1716,8 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
           streamedTextRef.current = partial;
           setMessages(prev => prev.map(m => m.id === streamId ? { ...m, content: partial } : m));
         },
-        abortControllerRef.current.signal
+        abortControllerRef.current.signal,
+        { extraContext: mentorExtraContext }
       );
       processResponse(res.text, (Date.now() + 1).toString(), {
         replaceId: streamId,
@@ -1997,7 +2015,8 @@ FORMAT REQUIREMENTS
         selectedModel,
         false,
         undefined,
-        abortControllerRef.current.signal
+        abortControllerRef.current.signal,
+        { extraContext: mentorExtraContext }
       );
       processResponse(res.text, (Date.now() + 1).toString(), {
         isDeepAnalysis: true,
@@ -2168,7 +2187,8 @@ ${strategyProfile.whyITrade}`;
         selectedModel,
         true,
         undefined,
-        abortControllerRef.current.signal
+        abortControllerRef.current.signal,
+        { extraContext: mentorExtraContext }
       );
       processResponse(res.text, Date.now().toString(), {
         isDeepAnalysis: true,
@@ -3035,12 +3055,7 @@ ${strategyProfile.whyITrade}`;
               animate={{ opacity: 1, y: 0 }}
               className="flex items-center gap-2 px-4 py-2"
             >
-              <div className="flex items-center gap-4 max-w-4xl mx-auto w-full">
-                <div className="shrink-0 mt-1">
-                  <div className="w-8 h-8 rounded-full bg-black dark:bg-black flex items-center justify-center">
-                    <AssistantIcon size={16} className="text-white" />
-                  </div>
-                </div>
+              <div className="flex items-center gap-4 max-w-4xl mx-auto w-full pl-12">
                 <div className="flex items-center gap-2">
                 <div className="flex gap-1">
                     {[0, 1, 2].map(i => (
@@ -3404,7 +3419,7 @@ ${strategyProfile.whyITrade}`;
                 ].map(m => {
                   const active = selectedChatModelId === m.id;
                   return (
-                    <button key={m.id} onClick={() => { setSelectedChatModelId(m.id); setShowModelDrawer(false); addToast(`Model: ${m.label}`); }} className={`w-full text-left px-4 py-3.5 rounded-2xl border flex items-center justify-between transition-all ${active ? (isDarkMode ? 'bg-white text-black border-white' : 'bg-slate-900 text-white border-slate-900') : (isDarkMode ? 'bg-zinc-800 border-zinc-700 text-white' : 'bg-slate-50 border-slate-200 text-slate-900')}`}>
+                    <button key={m.id} onClick={() => { setSelectedChatModelId(m.id); setShowModelDrawer(false); addToast({ type: 'info', title: 'Model Changed', message: `Model: ${m.label}` }); }} className={`w-full text-left px-4 py-3.5 rounded-2xl border flex items-center justify-between transition-all ${active ? (isDarkMode ? 'bg-white text-black border-white' : 'bg-slate-900 text-white border-slate-900') : (isDarkMode ? 'bg-zinc-800 border-zinc-700 text-white' : 'bg-slate-50 border-slate-200 text-slate-900')}`}>
                       <div className="min-w-0 flex-1"><div className="text-[14px] font-semibold flex items-center gap-2 flex-wrap">{m.label} <span className={`text-[9px] px-1.5 py-0.5 rounded font-bold tracking-widest ${active ? 'bg-white/20' : isDarkMode ? 'bg-zinc-700 text-zinc-300' : 'bg-slate-200 text-slate-600'}`}>{m.badge}</span><span className={`text-[9px] px-1.5 py-0.5 rounded-full font-medium tracking-wide ${active ? 'bg-black/10 text-black/60' : isDarkMode ? 'bg-zinc-700/60 text-zinc-400' : 'bg-slate-100 text-slate-500'}`}>{(m as any).provider}</span></div><div className={`text-xs mt-0.5 ${active ? 'opacity-70' : isDarkMode ? 'text-zinc-400' : 'text-slate-500'}`}>{m.desc}</div><div className={`text-[10px] mt-1 font-mono truncate ${active ? 'opacity-50' : 'opacity-40'}`}>{m.id}</div></div>
                       {active && <Check size={18} className="shrink-0 ml-3" />}
                     </button>

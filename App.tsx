@@ -7,7 +7,7 @@ import Journal from './components/Journal';
 import Auth from './components/Auth';
 import BetaSplash from './components/BetaSplash';
 
-import { Trade, Note, DailyBias, UserProfile } from './types';
+import { Trade, Note, DailyBias, UserProfile, Goal } from './types';
 import Onboarding from './components/Onboarding';
 import Settings from './components/Settings';
 import EASetup from './components/EASetup';
@@ -19,7 +19,7 @@ import { useLocalStorage } from './hooks/useLocalStorage';
 import { getSASTDateTime } from './lib/timeUtils';
 import { buildAnalyticsAiSnapshot } from './lib/analyticsAiSnapshot';
 import { buildPsychologyInsightsPrompt, extractSectionBody, getPsychologyInsightsDayKey, getPsychologyInsightsScopeKey, PSYCHOLOGY_INSIGHTS_STORAGE_KEY, type PsychologyInsightsCache } from './lib/psychologyInsights';
-import { dataService } from './services/dataService';
+import { dataService, removeTradePortfolioOverlays, isTradeInPortfolio, writeTradePortfolioOverlays, writeTradePortfolioOverlay } from './services/dataService';
 import { modalResearchService } from './services/nvidiaAiService';
 import { ToastProvider, useToast } from './components/ui/Toast';
 import { BrandedLoader } from './components/ui/BrandedLoader';
@@ -44,9 +44,11 @@ const posthog = {
   reset: (..._args: any[]) => {},
 };
 import { getSafePnL } from './lib/trade-normalization';
+import { recordSaveReceipt, type AddTradeOutcome } from './lib/saveReceipt';
 import { normalizeThemePreference } from './lib/theme';
 import { demoDailyBias, demoEASession, demoNotes, demoTrades, getDemoProfile } from './lib/demoData';
 import { resolveBridgeBackedBalance } from './lib/bridgeBalance';
+import { useCtraderLiveBalance } from './hooks/useCtraderLiveBalance';
 
 // Lazy load heavy components for performance
 const Analytics = safeLazy(() => import('./components/Analytics'));
@@ -59,7 +61,7 @@ const AppContent: React.FC = () => {
   const [currentView, setCurrentView] = useState(() => {
     return 'dashboard';
   });
-  const [settingsTab, setSettingsTab] = useState<'profile' | 'account' | 'appearance' | 'billing' | 'security' | 'help'>('profile');
+  const [settingsTab, setSettingsTab] = useState<'profile' | 'account' | 'appearance' | 'billing' | 'security' | 'developer-tools' | 'help'>('profile');
   const { addToast } = useToast();
   const [isDemoMode, setIsDemoMode] = useLocalStorage<boolean>('jfx_demo_mode', false);
   const [showBetaSplash, setShowBetaSplash] = useState(() => {
@@ -103,7 +105,7 @@ const AppContent: React.FC = () => {
   // Shared OAuth-code handler: used by the web ?code= return AND the native
   // deep-link return (jfxjournal://ctrader-callback?code= via appUrlOpen).
   const seenOAuthCodes = React.useRef(new Set<string>());
-  const handleOAuthCode = React.useCallback(async (code: string) => {
+  const handleOAuthCode = React.useCallback(async (code: string, state: string | null = null) => {
     if (!code || seenOAuthCodes.current.has(code)) return;
     seenOAuthCodes.current.add(code);
 
@@ -114,7 +116,7 @@ const AppContent: React.FC = () => {
     let ok = false;
       let errDetail = '';
       try {
-        const result = await exchangeCode(code);
+        const result = await exchangeCode(code, state);
         if (typeof result === 'object' && result !== null) {
           ok = (result as any).ok === true;
           errDetail = (result as any).error || '';
@@ -155,6 +157,9 @@ const AppContent: React.FC = () => {
 
   // Web OAuth return (?code= in URL).
   useEffect(() => {
+    // Supabase Google OAuth returns to /auth/callback?code= (auto-exchanged
+    // by supabase-js session detection) — never a cTrader code.
+    if (window.location.pathname === '/auth/callback') return;
     const params = new URLSearchParams(window.location.search);
     const code = params.get('code');
     if (!code || params.has('ctrader_ready')) return;
@@ -163,9 +168,61 @@ const AppContent: React.FC = () => {
     // React 18 StrictMode runs effects twice in dev (mount → unmount → mount).
     // Clearing the URL here means the second invocation finds no ?code= and
     // exits via the guard above, so the single-use OAuth code is only sent once.
+    const state = params.get('state');
     window.history.replaceState({}, '', window.location.pathname);
-    void handleOAuthCode(code);
+    void handleOAuthCode(code, state);
   }, [handleOAuthCode]);
+
+  // Google OAuth return (site.jfxjournal.app://auth-callback?code=...).
+  // Completes the PKCE code exchange, closes the Custom Tab and signs in.
+  const handleGoogleOAuthReturn = React.useCallback(async (code: string | null, oauthError: string | null) => {
+    // Close the Custom Tab opened for Google sign-in first.
+    const closeBrowser = () => {
+      void import('@capacitor/browser').then(({ Browser }) => Browser.close().catch(() => {})).catch(() => {});
+    };
+    if (oauthError) {
+      addToast({
+        type: 'error',
+        title: 'Google Sign-In Failed',
+        message: oauthError,
+        duration: 7000,
+      });
+      closeBrowser();
+      return;
+    }
+    if (!code) {
+      addToast({
+        type: 'info',
+        title: 'Sign-In Cancelled',
+        message: 'Google sign-in was cancelled. Try again when ready.',
+        duration: 5000,
+      });
+      closeBrowser();
+      return;
+    }
+    try {
+      const { supabase } = await import('./lib/supabase');
+      const { error } = await supabase.auth.exchangeCodeForSession(code);
+      if (error) throw error;
+      const { data: { user } } = await supabase.auth.getUser();
+      if (user) {
+        setUserId(user.id);
+        setUserEmail(user.email || '');
+        await loadUserData(user.id);
+        setIsAuthenticated(true);
+        posthog.identify(user.id, { email: user.email || '' });
+      }
+    } catch (e: any) {
+      addToast({
+        type: 'error',
+        title: 'Google Sign-In Failed',
+        message: e?.message || 'Could not complete sign-in. Please try again.',
+        duration: 7000,
+      });
+    } finally {
+      closeBrowser();
+    }
+  }, [addToast, loadUserData, setIsAuthenticated, setUserEmail, setUserId]);
 
   // Native deep-link OAuth return (jfxjournal://ctrader-callback?code=...).
   // Fired when the system browser bounces back into the installed app.
@@ -177,9 +234,20 @@ const AppContent: React.FC = () => {
         listener = await CapApp.addListener('appUrlOpen', (data: { url: string }) => {
           try {
             const url = data?.url || '';
+            // Google sign-in return — handled separately from cTrader.
+            if (url.startsWith('site.jfxjournal.app://auth-callback')) {
+              const query = url.includes('?') ? url.split('?').slice(1).join('?') : '';
+              const params = new URLSearchParams(query);
+              void handleGoogleOAuthReturn(
+                params.get('code'),
+                params.get('error_description') || params.get('error')
+              );
+              return;
+            }
             const query = url.includes('?') ? url.split('?').slice(1).join('?') : '';
             const deepCode = new URLSearchParams(query).get('code');
-            if (deepCode) void handleOAuthCode(deepCode);
+            const deepState = new URLSearchParams(query).get('state');
+            if (deepCode) void handleOAuthCode(deepCode, deepState);
           } catch { /* ignore malformed deep links */ }
           // Close the Custom Tab opened via Browser.open so the user returns to the app WebView
           void import('@capacitor/browser').then(({ Browser }) => Browser.close().catch(() => {})).catch(() => {});
@@ -187,7 +255,19 @@ const AppContent: React.FC = () => {
       } catch { /* @capacitor/app unavailable on web */ }
     })();
     return () => { try { listener?.remove(); } catch { /* ignore */ } };
-  }, [handleOAuthCode]);
+  }, [handleOAuthCode, handleGoogleOAuthReturn]);
+
+  // Goals for the AI mentor's full-context bundle. Fetched once per user;
+  // mentor-only (Research mode never receives private data).
+  const [goals, setGoals] = useState<Goal[]>([]);
+  useEffect(() => {
+    if (!userId || isDemoMode) { setGoals([]); return; }
+    let cancelled = false;
+    dataService.getGoals(userId)
+      .then((fetched) => { if (!cancelled) setGoals(Array.isArray(fetched) ? fetched : []); })
+      .catch(() => { if (!cancelled) setGoals([]); });
+    return () => { cancelled = true; };
+  }, [userId, isDemoMode]);
 
 
   // Track view changes as pageviews — DISABLED with PostHog
@@ -230,27 +310,33 @@ const {
     findLinkCollision,
   } = usePortfolios(isDemoMode ? null : userId);
   // Portfolio scoping: legacy trades without a portfolio live in Default.
-  // Fail open (show all) while the store is still resolving ids.
+  // Fail open (show all) while the store is still resolving ids or when 'all' is chosen.
   const portfolioTrades = useMemo(() => {
-    if (!activePortfolioId || !defaultPortfolioId) return trades;
-    return trades.filter(t => (t.portfolio_id || defaultPortfolioId) === activePortfolioId);
+    if (!activePortfolioId || activePortfolioId === 'all') return trades;
+    return trades.filter(t => isTradeInPortfolio(t.portfolio_id, activePortfolioId, defaultPortfolioId));
   }, [trades, activePortfolioId, defaultPortfolioId]);
+
   const tradeCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const t of trades) {
-      const pid = t.portfolio_id || defaultPortfolioId || 'default';
-      counts[pid] = (counts[pid] || 0) + 1;
+      for (const p of portfolios) {
+        if (isTradeInPortfolio(t.portfolio_id, p.id, defaultPortfolioId)) {
+          counts[p.id] = (counts[p.id] || 0) + 1;
+        }
+      }
     }
     return counts;
-  }, [trades, defaultPortfolioId]);
+  }, [trades, portfolios, defaultPortfolioId]);
+
   // Live balance per portfolio: starting balance + realized PnL of its completed trades.
   const portfolioBalances = useMemo(() => {
     const out: Record<string, number> = {};
     for (const p of portfolios) {
-      const start = p.startingBalance ?? (((p.isDefault || p.id === defaultPortfolioId) ? activeUserProfile?.initialBalance : undefined) ?? 0);
+      const isDef = p.isDefault || p.id === defaultPortfolioId || p.id === 'default';
+      const start = p.startingBalance ?? (isDef ? activeUserProfile?.initialBalance : undefined) ?? 0;
       let pnl = 0;
       for (const t of trades) {
-        if ((t.portfolio_id || defaultPortfolioId) !== p.id) continue;
+        if (!isTradeInPortfolio(t.portfolio_id, p.id, defaultPortfolioId)) continue;
         if (t.result === 'Pending') continue;
         pnl += t.pnl || 0;
       }
@@ -279,6 +365,19 @@ const {
   const activeNotes = isDemoMode ? demoNotes : notes;
   const activeDailyBias = isDemoMode ? demoDailyBias : dailyBias;
   const activeEaSession = isDemoMode ? demoEASession : eaSession;
+
+  // Live cTrader broker balance for the dashboard card. Prefers the cTrader
+  // account linked to the active portfolio; falls back to the account picked
+  // in Connect & Import so a connected broker still matches the card even
+  // before linking. Disabled in demo mode (demo shows demo-session math).
+  const linkedCtraderAccountId = activePortfolio?.accounts?.find(a => a.provider === 'ctrader')?.externalAccountId ?? null;
+  const selectedCtraderAccountId = useMemo(() => {
+    try { return localStorage.getItem('jfx_ctrader_selected_account'); } catch { return null; }
+    // Re-read when the portfolio or view changes (e.g. back from ea-setup).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activePortfolio?.id, currentView]);
+  const ctraderAccountId = !isDemoMode ? (linkedCtraderAccountId ?? selectedCtraderAccountId) : null;
+  const ctraderLive = useCtraderLiveBalance(ctraderAccountId);
 
   useEffect(() => {
     if (!isAuthenticated) {
@@ -541,13 +640,17 @@ const {
     }
   }, [currentView, isDemoMode]);
 
-  // Auto-enable demo mode for new users (onboarded with no trades)
+  // Auto-enable demo mode for new users (onboarded with no trades).
+  // Gated behind data load completion: on a slow cold start trades is []
+  // until Supabase/cache resolves, and flipping to demo then hides the real
+  // journal behind sample data (reported as "wiped").
   useEffect(() => {
+    if (isInitialLoading || isDataLoading) return;
     const storedDemo = localStorage.getItem('jfx_demo_mode');
     if (isAuthenticated && userProfile?.onboarded && trades.length === 0 && storedDemo === null) {
       setIsDemoMode(true);
     }
-  }, [isAuthenticated, userProfile?.onboarded, trades.length, setIsDemoMode, isDemoMode]);
+  }, [isAuthenticated, userProfile?.onboarded, trades.length, setIsDemoMode, isDemoMode, isInitialLoading, isDataLoading]);
 
   const blockDemoAction = (title: string, message = 'Demo mode is read-only. Switch back to your real journal to make changes.') => {
     addToast({
@@ -561,7 +664,12 @@ const {
   
   // Obsidian-only UI; the app no longer switches to light mode.
   const isDarkMode = true;
-  
+
+  // Latest trades mirror for post-save verification timeouts (state read
+  // outside render must not use a stale closure).
+  const tradesRef = useRef<Trade[]>([]);
+  useEffect(() => { tradesRef.current = trades; }, [trades]);
+
   // UI State
   const [isFocusMode, setIsFocusMode] = useState(false);
   const [isQuickLogOpen, setIsQuickLogOpen] = useState(false);
@@ -581,33 +689,62 @@ const {
     onConfirm: () => { }
   });
   
-  const handleAddTrade = async (trade: Trade) => {
+  // Return value drives post-save navigation in MobileLayout: anything
+  // other than 'saved'/'queued-offline'/'updated' keeps the user on the
+  // form so a blocked trade is never silently abandoned on Dashboard.
+  const handleAddTrade = async (trade: Trade): Promise<AddTradeOutcome> => {
     if (isDemoMode) {
       blockDemoAction('Cannot save trade');
-      return;
+      return 'failed';
     }
+    const destName = (pid?: string | null) =>
+      portfolios.find(p => p.id === (pid || activePortfolioId))?.name || activePortfolio?.name || 'portfolio';
+    // Manual trades can only live in manual portfolios. If a connected
+    // (cTrader/bridge) portfolio is active, an unstamped manual trade falls
+    // back to Default so it is never invisibly stamped with a foreign
+    // portfolio id and lost from the Default journal.
+    const activeIsManual = !activePortfolio || (activePortfolio.source || 'manual') === 'manual';
+    const manualTargetPid = (preferred?: string | null) => {
+      if (preferred) return preferred;
+      if (activeIsManual && activePortfolioId) return activePortfolioId;
+      return defaultPortfolioId || activePortfolioId || undefined;
+    };
+    const wasRedirectedToDefault = (preferred?: string | null) =>
+      !preferred && !activeIsManual && !!defaultPortfolioId;
     try {
       if (editingTrade && editingTrade.id) {
-        const targetPid = trade.portfolio_id || editingTrade.portfolio_id || activePortfolioId || defaultPortfolioId || undefined;
+        const targetPid = manualTargetPid(trade.portfolio_id || editingTrade.portfolio_id);
         const savedTrade = await dataService.updateTrade({ ...trade, portfolio_id: targetPid });
         const withPortfolio = (savedTrade as any)?.portfolio_id ? savedTrade : { ...savedTrade, portfolio_id: targetPid };
         setTrades(prev => prev.map(t => t.id === withPortfolio.id ? withPortfolio : t));
         setEditingTrade(null);
+        recordSaveReceipt({ at: new Date().toISOString(), kind: 'updated', detail: `${trade.pair || 'Trade'} updated in ${destName(targetPid)}` });
+        return 'updated';
       } else {
         const sastNow = getSASTDateTime();
         const [year, month] = sastNow.date.split('-').map(Number);
-        
+
         const currentPlan = normalizePlan(userProfile?.plan);
         const features = PLAN_FEATURES[currentPlan] || PLAN_FEATURES[APP_CONSTANTS.PLANS.FREE];
 
         if (userId && features.maxTradesPerMonth !== Infinity) {
-          const dbTradesThisMonth = await dataService.getMonthlyTradeCount(userId, year, month);
-          
+          // Fail loudly on a stalled limit check instead of spinning forever
+          // with zero feedback on Save.
+          const dbTradesThisMonth = await Promise.race([
+            dataService.getMonthlyTradeCount(userId, year, month),
+            new Promise<number>((_, reject) =>
+              window.setTimeout(() => reject(new Error('Plan limit check timed out — please check your connection and try again.')), 12000)
+            ),
+          ]);
+
           if (dbTradesThisMonth >= features.maxTradesPerMonth) {
+            recordSaveReceipt({ at: new Date().toISOString(), kind: 'blocked-limit', detail: `${dbTradesThisMonth}/${features.maxTradesPerMonth} used — blocked` });
+            // Loud + persistent: modal AND toast, and the caller keeps the
+            // form open so the trade isn't lost behind a Dashboard landing.
             setConfirmModal({
               isOpen: true,
               title: 'Monthly Limit Reached',
-              description: `You have reached the limit of ${features.maxTradesPerMonth} trades per month for the ${currentPlan}. Upgrade your plan for more capacity.`,
+              description: `You have used ${dbTradesThisMonth}/${features.maxTradesPerMonth} trades this month on ${currentPlan}. Your trade was NOT lost — upgrade for more capacity, or come back next month.`,
               confirmText: 'Upgrade Plan',
               cancelText: 'Maybe Later',
               variant: 'warning',
@@ -616,17 +753,55 @@ const {
                 setConfirmModal(prev => ({ ...prev, isOpen: false }));
               },
             });
-            return;
+            addToast({
+              type: 'warning',
+              title: 'Monthly Limit Reached',
+              message: `Trade not saved (${dbTradesThisMonth}/${features.maxTradesPerMonth} used). Your form is still open.`,
+              duration: 8000,
+            });
+            return 'blocked-limit';
           }
         }
 
-        const targetPid = trade.portfolio_id || activePortfolioId || defaultPortfolioId || undefined;
+        const targetPid = manualTargetPid(trade.portfolio_id);
+        const redirected = wasRedirectedToDefault(trade.portfolio_id);
         const newTrade = await dataService.addTrade({ ...trade, portfolio_id: targetPid });
         const withPortfolio = (newTrade as any)?.portfolio_id ? newTrade : { ...newTrade, portfolio_id: targetPid };
         setTrades(prev => [withPortfolio, ...prev.filter(t => t.id !== withPortfolio.id)]);
         dataService.logActivity('ADD_TRADE', { pair: newTrade.pair, pnl: newTrade.pnl });
+        const name = destName(targetPid);
+        recordSaveReceipt({ at: new Date().toISOString(), kind: 'saved', detail: `${newTrade.pair || 'Trade'} → ${name} (${String(withPortfolio.id).slice(0, 8)})` });
+        addToast({
+          type: 'success',
+          title: 'Trade Logged',
+          message: redirected
+            ? `${newTrade.pair || 'Trade'} saved into ${name}. Connected portfolios can't hold manual trades, so it was kept in Default.`
+            : `${newTrade.pair || 'Trade'} saved into ${name}.`,
+          duration: redirected ? 8000 : 5000,
+          action: { label: 'View', onClick: () => setCurrentView('history') },
+        });
+        // Post-save verification: the row must be in state shortly after.
+        // If an echo race dropped it, refetch once and say so loudly.
+        const verifyId = withPortfolio.id;
+        window.setTimeout(() => {
+          if (!tradesRef.current.some(t => t.id === verifyId)) {
+            if (!userId) return;
+            dataService.getTrades(userId).then(fresh => {
+              setTrades(fresh);
+              if (!fresh.some(t => t.id === verifyId)) {
+                recordSaveReceipt({ at: new Date().toISOString(), kind: 'failed', detail: `Save unverified for ${String(verifyId).slice(0, 8)} — not on server` });
+                addToast({
+                  type: 'error',
+                  title: 'Save Unverified',
+                  message: 'Your trade saved but we could not find it afterwards. Please check History or try again.',
+                  duration: 8000,
+                });
+              }
+            }).catch(() => { /* keep optimistic row; realtime will converge */ });
+          }
+        }, 1500);
+        return 'saved';
       }
-      setCurrentView('history');
     } catch (error) {
       console.error("Error saving trade:", error);
       if (editingTrade && editingTrade.id) {
@@ -635,29 +810,32 @@ const {
           setTrades(prev => prev.map(t => t.id === trade.id ? previousTrade : t));
         }
       }
-      
+
       // Check if it's a network/connectivity error
-      const isNetworkError = !navigator.onLine || 
-        error instanceof TypeError || 
+      const isNetworkError = !navigator.onLine ||
+        error instanceof TypeError ||
         (error as any).code === 'FETCH_ERROR' ||
         (error as any).message?.includes('Failed to fetch');
 
       if (isNetworkError && !editingTrade) {
-        const targetPid = trade.portfolio_id || activePortfolioId || defaultPortfolioId || undefined;
+        const targetPid = manualTargetPid(trade.portfolio_id);
         addToOfflineQueue({ ...trade, portfolio_id: targetPid });
-        setCurrentView('history');
-        return;
+        recordSaveReceipt({ at: new Date().toISOString(), kind: 'queued-offline', detail: `${trade.pair || 'Trade'} queued for sync` });
+        return 'queued-offline';
       }
 
+      const errMsg = (error as any)?.message || 'Failed to save trade. Please try again.';
+      recordSaveReceipt({ at: new Date().toISOString(), kind: 'failed', detail: errMsg.slice(0, 160) });
       setConfirmModal({
         isOpen: true,
         title: 'Error',
-        description: 'Failed to save trade. Please try again.',
+        description: errMsg,
         confirmText: 'OK',
         variant: 'danger',
         showCancel: false,
         onConfirm: () => setConfirmModal(prev => ({ ...prev, isOpen: false })),
       });
+      return 'failed';
     }
   };
 
@@ -670,6 +848,66 @@ const {
     setCurrentView('log-trade');
   };
 
+  // Single broker-import sync: updates state and overlay directly without double DB writes.
+  const handleBrokerTradeAdded = useCallback((newTrade: Trade) => {
+    if (isDemoMode) { blockDemoAction('Cannot save trade'); return; }
+    const targetPid = activePortfolioId || defaultPortfolioId || undefined;
+    const withPortfolio = (newTrade as any)?.portfolio_id ? newTrade : { ...newTrade, portfolio_id: targetPid };
+    if (userId && withPortfolio.id && targetPid) {
+      writeTradePortfolioOverlay(userId, withPortfolio.id, targetPid);
+    }
+    setTrades(prev => [withPortfolio, ...prev.filter(t => t.id !== withPortfolio.id)]);
+  }, [isDemoMode, activePortfolioId, defaultPortfolioId, userId]);
+
+  // Bulk broker-import sync: ONE state update for all saved rows.
+  // Merges into existing rows (fixing realtime echo races) and writes overlay immediately.
+  const handleTradesAddedBatch = (savedTrades: Trade[]) => {
+    if (!savedTrades || savedTrades.length === 0) return;
+    const targetPid = activePortfolioId || defaultPortfolioId || undefined;
+
+    // 1. Ensure target portfolio is attached
+    const stamped = savedTrades.map(t => ({
+      ...t,
+      portfolio_id: t.portfolio_id || targetPid,
+    }));
+
+    // 2. Persist to trade portfolio overlay immediately
+    if (userId && targetPid) {
+      const overlayEntries: Record<string, string> = {};
+      for (const t of stamped) {
+        if (t.id && !String(t.id).startsWith('dupe-')) {
+          overlayEntries[t.id] = targetPid;
+        }
+      }
+      if (Object.keys(overlayEntries).length > 0) {
+        writeTradePortfolioOverlays(userId, overlayEntries);
+      }
+    }
+
+    // 3. State update: merge and update existing trades, prepend new ones
+    setTrades(prev => {
+      const savedMap = new Map(stamped.filter(t => t?.id && !String(t.id).startsWith('dupe-')).map(t => [t.id, t]));
+      const updated = prev.map(t => {
+        const fresh = savedMap.get(t.id);
+        if (fresh) {
+          savedMap.delete(t.id);
+          return { ...t, ...fresh, portfolio_id: fresh.portfolio_id || targetPid };
+        }
+        return t;
+      });
+      const brandNew = Array.from(savedMap.values());
+      return [...brandNew, ...updated];
+    });
+  };
+
+  // Bulk delete sync: ONE state update + overlay cleanup for many rows.
+  const handleTradesDeletedBatch = (tradeIds: string[]) => {
+    if (!tradeIds || tradeIds.length === 0) return;
+    const idSet = new Set(tradeIds);
+    setTrades(prev => prev.filter(t => !idSet.has(t.id)));
+    if (userId) removeTradePortfolioOverlays(userId, tradeIds);
+  };
+
   const handleBatchAddTrades = async (newTrades: Trade[]) => {
     if (isDemoMode) {
       blockDemoAction('Cannot import trades');
@@ -677,24 +915,68 @@ const {
     }
     try {
       // Imports land in the active portfolio unless the file already stamps one.
-      const stamped = newTrades.map(t => ({ ...t, portfolio_id: t.portfolio_id || activePortfolioId || defaultPortfolioId || undefined }));
-      const addedTrades = await dataService.batchAddTrades(stamped);
-      const skipped = newTrades.length - addedTrades.length;
+      const targetPid = activePortfolioId || defaultPortfolioId || undefined;
+      const stamped = newTrades.map(t => ({ ...t, portfolio_id: t.portfolio_id || targetPid }));
+      const { saved, failedCount, firstError } = await dataService.batchAddTrades(stamped);
+      const added = saved.filter(s => !(s as Trade & { __duplicate?: boolean }).__duplicate);
+      const skipped = saved.length - added.length;
+
+      if (userId && targetPid) {
+        const overlayEntries: Record<string, string> = {};
+        for (const t of saved) {
+          if (t.id && !String(t.id).startsWith('dupe-')) {
+            overlayEntries[t.id] = t.portfolio_id || targetPid;
+          }
+        }
+        if (Object.keys(overlayEntries).length > 0) {
+          writeTradePortfolioOverlays(userId, overlayEntries);
+        }
+      }
+
       setTrades(prev => {
-        const existingIds = new Set(prev.map(t => t.id));
-        return [...addedTrades.filter(t => !existingIds.has(t.id)), ...prev];
+        const savedMap = new Map(saved.filter(t => t.id && !String(t.id).startsWith('dupe-')).map(t => [t.id, t]));
+        const updated = prev.map(t => {
+          const fresh = savedMap.get(t.id);
+          if (fresh) {
+            savedMap.delete(t.id);
+            return { ...t, ...fresh, portfolio_id: fresh.portfolio_id || targetPid };
+          }
+          return t;
+        });
+        return [...Array.from(savedMap.values()), ...updated];
       });
+      const dest = activePortfolio?.name || 'portfolio';
+      if (failedCount > 0 && saved.length === 0) {
+        throw new Error(firstError || 'Failed to import trades. Please check the file format.');
+      }
       addToast({
-        type: 'success',
-        title: 'Import Successful',
-        message: skipped > 0
-          ? `Imported ${addedTrades.length} trade${addedTrades.length === 1 ? '' : 's'} into ${activePortfolio?.name || 'portfolio'} (${skipped} duplicate${skipped === 1 ? '' : 's'} skipped).`
-          : `Successfully imported ${addedTrades.length} trades from file into ${activePortfolio?.name || 'portfolio'}.`,
-        duration: 5000
+        type: failedCount > 0 ? 'warning' : 'success',
+        title: failedCount > 0 ? 'Import Partial' : 'Import Successful',
+        message: failedCount > 0
+          ? `Imported ${added.length} into ${dest} (${failedCount} failed: ${firstError || 'unknown error'}).`
+          : skipped > 0
+            ? `Imported ${added.length} trade${added.length === 1 ? '' : 's'} into ${dest} (${skipped} duplicate${skipped === 1 ? '' : 's'} skipped).`
+            : `Successfully imported ${added.length} trades from file into ${dest}.`,
+        duration: 6000
       });
       setCurrentView('history');
     } catch (error) {
       console.error("Error batch adding trades:", error);
+      // Durable: if we are offline the import is queued instead of lost.
+      // File rows have no ticket dedupe risk in the queue — sync dedupes.
+      const offline = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (offline) {
+        const stamped = newTrades.map(t => ({ ...t, portfolio_id: t.portfolio_id || activePortfolioId || defaultPortfolioId || undefined }));
+        for (const t of stamped) addToOfflineQueue(t);
+        addToast({
+          type: 'info',
+          title: 'Queued Offline',
+          message: `${stamped.length} trade(s) saved locally and will sync when you are back online.`,
+          duration: 6000
+        });
+        setCurrentView('history');
+        return;
+      }
       addToast({
         type: 'error',
         title: 'Import Error',
@@ -703,6 +985,12 @@ const {
       });
     }
   };
+
+  // Fields safe for the 1-hop light path (no media, no pre-read).
+  const LIGHT_EDIT_FIELDS = useRef(new Set([
+    'notes', 'exitComment', 'rating', 'tags',
+    'checklistTemplateId', 'checklistChecks', 'adherenceRate', 'executionGrade', 'planAdherence', 'behaviorTags',
+  ]));
 
   const handleUpdateTrade = async (updatedTrade: Trade) => {
     if (isDemoMode) {
@@ -713,21 +1001,59 @@ const {
     const changedFields = previousTrade
       ? Object.keys(updatedTrade).filter(key => updatedTrade[key as keyof Trade] !== previousTrade[key as keyof Trade])
       : [];
+    const isLightUpdate = changedFields.length > 0 && changedFields.every(key => LIGHT_EDIT_FIELDS.current.has(key));
     const isCommentOnlyUpdate = changedFields.length > 0 && changedFields.every(key => key === 'notes' || key === 'exitComment');
 
-    if (isCommentOnlyUpdate) {
-      setTrades(prev => prev.map(t => t.id === updatedTrade.id ? updatedTrade : t));
-    }
+    // Optimistic for ALL edits: the UI responds instantly; the server
+    // result replaces it below. Previously full edits froze the UI for the
+    // whole 3–8 hop updateTrade chain.
+    setTrades(prev => prev.map(t => t.id === updatedTrade.id ? updatedTrade : t));
     try {
       const savedTrade = isCommentOnlyUpdate
         ? await dataService.updateTradeComments(updatedTrade.id, updatedTrade.notes, updatedTrade.exitComment)
-        : await dataService.updateTrade(updatedTrade);
-      setTrades(prev => prev.map(t => t.id === savedTrade.id ? savedTrade : t));
-    } catch (error) {
+        : isLightUpdate
+          ? await dataService.updateTradeFields(updatedTrade.id, {
+              notes: updatedTrade.notes,
+              exitComment: updatedTrade.exitComment,
+              rating: updatedTrade.rating,
+              tags: updatedTrade.tags,
+              checklistTemplateId: updatedTrade.checklistTemplateId,
+              checklistChecks: updatedTrade.checklistChecks,
+              adherenceRate: updatedTrade.adherenceRate,
+              executionGrade: updatedTrade.executionGrade,
+              planAdherence: updatedTrade.planAdherence,
+              behaviorTags: updatedTrade.behaviorTags,
+            })
+          : await dataService.updateTrade(updatedTrade);
+      // Preserve the overlay assignment (pre-migration rows have no server
+      // portfolio_id yet) so the row never jumps portfolios after save.
+      const pid = (savedTrade as Trade).portfolio_id || updatedTrade.portfolio_id;
+      const merged = pid ? { ...savedTrade, portfolio_id: pid } : savedTrade;
+      setTrades(prev => prev.map(t => t.id === merged.id ? merged : t));
+    } catch (error: any) {
       console.error("Error updating trade:", error);
       if (previousTrade) {
         setTrades(prev => prev.map(t => t.id === updatedTrade.id ? previousTrade : t));
       }
+      const msg = String(error?.message || '');
+      const isConflict = msg.includes('another device');
+      if (isConflict) {
+        // The guard fired: local copy was stale. Pull the newest server
+        // version so the promised "reloaded" state is real and the next
+        // attempt can succeed.
+        try {
+          const fresh = await dataService.getTrade(updatedTrade.id);
+          if (fresh) setTrades(prev => prev.map(t => t.id === fresh.id ? fresh : t));
+        } catch { /* keep the rollback copy */ }
+      }
+      addToast({
+        type: 'error',
+        title: 'Update Failed',
+        message: isConflict
+          ? 'This trade changed elsewhere. Reloaded the newest version — please re-apply your edit.'
+          : 'Could not save your changes. Please try again.',
+        duration: 6000,
+      });
     }
   };
 
@@ -768,10 +1094,13 @@ const {
       variant: 'danger',
       onConfirm: async () => {
         const removedTrades = trades.filter(t => tradeIds.includes(t.id));
+        // Optimistic: rows vanish instantly, modal closes immediately.
+        // Server confirm follows; rollback + toast only on failure.
+        setTrades(prev => prev.filter(t => !tradeIds.includes(t.id)));
+        if (userId) removeTradePortfolioOverlays(userId, tradeIds);
+        setConfirmModal(prev => ({ ...prev, isOpen: false }));
         try {
           await dataService.deleteTrades(tradeIds);
-          setTrades(prev => prev.filter(t => !tradeIds.includes(t.id)));
-          setConfirmModal(prev => ({ ...prev, isOpen: false }));
           dataService.logActivity('DELETE_TRADES', { count: tradeIds.length, ids: tradeIds });
 
           addToast({
@@ -807,10 +1136,18 @@ const {
           });
         } catch (error) {
           console.error("Error deleting trades:", error);
+          // Rollback: put the rows back so a failed delete never looks
+          // like data loss.
+          setTrades(prev => {
+            const existingIds = new Set(prev.map(t => t.id));
+            return [...removedTrades.filter(t => !existingIds.has(t.id)), ...prev]
+              .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+          });
+          setConfirmModal(prev => ({ ...prev, isOpen: false }));
           addToast({
             type: 'error',
             title: 'Delete Failed',
-            message: 'An error occurred while deleting trades.'
+            message: 'Could not delete trades. They have been restored — please try again.'
           });
         }
       }
@@ -823,13 +1160,23 @@ const {
       return;
     }
     try {
-      const removedCount = await dataService.deduplicateManualTrades();
+      const result = await dataService.deduplicateManualTrades();
+      const removedCount = typeof result === 'number' ? result : result.removed;
+      const summary = typeof result === 'number' ? [] : result.summary;
       if (removedCount > 0) {
+        // Remove from local state immediately (realtime echo also covers it).
+        const removedIds = typeof result === 'number' ? [] : result.removedIds;
+        if (removedIds.length > 0) {
+          const idSet = new Set(removedIds);
+          setTrades(prev => prev.filter(t => !idSet.has(t.id)));
+        }
         addToast({
           type: 'success',
           title: 'De-duplication Complete',
-          message: `Successfully removed ${removedCount} duplicate manual entries.`,
-          duration: 5000
+          message: summary.length > 0
+            ? `Removed ${removedCount}: ${summary.slice(0, 3).join('; ')}${summary.length > 3 ? '…' : ''}`
+            : `Successfully removed ${removedCount} duplicate manual entries.`,
+          duration: 7000
         });
       } else {
         addToast({
@@ -898,13 +1245,23 @@ const {
       blockDemoAction('Cannot update note');
       return;
     }
+    const previousNote = notes.find(existing => existing.id === note.id);
     // Optimistic update
     setNotes(prev => prev.map(n => n.id === note.id ? { ...n, ...note } : n));
     try {
-      await dataService.updateNote(note);
+      const savedNote = await dataService.updateNote(note);
+      if (savedNote) {
+        setNotes(prev => prev.map(n => n.id === savedNote.id ? { ...n, ...savedNote } : n));
+      }
     } catch (error) {
       console.error("Error updating note:", error);
-      // Rollback would be nice but typically Realtime sync handles it
+      if (previousNote) {
+        setNotes(prev => prev.map(n => n.id === note.id ? previousNote : n));
+      }
+      // Rethrow so callers (trash/restore/pin/autosave) report the real
+      // outcome — swallowing here caused false "Note deleted" success toasts
+      // alongside the real failure. Callers own their toasts.
+      throw error;
     }
   };
 
@@ -942,6 +1299,8 @@ const {
           });
         } catch (error) {
           console.error("Error deleting note:", error);
+          setNotes(prev => prev.some(note => note.id === noteId) ? prev : [noteToDelete, ...prev]);
+          setConfirmModal(prev => ({ ...prev, isOpen: false }));
           addToast({
             type: 'error',
             title: 'Delete Failed',
@@ -973,6 +1332,12 @@ const {
       });
     } catch (error) {
       console.error("Error restoring note:", error);
+      setNotes(prev => prev.map(note => note.id === noteId ? noteToRestore : note));
+      addToast({
+        type: 'error',
+        title: 'Restore Failed',
+        message: 'Your note could not be restored. Please try again.',
+      });
     }
   };
 
@@ -1000,6 +1365,7 @@ const {
           });
         } catch (error) {
           console.error("Error deleting note forever:", error);
+          setConfirmModal(prev => ({ ...prev, isOpen: false }));
           addToast({
             type: 'error',
             title: 'Delete Failed',
@@ -1175,12 +1541,19 @@ const onDirectLogout = async () => {
   // Balance priority:
   //  1. If active portfolio is a Desktop Bridge portfolio (or Default with EA connected) and bridge is configured:
   //     Bridge is live → use live balance from eaSession; Bridge offline → show last known synced balance
-  //  2. Manual or cTrader portfolio:
-  //     Never leak EA bridge balance into a manual or cTrader portfolio; always use its own startingBalance + PnL
+  //  2. Else if a cTrader broker account is connected (linked to this portfolio,
+  //     or the account picked in Connect & Import): show the live broker balance
+  //     (cached snapshot while offline) so the card matches cTrader.
+  //  3. Otherwise: portfolio startingBalance + journaled PnL (never leak one
+  //     connection's balance into an unrelated portfolio).
   const isBridgePortfolio = activePortfolio?.source === 'bridge' || (
     (!activePortfolio || activePortfolio?.isDefault || activePortfolio?.id === defaultPortfolioId) &&
     Boolean(activeUserProfile?.eaConnected)
   );
+
+  const ctraderBalanceForCard = (!isDemoMode && !isBridgePortfolio && ctraderLive.balance !== null)
+    ? ctraderLive.balance
+    : null;
 
   const currentBalance = (!isDemoMode && isBridgePortfolio)
     ? resolveBridgeBackedBalance({
@@ -1191,7 +1564,12 @@ const onDirectLogout = async () => {
         isBridgeOnline,
         isDemoMode,
       })
-    : activeInitialBalance + totalPnL;
+    : (ctraderBalanceForCard ?? activeInitialBalance + totalPnL);
+
+  const balanceSource: 'bridge' | 'ctrader' | null = (!isDemoMode && isBridgePortfolio)
+    ? 'bridge'
+    : (ctraderBalanceForCard !== null ? 'ctrader' : null);
+  const isLiveBalance = balanceSource === 'bridge' ? isBridgeOnline : ctraderLive.isLive;
 
   const { date: sastDate } = getSASTDateTime();
   const [year, month] = sastDate.split('-').map(Number);
@@ -1249,6 +1627,7 @@ const onDirectLogout = async () => {
           onViewChange={setCurrentView}
           trades={activeTrades}
           notes={activeNotes}
+          goals={goals}
           dailyBias={activeDailyBias}
           userProfile={activeUserProfile}
           userEmail={userEmail}
@@ -1273,8 +1652,11 @@ const onDirectLogout = async () => {
           }}
           onLogout={onDirectLogout}
           onAddTrade={handleAddTrade}
+          onBrokerTradeAdded={handleBrokerTradeAdded}
           onUpdateTrade={handleUpdateTrade}
           onBatchUpdateTrades={handleBatchUpdateTrades}
+          onTradesAddedBatch={handleTradesAddedBatch}
+          onTradesDeletedBatch={handleTradesDeletedBatch}
           onDeleteTrades={handleDeleteTrades}
           onEditTrade={handleEditTrade}
           onAddNote={handleAddNote}
@@ -1299,6 +1681,12 @@ const onDirectLogout = async () => {
           onLinkPortfolioAccount={handleLinkPortfolioAccount}
           linkCollisionCheck={findLinkCollision}
           portfolioBalances={portfolioBalances}
+          activePortfolio={activePortfolio}
+          activeInitialBalance={activeInitialBalance}
+          currentBalance={currentBalance}
+          liveBalanceSource={balanceSource}
+          isLiveBalance={isLiveBalance}
+          ctraderAccountId={ctraderAccountId}
           settingsInitialTab={settingsTab}
           tradesThisMonth={tradesThisMonth}
           totalNotes={totalNotes}
@@ -1372,6 +1760,8 @@ const onDirectLogout = async () => {
                   eaSession={activeEaSession}
                   lastKnownBridgeBalance={lastKnownBridgeBalance}
                   isBridgeOnline={isBridgeOnline}
+                  notes={activeNotes}
+                  goals={goals}
                   onOpenSettings={() => setCurrentView('settings')}
                 />
               )}
@@ -1408,6 +1798,11 @@ const onDirectLogout = async () => {
                   onViewChange={setCurrentView}
                   offlineQueue={offlineQueue}
                   isDemoMode={isDemoMode}
+                  portfolios={portfolios}
+                  activePortfolioId={activePortfolioId}
+                  defaultPortfolioId={defaultPortfolioId}
+                  activePortfolioName={activePortfolio?.name}
+                  onSelectPortfolioId={setActivePortfolioId}
                 />
               )}
               {currentView === 'analytics' && activeUserProfile && (
@@ -1472,13 +1867,9 @@ const onDirectLogout = async () => {
                   onUpdateProfile={handleUpdateProfile}
                   eaSession={activeEaSession}
                   isDemoMode={isDemoMode}
-                  onTradeAdded={(newTrade) => {
-                    if (isDemoMode) { blockDemoAction('Cannot save trade'); return; }
-                    // Preserve the active-portfolio assignment (server round-trip
-                    // drops portfolio_id) so broker imports stay visible in History.
-                    const withPortfolio = (newTrade as any)?.portfolio_id ? newTrade : { ...newTrade, portfolio_id: activePortfolioId || defaultPortfolioId || undefined };
-                    setTrades(prev => [withPortfolio, ...prev.filter(t => t.id !== withPortfolio.id)]);
-                  }}
+                  onTradeAdded={handleBrokerTradeAdded}
+                  onTradesAddedBatch={handleTradesAddedBatch}
+                  onTradesDeletedBatch={handleTradesDeletedBatch}
                   onEditTrade={handleEditTrade}
                   onAddOffline={(trade) => {
                     if (isDemoMode) { blockDemoAction('Cannot queue trade'); return; }

@@ -189,7 +189,7 @@ export const TradeFormStep1: React.FC<TradeFormStep1Props> = ({
     };
 
     return (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6 animate-in fade-in slide-in-from-bottom-4 duration-500">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 md:gap-3 animate-in fade-in slide-in-from-bottom-4 duration-500">
             <div className="col-span-2 md:col-span-1">
                 <Input
                     label="Asset Pair"
@@ -237,8 +237,8 @@ export const TradeFormStep1: React.FC<TradeFormStep1Props> = ({
                 />
             </div>
 
-            <div className="col-span-2 grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6 items-start">
-                <div className="space-y-4">
+            <div className="col-span-2 grid grid-cols-1 md:grid-cols-2 gap-1.5 md:gap-2 items-start">
+                <div className="space-y-1">
                     <Input
                         label="Entry Date"
                         leftIcon={<Calendar size={16} />}
@@ -248,8 +248,8 @@ export const TradeFormStep1: React.FC<TradeFormStep1Props> = ({
                         disabled={isDesktopBridgeTrade}
                         isDarkMode={isDarkMode}
                     />
-                    <div>
-                        <label className="block text-[11px] font-bold uppercase tracking-widest text-zinc-500 mb-2">
+                    <div className="pt-0.5">
+                        <label className="block text-[11px] font-bold uppercase tracking-widest text-zinc-500 mb-0 leading-none">
                             Setup Quality Rating
                         </label>
                         <StarRating
@@ -260,7 +260,7 @@ export const TradeFormStep1: React.FC<TradeFormStep1Props> = ({
                     </div>
                 </div>
 
-                <div className="space-y-4">
+                <div className="space-y-1">
                     <Input
                         label="Entry Time"
                         leftIcon={<Clock size={16} />}
@@ -271,7 +271,7 @@ export const TradeFormStep1: React.FC<TradeFormStep1Props> = ({
                         isDarkMode={isDarkMode}
                     />
                     <div>
-                        <div className="flex items-center justify-between mb-2">
+                        <div className="flex items-center justify-between mb-1">
                             <label className="block text-[11px] font-bold uppercase tracking-widest text-zinc-500">Voice Note</label>
                             <FeatureGate feature="voiceNotes" userProfile={userProfile} variant="inline"><span></span></FeatureGate>
                         </div>
@@ -290,7 +290,7 @@ export const TradeFormStep1: React.FC<TradeFormStep1Props> = ({
                                     isRecordingVoiceNote
                                         ? "bg-rose-500/5"
                                         : isDarkMode
-                                            ? "bg-black/30"
+                                            ? "bg-[#0a0a0a]"
                                             : "bg-slate-50/60"
                                 )}
                             >
@@ -305,19 +305,19 @@ export const TradeFormStep1: React.FC<TradeFormStep1Props> = ({
                                             <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-500 opacity-40"></span>
                                             <Square size={13} fill="currentColor" />
                                         </button>
-                                        <div className="min-w-0 flex-1">
-                                            <div className="flex items-center gap-2">
+                                        <div className="min-w-0 flex-1 flex flex-col items-center px-2">
+                                            <div className="flex items-center justify-center gap-2">
                                                 <span className="text-xs font-black text-rose-500 tabular-nums">{formatDuration(recordingSeconds)}</span>
                                                 <span className={cn("text-[9px] font-bold uppercase tracking-widest", isDarkMode ? 'text-zinc-600' : 'text-slate-400')}>
                                                     / {formatDuration(MAX_VOICE_NOTE_SECONDS)} max
                                                 </span>
                                             </div>
-                                            <div className="mt-1.5 flex h-4 items-center gap-[3px]">
-                                                {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((bar) => (
+                                            <div className="mt-1.5 flex h-4 items-center justify-between gap-[2px] w-full max-w-[220px]">
+                                                {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17].map((bar) => (
                                                     <span
                                                         key={bar}
                                                         className="w-[3px] rounded-full bg-rose-500/80 animate-pulse"
-                                                        style={{ height: `${6 + ((bar * 5) % 11)}px`, animationDelay: `${bar * 90}ms`, animationDuration: '700ms' }}
+                                                        style={{ height: `${7 + ((bar * 6) % 13)}px`, animationDelay: `${bar * 70}ms`, animationDuration: '650ms' }}
                                                     ></span>
                                                 ))}
                                             </div>
@@ -341,7 +341,7 @@ export const TradeFormStep1: React.FC<TradeFormStep1Props> = ({
                                             }}
                                             aria-label="Delete voice note"
                                             className={cn(
-                                                "flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors",
+                                                "flex h-9 w-9 shrink-0 items-center justify-center rounded-full border-0 transition-colors",
                                                 isDarkMode
                                                     ? "border-zinc-800 text-zinc-500 hover:border-rose-500/40 hover:text-rose-400"
                                                     : "border-slate-200 text-slate-400 hover:border-rose-200 hover:text-rose-500"
@@ -366,7 +366,7 @@ export const TradeFormStep1: React.FC<TradeFormStep1Props> = ({
                                             }}
                                             aria-label="Delete voice note"
                                             className={cn(
-                                                "flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors",
+                                                "flex h-9 w-9 shrink-0 items-center justify-center rounded-full border-0 transition-colors",
                                                 isDarkMode
                                                     ? "border-zinc-800 text-zinc-500 hover:border-rose-500/40 hover:text-rose-400"
                                                     : "border-slate-200 text-slate-400 hover:border-rose-200 hover:text-rose-500"
@@ -419,7 +419,7 @@ export const TradeFormStep1: React.FC<TradeFormStep1Props> = ({
                         placeholder="Describe your rationale for entering the trade..."
                         content={formData.notes}
                         onChange={(val) => handleInputChange('notes', val)}
-                        minHeight="150px"
+                        minHeight="70px"
                     />
                 </div>
             </div>

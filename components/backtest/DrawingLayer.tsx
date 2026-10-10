@@ -119,6 +119,11 @@ const DrawingItem = React.memo<DrawingItemProps>(({
         return null;
     }, [d.p2, isPreview, mousePos, convertCoordinate, tick]);
 
+    // Locked drawings are fully click-through (TradingView parity): the SVG
+    // layer is hit-area only (canvas owns visuals), so render nothing and let
+    // pan/zoom gestures fall through to the chart canvas underneath.
+    if (!isPreview && (isLocked || d.isLocked)) return null;
+
     // Early return if coordinates are invalid
     if (!p1Coords) return null;
     if (!p2Coords && d.type !== 'vertical' && d.type !== 'horizontal') return null;
@@ -180,6 +185,9 @@ const DrawingItem = React.memo<DrawingItemProps>(({
                 // drag in the same gesture (no lift required). A 4px movement
                 // threshold in the host keeps plain taps from nudging drawings.
                 if (!isSelected) onSelectDrawing(d.id, false);
+                // Suppress the synthetic mouse sequence so a compat mousedown
+                // can't land on empty canvas and instantly deselect this tap.
+                e.preventDefault();
                 e.stopPropagation();
                 // Convert touch to mouse-event shape for shared drag handler
                 const synthetic = {
@@ -197,7 +205,9 @@ const DrawingItem = React.memo<DrawingItemProps>(({
     };
 
     // Hit areas use generous transparent stroke (TradingView-easy grab).
-    // Preview drawings render dashed; selected drawings get a brighter halo.
+    // Preview drawings render dashed. The grab width NEVER shrinks on select
+    // (selection is shown by the canvas glow + endpoint handles) — shrinking
+    // it is what let a compat mouse event miss and instantly deselect a tap.
     const previewProps = isPreview ? {
         stroke: d.color || '#2962ff',
         strokeWidth: d.strokeWidth || 1,
@@ -208,9 +218,9 @@ const DrawingItem = React.memo<DrawingItemProps>(({
     const hitProps = {
         'data-drawing-hit': true,
         'data-drawing-id': d.id,
-        stroke: isSelected ? 'rgba(41,98,255,0.55)' : 'transparent',
+        stroke: 'transparent',
         fill: 'transparent',
-        strokeWidth: isSelected ? 3 : 16,
+        strokeWidth: isSelected ? 20 : 16,
         style: { cursor: isSelected ? 'move' : 'pointer', touchAction: 'none' } as React.CSSProperties,
         ...commonEvents,
     };
@@ -502,9 +512,13 @@ export const DrawingLayer = React.memo<DrawingLayerProps>(({
     // Early return if no chart/series
     if (!chart || !series) return null;
 
-    // Use stable container dimensions - prevent layout thrashing
+    // Use stable container dimensions - prevent layout thrashing.
+    // containerWidth already excludes the price scale (parent passes
+    // width - PRICE_SCALE_WIDTH); plotHeight additionally excludes the
+    // bottom date axis so verticals/previews stop at the plot edge.
     const stableContainerWidth = useMemo(() => Math.max(containerWidth, 100), [containerWidth]);
     const stableContainerHeight = useMemo(() => Math.max(containerHeight, 100), [containerHeight]);
+    const plotHeight = useMemo(() => Math.max(stableContainerHeight - 30, 50), [stableContainerHeight]);
 
     // Memoized coordinate converter
     const convertCoordinate = useCoordinateConverter(chart, series);
@@ -531,21 +545,23 @@ export const DrawingLayer = React.memo<DrawingLayerProps>(({
         // Clamped to the plot: previews must never spill onto the price scale.
         const previewX = Math.max(0, Math.min(mousePos.x, stableContainerWidth));
         if (activeTool === 'vertical') {
-            return <line x1={previewX} y1={0} x2={previewX} y2={stableContainerHeight} stroke={color} strokeWidth={1} strokeDasharray="5,5" opacity={0.5} />;
+            return <line x1={previewX} y1={0} x2={previewX} y2={plotHeight} stroke={color} strokeWidth={1} strokeDasharray="5,5" opacity={0.5} />;
         }
         if (activeTool === 'horizontal') {
             return <line x1={0} y1={mousePos.y} x2={stableContainerWidth} y2={mousePos.y} stroke={color} strokeWidth={1} strokeDasharray="5,5" opacity={0.5} />;
         }
         return null;
-    }, [mousePos, currentDrawing, isSelectBarMode, activeTool, stableContainerWidth, stableContainerHeight]);
+    }, [mousePos, currentDrawing, isSelectBarMode, activeTool, stableContainerWidth, plotHeight]);
 
-    // Memoize common props for DrawingItem to prevent unnecessary re-renders
+    // Memoize common props for DrawingItem to prevent unnecessary re-renders.
+    // NOTE: containerHeight is the plot height (date axis excluded) so
+    // vertical lines and ray bounds stop at the plot edge, never on an axis.
     const itemProps = useMemo(() => ({
         selectedDrawingId,
         selectedIds,
         hoveredDrawingId,
         containerWidth: stableContainerWidth,
-        containerHeight: stableContainerHeight,
+        containerHeight: plotHeight,
         isDarkMode,
         isLocked,
         convertCoordinate,
@@ -560,7 +576,7 @@ export const DrawingLayer = React.memo<DrawingLayerProps>(({
         selectedIds,
         hoveredDrawingId,
         stableContainerWidth,
-        stableContainerHeight,
+        plotHeight,
         isDarkMode,
         isLocked,
         convertCoordinate,
@@ -579,7 +595,12 @@ export const DrawingLayer = React.memo<DrawingLayerProps>(({
             height="100%"
             style={{ pointerEvents: 'none', touchAction: 'none' } as React.CSSProperties}
         >
-            <g style={{ pointerEvents: allowHitTesting && !creationArmed ? 'auto' : 'none', touchAction: 'none' } as React.CSSProperties}>
+            <defs>
+                <clipPath id="jfx-mobile-plot-clip">
+                    <rect x={0} y={0} width={stableContainerWidth} height={plotHeight} />
+                </clipPath>
+            </defs>
+            <g clipPath="url(#jfx-mobile-plot-clip)" style={{ pointerEvents: allowHitTesting && !creationArmed ? 'auto' : 'none', touchAction: 'none' } as React.CSSProperties}>
                 {drawings.map(d => (
                     <DrawingItem
                         key={d.id}

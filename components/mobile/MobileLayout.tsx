@@ -1,5 +1,5 @@
-import React, { useState, useMemo, Suspense } from 'react';
-import { Trade, UserProfile, DailyBias, EASession, Note, Portfolio, CashTransaction } from '../../types';
+import React, { useState, useMemo, useEffect, useRef, Suspense } from 'react';
+import { Trade, UserProfile, DailyBias, EASession, Note, Goal, Portfolio, CashTransaction } from '../../types';
 import { type PsychologyInsightsEntry } from '../../lib/psychologyInsights';
 import { MobileTopHeader, HomeSubTab } from './MobileTopHeader';
 import { MobileDashboardView } from './views/MobileDashboardView';
@@ -12,11 +12,14 @@ import { MobileFilterModal, MobileFilterState } from './MobileFilterModal';
 import Journal from '../Journal';
 import Notes from '../Notes';
 import LogTrade from '../LogTrade';
+import { CtraderLogTradeTabs } from './CtraderLogTradeTabs';
 import EASetup from '../EASetup';
 import AIChat from '../AIChat';
 import Settings from '../Settings';
 import { ChevronLeft } from 'lucide-react';
 import QuickLogModal from '../QuickLogModal';
+import { ChecklistBuilder } from '../discipline/ChecklistBuilder';
+import { TradingLocks } from '../discipline/TradingLocks';
 import { BrandedLoader } from '../ui/BrandedLoader';
 import { safeLazy } from '../../lib/safeLazy';
 
@@ -27,6 +30,7 @@ interface MobileLayoutProps {
   onViewChange: (view: string) => void;
   trades: Trade[];
   notes: Note[];
+  goals?: Goal[];
   dailyBias: DailyBias[];
   userProfile: UserProfile;
   userEmail?: string | null;
@@ -36,9 +40,12 @@ interface MobileLayoutProps {
   isDemoMode?: boolean;
   onToggleDemoMode?: () => void;
   onLogout?: () => void;
-  onAddTrade: (trade: Trade) => void | Promise<void>;
+  onAddTrade: (trade: Trade) => void | Promise<void> | Promise<import('../../lib/saveReceipt').AddTradeOutcome>;
+  onBrokerTradeAdded?: (trade: Trade) => void;
   onUpdateTrade: (trade: Trade) => void | Promise<void>;
   onBatchUpdateTrades: (trades: Trade[]) => Promise<boolean>;
+  onTradesAddedBatch?: (trades: Trade[]) => void;
+  onTradesDeletedBatch?: (tradeIds: string[]) => void;
   onDeleteTrades: (tradeIds: string[]) => void;
   onEditTrade: (trade: Trade) => void;
   onAddNote: (note: any) => Promise<any>;
@@ -76,6 +83,13 @@ interface MobileLayoutProps {
   isRefreshingPsychologyInsights?: boolean;
   psychologyAnalyzeLimitReached?: boolean;
   cashTransactions?: CashTransaction[];
+  activePortfolio?: Portfolio | null;
+  activeInitialBalance?: number;
+  currentBalance?: number;
+  liveBalanceSource?: 'bridge' | 'ctrader' | null;
+  isLiveBalance?: boolean;
+  /** Linked/selected cTrader account id (App resolves link -> selected fallback). */
+  ctraderAccountId?: string | null;
 }
 
 export const MobileLayout: React.FC<MobileLayoutProps> = ({
@@ -83,6 +97,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   onViewChange,
   trades,
   notes,
+  goals = [],
   dailyBias,
   userProfile,
   userEmail,
@@ -93,8 +108,11 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   onToggleDemoMode,
   onLogout,
   onAddTrade,
+  onBrokerTradeAdded,
   onUpdateTrade,
   onBatchUpdateTrades,
+  onTradesAddedBatch,
+  onTradesDeletedBatch,
   onDeleteTrades,
   onEditTrade,
   onAddNote,
@@ -131,9 +149,24 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   isRefreshingPsychologyInsights = false,
   psychologyAnalyzeLimitReached = false,
   cashTransactions = [],
+  activePortfolio: activePortfolioProp,
+  activeInitialBalance,
+  currentBalance,
+  liveBalanceSource = null,
+  isLiveBalance = false,
+  ctraderAccountId = null,
 }) => {
   // Sub-tabs
   const [homeSubTab, setHomeSubTab] = useState<HomeSubTab>('dashboard');
+
+  // The single shared scroll container for all mobile views. Tab/view
+  // switches only swap children inside it, so reset to top on every switch
+  // — otherwise a new tab opens mid-page at the previous tab's position.
+  // Deps are tab identity only: data refreshes must never yank scroll.
+  const mainRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+  }, [homeSubTab, currentView]);
 
   // UI state
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
@@ -203,9 +236,13 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
 
   // Default portfolio IS the Manual + Imports portfolio (source === 'manual').
   // Legacy rows without a source are also treated as manual.
-  const activePortfolio = portfolios?.find(p => p.id === activePortfolioId) ?? portfolios?.find(p => p.isDefault) ?? portfolios?.[0];
+  // Prefer the App-level active portfolio (single source of truth) when provided.
+  const activePortfolio = activePortfolioProp ?? portfolios?.find(p => p.id === activePortfolioId) ?? portfolios?.find(p => p.isDefault) ?? portfolios?.[0];
   const activeSource = activePortfolio?.source || 'manual';
-  const showLogTrade = activeSource === 'manual';
+  // Manual + cTrader portfolios both log: manual via the journal form, cTrader
+  // via the Log Trade / Trade tab switcher. Bridge stays connector-only.
+  const showLogTrade = activeSource === 'manual' || activeSource === 'ctrader';
+  const isCtraderPortfolio = activeSource === 'ctrader';
   // The portfolio we are currently linking (only non-manual actives need a connect screen).
   const linkPortfolio = activePortfolio && activeSource !== 'manual' ? activePortfolio : null;
   // Create → immediately open the connector so users never wonder "now what?".
@@ -223,10 +260,38 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   const isBacktestLabView = currentView === 'backtest-lab';
   const isAiChatView = currentView === 'ai-chat';
   const isLogTradeView = currentView === 'log-trade' || currentView === 'add-trade';
+  // True while the cTrader full-screen trade detail is open (from a Quotes row).
+  // Hides the global MobileNav island so the detail page owns the screen.
+  const [isTradeDetailOpen, setIsTradeDetailOpen] = useState(false);
+  // Leaving the log view unmounts the detail — never trap the nav hidden.
+  useEffect(() => {
+    if (currentView !== 'log-trade' && currentView !== 'add-trade') setIsTradeDetailOpen(false);
+  }, [currentView]);
   // True while a Backtest Lab chart is open (welcome menu dismissed).
   // Hides the global MobileDock so the in-chart replay dock replaces it.
   // Reset when leaving the lab so the dock reappears elsewhere.
   const [isBacktestChartOpen, setIsBacktestChartOpen] = useState(false);
+  // True while an analytics widget (time heatmap / treemap) holds a fullscreen
+  // portal overlay. Hides the global MobileNav island so it can't cover the
+  // fullscreen SVG/heatmap (z-index alone isn't enough once ancestors trap
+  // fixed positioning). Driven by the `jfx:fullscreen-change` event from
+  // useFullscreenLandscape — no prop drilling through Analytics needed.
+  const [isWidgetFullscreenOpen, setIsWidgetFullscreenOpen] = useState(false);
+
+  useEffect(() => {
+    const onFullscreenChange = (e: Event) => {
+      setIsWidgetFullscreenOpen(!!(e as CustomEvent<{ open?: boolean }>).detail?.open);
+    };
+    window.addEventListener('jfx:fullscreen-change', onFullscreenChange);
+    return () => window.removeEventListener('jfx:fullscreen-change', onFullscreenChange);
+  }, []);
+
+  useEffect(() => {
+    if (!isWidgetFullscreenOpen) return;
+    if (typeof document !== 'undefined' && !document.body.classList.contains('jfx-fullscreen-open')) {
+      setIsWidgetFullscreenOpen(false);
+    }
+  }, [isWidgetFullscreenOpen]);
 
   return (
     <div className="flex flex-col h-screen w-full bg-[#000000] text-zinc-100 overflow-hidden overflow-x-hidden select-none">
@@ -246,7 +311,15 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
       )}
 
       {/* 2. Main Scrollable Content */}
-      <main className={`flex-1 overflow-y-auto overflow-x-hidden no-scrollbar overscroll-y-contain ${isAiChatView || isLogTradeView ? 'overflow-hidden' : isBacktestLabView ? 'overflow-hidden flex flex-col' : ''}`}>
+      <main
+        ref={mainRef}
+        onScroll={(e) => {
+          if (e.currentTarget.scrollLeft !== 0) {
+            e.currentTarget.scrollLeft = 0;
+          }
+        }}
+        className={`flex-1 overflow-y-auto overflow-x-hidden no-scrollbar overscroll-y-contain ${isAiChatView || isLogTradeView ? 'overflow-hidden' : isBacktestLabView ? 'overflow-hidden flex flex-col' : ''}`}
+      >
         {/* HOME VIEW */}
         {isHomeView && (
           <>
@@ -256,6 +329,14 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
                 userProfile={userProfile}
                 eaSession={eaSession}
                 lastKnownBridgeBalance={lastKnownBridgeBalance}
+                isBridgeOnline={isBridgeOnline}
+                isDemoMode={isDemoMode}
+                activePortfolio={activePortfolio}
+                defaultPortfolioId={defaultPortfolioId}
+                initialBalance={activeInitialBalance}
+                currentBalance={currentBalance}
+                liveBalanceSource={liveBalanceSource}
+                isLiveBalance={isLiveBalance}
               />
             )}
             {homeSubTab === 'analytics' && (
@@ -275,8 +356,8 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
                 psychologyAnalyzeLimitReached={psychologyAnalyzeLimitReached}
               />
             )}
-            {/* 8 analytics tabs surfaced at Home top bar — direct render without duplicating inner sticky nav */}
-            {(['overview','trades','psychology','session','advanced','comparison','reports','cash'] as const).includes(homeSubTab as any) && (
+            {/* 9 analytics tabs surfaced at Home top bar — direct render without duplicating inner sticky nav */}
+            {(['overview','trades','psychology','compliance','session','comparison','reports','cash'] as const).includes(homeSubTab as any) && (
               <MobileAnalyticsView
                 trades={filteredTrades}
                 userProfile={userProfile}
@@ -310,29 +391,48 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
         {/* ADD TRADE VIEW — no outer pb, scroll ends at Back/Continue (inner 20px spacer) */}
         {(currentView === 'log-trade' || currentView === 'add-trade') && (
           <div className="flex-1 min-h-0 flex flex-col">
-            <LogTrade
-              key={editingTrade?.id || 'new-trade'}
-              isDarkMode={true}
-              onSave={(t) => {
-                if (editingTrade?.id) {
-                  onUpdateTrade(t);
-                } else {
-                  onAddTrade(t);
-                }
-                onClearEditingTrade?.();
-                onViewChange(editingTrade ? 'history' : 'dashboard');
-              }}
-              currencySymbol={userProfile?.currencySymbol || '$'}
-              trades={trades}
-              userProfile={userProfile}
-              initialTrade={editingTrade ?? undefined}
-              onCancel={() => {
-                const wasEditing = !!editingTrade?.id;
-                onClearEditingTrade?.();
-                onViewChange(wasEditing ? 'history' : 'dashboard');
-              }}
-              isReadOnly={isDemoMode}
-            />
+            {isCtraderPortfolio ? (
+              <CtraderLogTradeTabs
+                ctidAccountId={ctraderAccountId}
+                isDemoMode={isDemoMode}
+                onGoConnect={() => onViewChange('ea-setup')}
+                currencySymbol={userProfile?.currencySymbol || '$'}
+                onDetailOpenChange={setIsTradeDetailOpen}
+                portfolioId={activePortfolioId}
+                timezone={userProfile?.timezone}
+              />
+            ) : (
+              <LogTrade
+                key={editingTrade?.id || 'new-trade'}
+                isDarkMode={true}
+                onSave={async (t) => {
+                  if (editingTrade?.id) {
+                    await onUpdateTrade(t);
+                    onClearEditingTrade?.();
+                    onViewChange('history');
+                  } else {
+                    // handleAddTrade reports the outcome: a blocked (limit) or
+                    // failed save keeps the form open so the trade is never
+                    // silently abandoned behind a Dashboard landing.
+                    const outcome = await onAddTrade(t);
+                    if (outcome === 'blocked-limit' || outcome === 'failed') return;
+                    onClearEditingTrade?.();
+                    onViewChange('history');
+                  }
+                }}
+                currencySymbol={userProfile?.currencySymbol || '$'}
+                trades={trades}
+                userProfile={userProfile}
+                initialTrade={editingTrade ?? undefined}
+                portfolioName={activePortfolio?.name}
+                onCancel={() => {
+                  const wasEditing = !!editingTrade?.id;
+                  onClearEditingTrade?.();
+                  onViewChange(wasEditing ? 'history' : 'dashboard');
+                }}
+                isReadOnly={isDemoMode}
+              />
+            )}
           </div>
         )}
 
@@ -379,6 +479,11 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               onViewChange={onViewChange}
               offlineQueue={offlineQueue}
               isDemoMode={isDemoMode}
+              portfolios={portfolios}
+              activePortfolioId={activePortfolioId}
+              defaultPortfolioId={defaultPortfolioId}
+              activePortfolioName={activePortfolio?.name || displayPortfolioName}
+              onSelectPortfolioId={onSelectPortfolioId}
             />
           </div>
         )}
@@ -409,11 +514,11 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               onUpdateProfile={onUpdateProfile}
               eaSession={eaSession}
               isDemoMode={isDemoMode}
-              onTradeAdded={onAddTrade}
+              onTradeAdded={onBrokerTradeAdded || onAddTrade}
               onEditTrade={onEditTrade}
               onAddOffline={onAddOffline || (() => {})}
               onImportTrades={onBatchAddTrades || (async () => {})}
-              trades={filteredTrades}
+              trades={trades}
               userId={userId}
               onNavigateToJournal={() => onViewChange('history')}
               linkPortfolio={linkPortfolio}
@@ -423,7 +528,38 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               activePortfolioId={activePortfolioId}
               defaultPortfolioId={defaultPortfolioId}
               activePortfolioName={activePortfolio?.name || displayPortfolioName}
+              onTradesAddedBatch={onTradesAddedBatch}
+              onTradesDeletedBatch={onTradesDeletedBatch}
             />
+          </div>
+        )}
+
+        {/* STRATEGY RULES & CHECKLISTS (Discipline Engine builder) — no bottom nav */}
+        {currentView === 'discipline' && (
+          <div className="bg-[#000000] min-h-full">
+            <div className="sticky top-0 z-30 bg-[#000000]/90 backdrop-blur-xl border-b border-white/[0.06]">
+              <div className="relative flex items-center h-14 px-2">
+                <button
+                  onClick={() => onViewChange('dashboard')}
+                  aria-label="Back to home"
+                  className="w-10 h-10 rounded-full flex items-center justify-center text-zinc-300 hover:text-white active:scale-95 transition-all"
+                >
+                  <ChevronLeft size={22} strokeWidth={2.2} />
+                </button>
+                <h1 className="absolute left-1/2 -translate-x-1/2 text-[13px] font-black tracking-tight text-white pointer-events-none whitespace-nowrap">Rules & Checklists</h1>
+              </div>
+            </div>
+            <div className="px-4 pt-4 pb-8">
+              <ChecklistBuilder isDarkMode={true} />
+              <TradingLocks
+                portfolios={portfolios || []}
+                activePortfolioId={activePortfolioId}
+                resolveCtraderAccountId={(pid) =>
+                  portfolios?.find((p) => p.id === pid)?.accounts?.find((a) => a.provider === 'ctrader')?.externalAccountId ?? null
+                }
+                timezone={userProfile?.timezone}
+              />
+            </div>
           </div>
         )}
 
@@ -445,7 +581,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
             <div className="mobile-settings">
               <Settings
                 isDarkMode={true}
-                hiddenTabs={['account', 'appearance', 'developer-tools', 'help']}
+                hiddenTabs={['account', 'appearance', 'help']}
                 userProfile={userProfile}
                 userEmail={userEmail || undefined}
                 onUpdateProfile={onUpdateProfile}
@@ -468,6 +604,8 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
                 onSelectPortfolioId={onSelectPortfolioId}
                 onAddPortfolio={onAddPortfolio}
                 onRemovePortfolio={onRemovePortfolio}
+                userId={userId}
+                offlineQueueCount={offlineQueue.length}
               />
             </div>
           </div>
@@ -484,14 +622,16 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               eaSession={eaSession}
               lastKnownBridgeBalance={lastKnownBridgeBalance}
               isBridgeOnline={isBridgeOnline}
+              notes={notes}
+              goals={goals}
               onBackToHome={() => onViewChange('dashboard')}
             />
           </div>
         )}
       </main>
 
-      {/* 3. Bottom Navigation Bar — hidden on AI chat and while a Backtest chart is open (replay dock replaces it) */}
-      {!isAiChatView && !(isBacktestLabView && isBacktestChartOpen) && (
+      {/* 3. Bottom Navigation Bar — hidden on AI chat, while a Backtest chart is open (replay dock replaces it), while an analytics fullscreen overlay is open, and while the cTrader trade detail owns the screen */}
+      {!isAiChatView && !isWidgetFullscreenOpen && !isTradeDetailOpen && currentView !== 'discipline' && !(isBacktestLabView && isBacktestChartOpen) && (
       <MobileNav
         currentView={currentView}
         onViewChange={(newView) => {
@@ -503,7 +643,8 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
         }}
         onOpenQuickLog={() => setIsQuickLogOpen(true)}
         showLogTrade={showLogTrade}
-        onSaveSettings={currentView === 'settings' && settingsTab !== 'security' ? () => setSettingsSaveSignal((s) => s + 1) : undefined}
+        onSaveSettings={currentView === 'settings' && settingsTab !== 'security' && settingsTab !== 'developer-tools' ? () => setSettingsSaveSignal((s) => s + 1) : undefined}
+        hideFab={currentView === 'settings' && (settingsTab === 'security' || settingsTab === 'developer-tools')}
       />
       )}
 
@@ -567,8 +708,13 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
         isOpen={isQuickLogOpen}
         onClose={() => setIsQuickLogOpen(false)}
         onSave={async (t) => {
-          await onAddTrade(t);
+          const rawOutcome = await onAddTrade(t);
+          const outcome = (rawOutcome === undefined ? 'saved' : rawOutcome) as import('../../lib/saveReceipt').AddTradeOutcome;
+          // A blocked or failed save keeps the form open so the trade is
+          // never silently abandoned behind a closed modal.
+          if (outcome === 'blocked-limit' || outcome === 'failed') return outcome;
           setIsQuickLogOpen(false);
+          return outcome;
         }}
         isDarkMode={true}
         currencySymbol={userProfile?.currencySymbol || '$'}

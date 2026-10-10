@@ -12,8 +12,8 @@ import { Candle } from '../types';
 
 const KEY_PREFIX = 'jfx_backtest_cache_';
 
-export const MAX_BARS_PER_SERIES = 2000;
-const MAX_STORE_KEYS = 120; // LRU bound across all symbol_tf series
+export const MAX_BARS_PER_SERIES = 10000;
+const MAX_STORE_KEYS = 30; // LRU bound across all symbol_tf series (10k-bar series are ~0.5MB each)
 
 export interface CandleSeriesMeta {
     lastTime: number;

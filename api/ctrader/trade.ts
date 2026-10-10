@@ -1,14 +1,39 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import WebSocket from 'ws';
-import { createHash } from 'crypto';
+import { requireUser } from '../_lib/auth.js';
+import {
+  auditApiKeyCall,
+  extractRawKey,
+  hashOrderParams,
+  JFX_PAT_PATTERN,
+  resolveSymbolId,
+  suggestSymbols,
+  verifyApiKey,
+} from '../_lib/apiKeys.js';
+import {
+  loadUserCtraderAccessToken,
+  openCtraderSession,
+  parseIsDemo,
+  type WsSession,
+} from '../_lib/ctraderSession.js';
+import {
+  countOpensToday,
+  evaluateLocks,
+  findPortfoliosForAccount,
+  getUserTimezone,
+  isRuleActive,
+  listPortfolioDetails,
+  resolvePortfolioContext,
+  toLots,
+  unlockMsRemaining,
+  type PortfolioContext,
+} from '../_lib/tradingLocks.js';
 
-const CTRADER_TOKEN_URL = 'https://openapi.ctrader.com/apps/token';
-const TOKEN_PATTERN = /^jfx_pat_[a-z0-9]{8}_[A-Za-z0-9]{32}$/;
+const TOKEN_PATTERN = JFX_PAT_PATTERN;
 
 function getCredentials() {
   return {
-    clientId: (process.env.CTRADER_CLIENT_ID || process.env.VITE_CTRADER_CLIENT_ID || '').trim(),
-    clientSecret: (process.env.CTRADER_CLIENT_SECRET || process.env.VITE_CTRADER_CLIENT_SECRET || '').trim(),
+    clientId: (process.env.CTRADER_CLIENT_ID || '').trim(),
+    clientSecret: (process.env.CTRADER_CLIENT_SECRET || '').trim(),
     supabaseUrl: (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim().replace(/\/$/, ''),
     serviceKey: (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim(),
   };
@@ -32,152 +57,23 @@ const CTRADER_VOLUME_CENTS_PER_LOT = 10000000;
 const CTRADER_VOLUME_CENTS_PER_UNIT = 100;
 
 function toVolumeCents(volume: number): number {
-  if (volume >= 500) {
-    return Math.round(volume * CTRADER_VOLUME_CENTS_PER_UNIT);
+  const v = Number(volume);
+  if (!Number.isFinite(v) || v <= 0) throw new Error('Invalid volume');
+  if (v >= 500) {
+    return Math.round(v * CTRADER_VOLUME_CENTS_PER_UNIT);
   }
-  return Math.round(volume * CTRADER_VOLUME_CENTS_PER_LOT);
+  return Math.round(v * CTRADER_VOLUME_CENTS_PER_LOT);
 }
 
-function hashToken(raw: string): string {
-  try { return createHash('sha256').update(raw).digest('hex'); } catch (e: any) {
-    // Fallback: simple hex via Buffer if crypto fails (should not happen)
-    console.error('[trade] createHash failed', e?.message);
-    throw new Error('hash_failed: ' + (e?.message || String(e)));
-  }
-}
-
-interface WsSession {
-  send: (payloadType: number, payload: Record<string, any>) => Promise<any>;
-  close: () => void;
-}
-
-function openCtraderSession(
-  host: string,
-  clientId: string,
-  clientSecret: string,
-  ctidTraderAccountId: number,
-  accessToken: string,
-  timeoutMs: number = 25000
-): Promise<WsSession> {
-  return new Promise((resolve, reject) => {
-    let ws: WebSocket;
-    try {
-      ws = new WebSocket(`wss://${host}:5036`);
-    } catch (e) {
-      return reject(e);
-    }
-
-    const timer = setTimeout(() => {
-      try { ws.close(); } catch {}
-      reject(new Error(`Connection timeout to ${host}`));
-    }, timeoutMs);
-
-    let msgId = 0;
-    const pending = new Map<string, { resolve: (v: any) => void; reject: (err: any) => void }>();
-
-    const send = (payloadType: number, payload: Record<string, any>): Promise<any> =>
-      new Promise((res, rej) => {
-        const clientMsgId = `api_${++msgId}_${Date.now()}`;
-        pending.set(clientMsgId, { resolve: res, reject: rej });
-        ws.send(JSON.stringify({ clientMsgId, payloadType, payload }));
-      });
-
-    ws.on('message', (data) => {
-      try {
-        const msg = JSON.parse(data.toString());
-        if (msg.clientMsgId && pending.has(msg.clientMsgId)) {
-          const p = pending.get(msg.clientMsgId)!;
-          pending.delete(msg.clientMsgId);
-          if (msg.payloadType === PT.ERROR_RES) {
-            const desc = msg.payload?.description || msg.payload?.errorCode || 'cTrader Error';
-            p.reject(new Error(desc));
-          } else {
-            p.resolve(msg.payload);
-          }
-        }
-      } catch {}
-    });
-
-    ws.on('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-
-    ws.on('open', async () => {
-      try {
-        await send(PT.APPLICATION_AUTH_REQ, { clientId, clientSecret });
-        if (ctidTraderAccountId && ctidTraderAccountId > 0) {
-          await send(PT.ACCOUNT_AUTH_REQ, { ctidTraderAccountId, accessToken });
-        }
-
-        clearTimeout(timer);
-        resolve({
-          send,
-          close: () => {
-            try { ws.close(); } catch {}
-          },
-        });
-      } catch (err) {
-        clearTimeout(timer);
-        try { ws.close(); } catch {}
-        reject(err);
-      }
-    });
-  });
-}
-
-/**
- * Mint a fresh cTrader access token from the refresh token stored in DB or cookie.
- */
-async function mintAccessToken(
-  clientId: string,
-  clientSecret: string,
-  refreshToken: string,
-  userId?: string,
-  supabaseUrl?: string,
-  serviceKey?: string,
-): Promise<string> {
-  const tokenUrl = new URL(CTRADER_TOKEN_URL);
-  tokenUrl.searchParams.set('grant_type', 'refresh_token');
-  tokenUrl.searchParams.set('refresh_token', refreshToken);
-  tokenUrl.searchParams.set('client_id', clientId);
-  tokenUrl.searchParams.set('client_secret', clientSecret);
-
-  const res = await fetch(tokenUrl.toString(), {
-    headers: { Accept: 'application/json' },
-  });
-
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok || body.errorCode || !body.accessToken) {
-    const msg = body.description || body.errorCode || `cTrader refresh failed (HTTP ${res.status})`;
-    throw new Error(msg);
-  }
-
-  // Update rotated refresh token in DB if new one returned
-  if (body.refreshToken && userId && supabaseUrl && serviceKey) {
-    void fetch(`${supabaseUrl}/rest/v1/user_ctrader_tokens?user_id=eq.${userId}`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        'apikey': serviceKey,
-        'Authorization': `Bearer ${serviceKey}`,
-      },
-      body: JSON.stringify({
-        refresh_token: String(body.refreshToken),
-        updated_at: new Date().toISOString(),
-      }),
-    }).catch(() => {});
-  }
-
-  return String(body.accessToken);
-}
+/* parseIsDemo, hashing, broker-session and token-loader helpers live in
+ * api/_lib/ctraderSession.ts and api/_lib/apiKeys.ts (shared). */
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   const startTime = Date.now();
   res.setHeader('Content-Type', 'application/json');
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key, X-Access-Token');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key, X-Access-Token, Idempotency-Key');
 
   if (req.method === 'OPTIONS') {
     res.status(204).end();
@@ -190,12 +86,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return;
   }
 
-  const authHeader = (req.headers['authorization'] || req.headers['x-api-key'] || req.headers['x-access-token'] || '') as string;
-  const rawKey = authHeader.replace(/^Bearer\s+/i, '').trim();
+  const rawKey = extractRawKey(req.headers);
 
   const body = (typeof req.body === 'object' && req.body !== null) ? req.body : {};
   const action = String(body.action || req.query.action || (req.method === 'GET' ? 'get_positions' : 'open')).toLowerCase();
-  const isReadAction = action === 'get_positions' || action === 'positions' || req.method === 'GET';
+  const isReadAction = action === 'get_positions' || action === 'positions' || action === 'get_accounts' || action === 'accounts' || action === 'get_portfolios' || action === 'portfolios' || action === 'check_auth' || action === 'auth_status' || req.method === 'GET';
 
   let accessToken = '';
   let authenticatedUserId: string | null = null;
@@ -205,147 +100,73 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   // ---------------------------------------------------------------------------
   // AUTHENTICATION STRATEGY:
-  // 1. JFX Personal API Key (X-API-Key: jfx_pat_...) -> SECURE & RECOMMENDED
-  // 2. Direct cTrader Access Token (Authorization: Bearer <raw_token>) -> BACKWARD COMPAT
+  // 1. Verified Supabase session -> user's server-stored cTrader credential
+  // 2. JFX Personal API Key (X-API-Key: jfx_pat_...) -> user's server-stored credential
+  // 3. Direct cTrader Access Token (Authorization: Bearer <raw_token>) -> BACKWARD COMPAT
   // ---------------------------------------------------------------------------
   try {
-  if (TOKEN_PATTERN.test(rawKey)) {
+  const sessionAuth = TOKEN_PATTERN.test(rawKey) ? null : await requireUser(req.headers);
+  if (sessionAuth?.ok && sessionAuth.userId) {
     if (!supabaseUrl || !serviceKey) {
       res.status(503).json({ error: 'Database service not configured' });
       return;
     }
-
-    let keyHash: string;
-    try { keyHash = hashToken(rawKey); } catch (e: any) { res.status(500).json({ error: 'hash_failed', message: e?.message || String(e) }); return; }
-    const keyQueryRes = await fetch(`${supabaseUrl}/rest/v1/api_keys?key_hash=eq.${keyHash}&select=id,user_id,scopes,expires_at`, {
-      headers: {
-        'apikey': serviceKey,
-        'Authorization': `Bearer ${serviceKey}`,
-      },
+    const connected = await loadUserCtraderAccessToken({
+      supabaseUrl, serviceKey, clientId, clientSecret, userId: sessionAuth.userId,
     });
-
-    const keyRows = await keyQueryRes.json().catch(() => []);
-    const apiKey = Array.isArray(keyRows) ? keyRows[0] : null;
-
-    if (!apiKey) {
-      res.status(401).json({ error: 'invalid_api_key' });
-      return;
-    }
-
-    if (apiKey.expires_at && new Date(apiKey.expires_at).getTime() <= Date.now()) {
-      res.status(401).json({ error: 'expired_api_key' });
-      return;
-    }
-
-    const scopes: string[] = apiKey.scopes || [];
-    const requiredScope = isReadAction ? 'trades:read' : 'trades:write';
-    if (!scopes.includes(requiredScope) && !scopes.includes('trades:write')) {
-      res.status(403).json({ error: 'insufficient_scope', need: requiredScope, have: scopes, hint: requiredScope === 'trades:write' ? 'Recreate the key in Settings → Developer Tools with trades:write enabled' : 'Requires trades:read (or trades:write)' });
-      return;
-    }
-
-    authenticatedUserId = apiKey.user_id;
-    keyId = apiKey.id;
-
-    // Rate limiting check via consume_api_key_rate_limit RPC
-    const rateLimitRes = await fetch(`${supabaseUrl}/rest/v1/rpc/consume_api_key_rate_limit`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'apikey': serviceKey,
-        'Authorization': `Bearer ${serviceKey}`,
-      },
-      body: JSON.stringify({ p_user_id: authenticatedUserId, p_key_id: keyId }),
-    });
-    const allowed = await rateLimitRes.json().catch(() => true);
-    if (allowed === false) {
-      res.setHeader('Retry-After', '60');
-      res.status(429).json({ error: 'rate_limited', retry_after: 60 });
-      return;
-    }
-
-    // Touch last_used_at on api_keys
-    void fetch(`${supabaseUrl}/rest/v1/api_keys?id=eq.${keyId}`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        'apikey': serviceKey,
-        'Authorization': `Bearer ${serviceKey}`,
-      },
-      body: JSON.stringify({ last_used_at: new Date().toISOString() }),
-    }).catch(() => {});
-
-    // Lookup user's stored cTrader refresh token from user_ctrader_tokens or service_config
-    let userRefreshToken = '';
-    const tokenQueryRes = await fetch(`${supabaseUrl}/rest/v1/user_ctrader_tokens?user_id=eq.${authenticatedUserId}&select=refresh_token,default_account_id,is_demo`, {
-      headers: {
-        'apikey': serviceKey,
-        'Authorization': `Bearer ${serviceKey}`,
-      },
-    });
-    if (tokenQueryRes.ok) {
-      const tokenRows = await tokenQueryRes.json().catch(() => []);
-      const userTokens = Array.isArray(tokenRows) ? tokenRows[0] : null;
-      if (userTokens?.refresh_token) {
-        userRefreshToken = userTokens.refresh_token;
-        defaultAccountId = userTokens.default_account_id ? Number(userTokens.default_account_id) : null;
-        defaultIsDemo = userTokens.is_demo !== undefined ? Boolean(userTokens.is_demo) : true;
-      }
-    }
-
-    // Fallback to service_config table
-    if (!userRefreshToken) {
-      const configRes = await fetch(`${supabaseUrl}/rest/v1/service_config?key=in.(ctrader_refresh_${authenticatedUserId},ctrader_service_refresh_token)&select=key,value`, {
-        headers: {
-          'apikey': serviceKey,
-          'Authorization': `Bearer ${serviceKey}`,
-        },
+    if (!connected) {
+      res.status(400).json({
+        error: 'ctrader_not_connected',
+        message: 'Connect cTrader before requesting account data.',
       });
-      if (configRes.ok) {
-        const rows = await configRes.json().catch(() => []);
-        const userRow = rows.find((r: any) => r.key === `ctrader_refresh_${authenticatedUserId}`);
-        const globalRow = rows.find((r: any) => r.key === 'ctrader_service_refresh_token');
-        userRefreshToken = userRow?.value || globalRow?.value || '';
+      return;
+    }
+    accessToken = connected.accessToken;
+    defaultAccountId = connected.defaultAccountId;
+    defaultIsDemo = connected.defaultIsDemo;
+    authenticatedUserId = sessionAuth.userId;
+  } else if (TOKEN_PATTERN.test(rawKey)) {
+    // JFX Personal API Key — shared verifier (expiry + revocation + scope
+    // + rate limit + last_used touch). See api/_lib/apiKeys.ts.
+    const verified = await verifyApiKey({
+      supabaseUrl,
+      serviceKey,
+      rawKey,
+      requiredScope: isReadAction ? 'trades:read' : 'trades:write',
+    });
+    if (!verified.ok) {
+      const fail = verified as { status: number; error: string; need?: string; have?: string[]; hint?: string };
+      if (fail.status === 429) res.setHeader('Retry-After', '60');
+      const payload: Record<string, unknown> = { error: fail.error };
+      if (fail.need) payload.need = fail.need;
+      if (fail.have) payload.have = fail.have;
+      if (fail.error === 'insufficient_scope' && fail.hint) payload.hint = fail.hint;
+      if (fail.error === 'rate_limiter_unavailable') {
+        payload.message = 'Rate-limiter check failed on the server. Try again shortly.';
       }
+      if (fail.error === 'rate_limited') payload.retry_after = 60;
+      res.status(fail.status).json(payload);
+      return;
     }
 
-    if (!userRefreshToken) {
+    authenticatedUserId = verified.identity.userId;
+    keyId = verified.identity.keyId;
+
+    // Resolve the user's token via the cached/lease-guarded loader. A global
+    // service token is never used for a different user's account.
+    const connected = await loadUserCtraderAccessToken({
+      supabaseUrl, serviceKey, clientId, clientSecret, userId: authenticatedUserId,
+    });
+    if (!connected) {
       res.status(400).json({
         error: 'ctrader_not_connected',
         message: 'Your JFX API key is valid, but your cTrader account has not been connected yet. Please connect cTrader once on the Connect & Import page in the web app.',
       });
       return;
     }
-
-    try {
-      accessToken = await mintAccessToken(clientId, clientSecret, userRefreshToken, authenticatedUserId, supabaseUrl, serviceKey);
-    } catch (err: any) {
-      const msg = err?.message || '';
-      // If per-user token is stale/Access denied, try global service token as fallback (for demo account 47876400 shared)
-      if (msg.includes('Access denied') || msg.includes('ACCESS_DENIED')) {
-        try {
-          const svcRes = await fetch(`${supabaseUrl}/rest/v1/service_config?key=eq.ctrader_service_refresh_token&select=value`, { headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` } });
-          const svcRows: any = await svcRes.json().catch(() => []);
-          const svcToken = Array.isArray(svcRows) ? svcRows[0]?.value : svcRows?.value;
-          if (svcToken && svcToken !== userRefreshToken) {
-            console.log('[trade] per-user token failed, trying service token fallback');
-            accessToken = await mintAccessToken(clientId, clientSecret, String(svcToken), authenticatedUserId, supabaseUrl, serviceKey);
-          } else throw err;
-        } catch (e2: any) {
-          res.status(502).json({
-            error: 'ctrader_auth_failed',
-            message: `Failed to authenticate with cTrader: ${msg || e2?.message || 'Invalid session'}. Please reconnect cTrader on the Connect & Import page.`,
-          });
-          return;
-        }
-      } else {
-        res.status(502).json({
-          error: 'ctrader_auth_failed',
-          message: `Failed to authenticate with cTrader: ${msg || 'Invalid session'}. Please reconnect cTrader on the Connect & Import page.`,
-        });
-        return;
-      }
-    }
+    accessToken = connected.accessToken;
+    defaultAccountId = connected.defaultAccountId;
+    defaultIsDemo = connected.defaultIsDemo;
   } else if (rawKey) {
     // Direct cTrader access token
     accessToken = rawKey;
@@ -355,37 +176,128 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
   } catch (e: any) {
     console.error('[trade] auth error', e);
+    if (!res.headersSent && e?.message === 'ctrader_refresh_in_progress') {
+      res.setHeader('Retry-After', '1');
+      res.status(503).json({ error: 'ctrader_refresh_in_progress', message: 'cTrader is refreshing this account. Retry in a moment.' });
+      return;
+    }
     if (!res.headersSent) res.status(500).json({ error: 'auth_failed', message: e?.message || String(e) });
     return;
   }
 
-  let accountId = Number(body.ctidTraderAccountId || req.query.ctidTraderAccountId || defaultAccountId);
-  const isDemo = body.isDemo !== undefined ? Boolean(body.isDemo) : (req.query.isDemo !== undefined ? req.query.isDemo === 'true' : defaultIsDemo);
+  // NB: parseIsDemo handles string "false" correctly (Boolean("false") === true bug fix).
+  // explicitAccountId tracks whether the caller named an account — used for
+  // unknown-account 400s with suggestions instead of bare broker 500s.
+  const explicitAccountId =
+    Number(body.ctidTraderAccountId || req.query.ctidTraderAccountId) || null;
+  let accountId = explicitAccountId || defaultAccountId || null;
+  const isDemo = parseIsDemo(body.isDemo !== undefined ? body.isDemo : req.query.isDemo, defaultIsDemo);
   const host = isDemo ? 'demo.ctraderapi.com' : 'live.ctraderapi.com';
 
   let session: WsSession | null = null;
 
   const auditLog = async (status: number) => {
-    if (keyId && authenticatedUserId && supabaseUrl && serviceKey) {
-      void fetch(`${supabaseUrl}/rest/v1/api_key_audit`, {
+    auditApiKeyCall({
+      supabaseUrl,
+      serviceKey,
+      keyId,
+      userId: authenticatedUserId,
+      method: req.method || 'POST',
+      path: '/api/ctrader/trade',
+      status,
+      durationMs: Date.now() - startTime,
+      userAgent: String(req.headers['user-agent'] || 'AI Agent'),
+    });
+  };
+
+  /**
+   * Order idempotency (agent opens): a retried request with the same
+   * Idempotency-Key + identical order params replays the stored result
+   * instead of opening a second position. Same key + different params is
+   * a 409. The store is fail-open when the migration hasn't landed.
+   */
+  const readIdempotencyKey = (): string =>
+    String(
+      (req.headers['idempotency-key'] as string) ||
+        (req.headers['Idempotency-Key'] as string) ||
+        (body as any).idempotencyKey ||
+        (body as any).idempotency_key ||
+        '',
+    ).trim().slice(0, 128);
+
+  const lookupIdempotency = async (idemKey: string): Promise<any | null> => {
+    try {
+      const r = await fetch(
+        `${supabaseUrl}/rest/v1/api_order_idempotency?key=eq.${encodeURIComponent(idemKey)}&select=key,user_id,account_id,params_hash,status,result`,
+        { headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` } },
+      );
+      if (!r.ok) return null;
+      const rows = await r.json().catch(() => []);
+      return Array.isArray(rows) ? rows[0] || null : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const storeIdempotency = async (row: {
+    key: string;
+    user_id: string;
+    account_id: number;
+    params_hash: string;
+    status: string;
+    result: unknown;
+  }): Promise<void> => {
+    try {
+      await fetch(`${supabaseUrl}/rest/v1/api_order_idempotency`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'apikey': serviceKey,
-          'Authorization': `Bearer ${serviceKey}`,
+          apikey: serviceKey,
+          Authorization: `Bearer ${serviceKey}`,
+          Prefer: 'resolution=merge-duplicates',
         },
-        body: JSON.stringify({
-          key_id: keyId,
-          user_id: authenticatedUserId,
-          method: req.method,
-          path: '/api/ctrader/trade',
-          status,
-          duration_ms: Date.now() - startTime,
-          user_agent: req.headers['user-agent'] || 'AI Agent',
-        }),
-      }).catch(() => {});
+        body: JSON.stringify(row),
+      });
+    } catch (e: any) {
+      console.warn('[trade] idempotency store failed (fail-open):', e?.message);
     }
   };
+
+  /**
+   * Broker account ids visible to this credential on one host. Opens a bare
+   * (account-less) session, lists, closes. Throws on broker failure.
+   */
+  const listBrokerAccounts = async (listHost: string): Promise<number[]> => {
+    const bare = await openCtraderSession(listHost, clientId, clientSecret, 0, accessToken);
+    try {
+      const accListRes = await bare.send(PT.GET_ACCOUNTS_BY_TOKEN_REQ, { accessToken });
+      return ((accListRes.ctidTraderAccount || []) as any[])
+        .map((a: any) => Number(a?.ctidTraderAccountId))
+        .filter((n: number) => Number.isFinite(n) && n > 0);
+    } finally {
+      bare.close();
+    }
+  };
+
+  /**
+   * Agent-facing warnings derived from portfolio context.Lets callers tell
+   * "no rules apply" apart from "this account isn't protected / couldn't
+   * be checked".
+   */
+  const contextWarnings = (ctx: PortfolioContext): string[] => {
+    const warnings: string[] = [];
+    if (!authenticatedUserId) return warnings;
+    if (!ctx.portfolioId) warnings.push('account_not_linked_to_portfolio');
+    if (ctx.locksUnchecked) warnings.push('locks_unchecked');
+    if (ctx.portfolioIds.length > 1) warnings.push('multiple_portfolios_linked');
+    return warnings;
+  };
+
+  const portfolioFields = (ctx: PortfolioContext) => ({
+    portfolioId: ctx.portfolioId,
+    portfolioName: ctx.portfolioName,
+    ...(ctx.portfolioIds.length > 1 ? { portfolioIds: ctx.portfolioIds } : {}),
+  });
 
   try {
     // If accountId is not provided, query cTrader for the user's accounts
@@ -403,12 +315,126 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       session.close();
     }
 
-    session = await openCtraderSession(host, clientId, clientSecret, accountId, accessToken);
+    // -------------------------------------------------------------------------
+    // 0a. GET PORTFOLIOS — discovery for agents (no broker session needed).
+    // -------------------------------------------------------------------------
+    if (action === 'get_portfolios' || action === 'portfolios') {
+      if (!authenticatedUserId || !supabaseUrl || !serviceKey) {
+        await auditLog(400);
+        res.status(400).json({
+          error: 'user_context_required',
+          message: 'Portfolio listing needs a JFX API key or app session, not a raw broker token.',
+        });
+        return;
+      }
+      const details = await listPortfolioDetails({ supabaseUrl, serviceKey }, authenticatedUserId);
+      await auditLog(200);
+      res.status(200).json({ ok: true, portfolios: details });
+      return;
+    }
+
+    // -------------------------------------------------------------------------
+    // 0b. GET ACCOUNTS — real broker inventory across demo+live with bindings.
+    // -------------------------------------------------------------------------
+    if (action === 'get_accounts' || action === 'accounts') {
+      const deps = authenticatedUserId && supabaseUrl && serviceKey
+        ? { supabaseUrl, serviceKey }
+        : null;
+      const envs = [
+        { envIsDemo: true, envHost: 'demo.ctraderapi.com' },
+        { envIsDemo: false, envHost: 'live.ctraderapi.com' },
+      ];
+      const accounts: Array<Record<string, unknown>> = [];
+      const hostErrors: string[] = [];
+      for (const env of envs) {
+        try {
+          const ids = await listBrokerAccounts(env.envHost);
+          for (const id of ids) {
+            let portfolioId: string | null = null;
+            let portfolioName: string | null = null;
+            let portfolioIds: string[] = [];
+            if (deps && authenticatedUserId) {
+              const bindings = await findPortfoliosForAccount(deps, authenticatedUserId, id);
+              portfolioIds = bindings.map((b) => b.id);
+              portfolioId = bindings[0]?.id ?? null;
+              portfolioName = bindings[0]?.name ?? null;
+            }
+            accounts.push({
+              ctidTraderAccountId: id,
+              isDemo: env.envIsDemo,
+              isDefault: id === defaultAccountId && env.envIsDemo === defaultIsDemo,
+              portfolioId,
+              portfolioName,
+              ...(portfolioIds.length > 1 ? { portfolioIds } : {}),
+            });
+          }
+        } catch (e: any) {
+          hostErrors.push(`${env.envHost}: ${e?.message || String(e)}`);
+        }
+      }
+      // Default first, then demo before live, then id — deterministic order.
+      accounts.sort((a, b) => {
+        if (!!a.isDefault !== !!b.isDefault) return a.isDefault ? -1 : 1;
+        if (!!a.isDemo !== !!b.isDemo) return a.isDemo ? -1 : 1;
+        return Number(a.ctidTraderAccountId) - Number(b.ctidTraderAccountId);
+      });
+      if (accounts.length === 0) {
+        await auditLog(hostErrors.length > 0 ? 500 : 400);
+        res.status(hostErrors.length > 0 ? 500 : 400).json({
+          error: hostErrors.length > 0 ? 'Trading request failed' : 'No cTrader accounts found for this user',
+          ...(hostErrors.length > 0 ? { details: hostErrors } : {}),
+        });
+        return;
+      }
+      await auditLog(200);
+      res.status(200).json({
+        ok: true,
+        defaultAccountId,
+        defaultIsDemo,
+        accounts,
+        ...(hostErrors.length > 0 ? { warnings: hostErrors.map((h) => `host_unreachable:${h}`) } : {}),
+      });
+      return;
+    }
+
+    try {
+      session = await openCtraderSession(host, clientId, clientSecret, accountId, accessToken);
+    } catch (e: any) {
+      // Named-but-unknown account: 400 with suggestions instead of a bare
+      // broker 500 so agents can self-correct (or flip isDemo).
+      if (explicitAccountId) {
+        try {
+          const [demoIds, liveIds] = await Promise.all([
+            listBrokerAccounts('demo.ctraderapi.com').catch((): number[] => []),
+            listBrokerAccounts('live.ctraderapi.com').catch((): number[] => []),
+          ]);
+          const known = [...demoIds, ...liveIds];
+          if (!known.includes(accountId!)) {
+            const onOtherHost = (isDemo ? liveIds : demoIds).includes(accountId!);
+            await auditLog(400);
+            res.status(400).json({
+              error: 'unknown_account',
+              message: onOtherHost
+                ? `Account ${accountId} exists on the ${isDemo ? 'live' : 'demo'} host — retry with isDemo: ${!isDemo}.`
+                : `Account ${accountId} is not visible to this credential.`,
+              ...(known.length > 0 ? { suggestions: [...new Set(known)] } : {}),
+            });
+            return;
+          }
+        } catch {
+          // Inventory failed — fall through to the original broker error.
+        }
+      }
+      throw e;
+    }
 
     // -------------------------------------------------------------------------
     // 1. GET POSITIONS & PENDING ORDERS
     // -------------------------------------------------------------------------
     if (isReadAction) {
+      const portfolioCtx = authenticatedUserId && supabaseUrl && serviceKey
+        ? await resolvePortfolioContext({ supabaseUrl, serviceKey }, authenticatedUserId, accountId!)
+        : null;
       const reconcile = await session.send(PT.RECONCILE_REQ, { ctidTraderAccountId: accountId });
       const rawPositions = reconcile.position || [];
       const rawOrders = reconcile.order || [];
@@ -445,7 +471,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       session.close();
       await auditLog(200);
-      res.status(200).json({ ok: true, accountId, isDemo, positions, orders });
+      res.status(200).json({
+        ok: true,
+        accountId,
+        isDemo,
+        ...(portfolioCtx ? { ...portfolioFields(portfolioCtx) } : {}),
+        ...((portfolioCtx && contextWarnings(portfolioCtx).length > 0)
+          ? { warnings: contextWarnings(portfolioCtx) }
+          : {}),
+        positions,
+        orders,
+      });
       return;
     }
 
@@ -463,17 +499,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       if (!symbolId && rawSymbol) {
         const symbolsRes = await session.send(PT.SYMBOLS_LIST_REQ, { ctidTraderAccountId: accountId });
-        const cleanName = String(rawSymbol).toUpperCase().replace(/[^A-Z0-9]/g, '');
-        const match = (symbolsRes.symbol || []).find((s: any) => {
-          const sName = String(s.symbolName || s.name || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-          return sName === cleanName || sName.includes(cleanName);
-        });
-        if (match?.symbolId) {
-          symbolId = Number(match.symbolId);
+        // Exact broker listing wins over fuzzy matches (EURUSD must not
+        // resolve to EURUSDm when EURUSD exists). See api/_lib/apiKeys.ts.
+        const resolved = resolveSymbolId(symbolsRes.symbol || [], rawSymbol);
+        if (resolved) {
+          symbolId = resolved.symbolId;
         } else {
+          const suggestions = suggestSymbols(symbolsRes.symbol || [], rawSymbol);
           session.close();
           await auditLog(400);
-          res.status(400).json({ error: `Symbol '${rawSymbol}' not found on account ${accountId}` });
+          res.status(400).json({
+            error: `Symbol '${rawSymbol}' not found on account ${accountId}`,
+            ...(suggestions.length > 0 ? { suggestions } : {}),
+          });
           return;
         }
       }
@@ -483,6 +521,74 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         await auditLog(400);
         res.status(400).json({ error: 'Missing symbol or symbolId' });
         return;
+      }
+
+      // Trading locks: portfolio hard limits bind every new-risk order path
+      // (agents, PATs, apps). Closes/modifies are never gated. Unlinked
+      // accounts warn-but-allow; unreachable lock rows warn-but-allow;
+      // skipped entirely for raw-token calls (no user).
+      let portfolioCtx: PortfolioContext | null = null;
+      if (authenticatedUserId && supabaseUrl && serviceKey) {
+        try {
+          const deps = { supabaseUrl, serviceKey };
+          portfolioCtx = await resolvePortfolioContext(deps, authenticatedUserId, accountId!);
+          const locks = portfolioCtx.locks;
+          if (portfolioCtx.portfolioId && locks) {
+            const volumeLots = toLots(body.volume ?? body.volumeLots ?? 0.01);
+            let fillsToday = 0;
+            if (isRuleActive(locks.maxTrades)) {
+              const tz = await getUserTimezone(deps, authenticatedUserId);
+              const counted = await countOpensToday(session, accountId!, tz);
+              fillsToday = counted ?? 0;
+            }
+            const verdict = evaluateLocks(locks, { symbolId, volumeLots, fillsToday });
+            if (verdict.allowed === false) {
+              const context: Record<string, unknown> = {};
+              if (verdict.rule === 'pairWhitelist') {
+                context.allowedSymbolIds = (locks.pairWhitelist?.symbolIds || []).map(Number);
+              } else if (verdict.rule === 'maxTrades') {
+                const max = Math.max(1, Math.floor(Number(locks.maxTrades?.maxPerDay) || 1));
+                context.maxPerDay = max;
+                context.fillsToday = fillsToday;
+              } else {
+                if (locks.lotGuard?.minLots !== undefined) context.minLots = Number(locks.lotGuard.minLots);
+                if (locks.lotGuard?.maxLots !== undefined) context.maxLots = Number(locks.lotGuard.maxLots);
+                context.volumeLots = volumeLots;
+              }
+              const cooldownMsRemaining = Math.max(
+                0,
+                unlockMsRemaining(
+                  locks[verdict.rule]?.unlockRequestedAt ?? null
+                )
+              );
+              session.close();
+              await auditLog(403);
+              res.status(403).json({
+                ok: false,
+                error: 'locked_by_rule',
+                rule: verdict.rule,
+                message: verdict.message,
+                portfolioId: portfolioCtx.portfolioId,
+                portfolioName: portfolioCtx.portfolioName,
+                accountId,
+                isDemo,
+                context,
+                ...(cooldownMsRemaining > 0 ? { cooldownMsRemaining } : {}),
+              });
+              return;
+            }
+          }
+        } catch (e: any) {
+          // Lock checks must never break trading on infra failure.
+          console.warn('[trade] lock check failed (fail-open):', e?.message);
+          portfolioCtx = {
+            portfolioId: null,
+            portfolioName: null,
+            portfolioIds: [],
+            locksUnchecked: true,
+            locks: null,
+          };
+        }
       }
 
       const rawSide = String(body.side || body.tradeSide || 'buy').toLowerCase();
@@ -495,6 +601,49 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       const volumeLots = Number(body.volume || body.volumeLots || 0.01);
       const volumeCents = toVolumeCents(volumeLots);
+
+      // Idempotency: retries with the same key + identical params replay the
+      // stored result instead of opening a second position. API-key callers
+      // MUST send Idempotency-Key (header or body); app sessions may omit it.
+      const paramsHash = hashOrderParams({
+        accountId: accountId!,
+        symbolId,
+        side: rawSide,
+        orderType,
+        volumeCents,
+        limitPrice: body.limitPrice !== undefined ? Number(body.limitPrice) : null,
+        stopPrice: body.stopPrice !== undefined ? Number(body.stopPrice) : null,
+        stopLoss: body.stopLoss !== undefined ? Number(body.stopLoss) : null,
+        takeProfit: body.takeProfit !== undefined ? Number(body.takeProfit) : null,
+      });
+      const idemKey = readIdempotencyKey();
+      if (keyId) {
+        if (!idemKey) {
+          session.close();
+          await auditLog(400);
+          res.status(400).json({
+            error: 'idempotency_key_required',
+            message: 'Send a unique Idempotency-Key header (or idempotencyKey body field) with every open order so network retries cannot double-open positions. Reuse the same key only when retrying the identical order.',
+          });
+          return;
+        }
+        const prior = authenticatedUserId ? await lookupIdempotency(idemKey) : null;
+        if (prior && String(prior.user_id) === String(authenticatedUserId)) {
+          if (prior.params_hash === paramsHash && prior.status === 'completed') {
+            session.close();
+            await auditLog(200);
+            res.status(200).json({ ...(prior.result as object), deduplicated: true });
+            return;
+          }
+          session.close();
+          await auditLog(409);
+          res.status(409).json({
+            error: 'idempotency_conflict',
+            message: 'This Idempotency-Key was already used for a different order. Generate a fresh key for new orders.',
+          });
+          return;
+        }
+      }
 
       const payload: Record<string, any> = {
         ctidTraderAccountId: accountId,
@@ -512,8 +661,28 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       const result = await session.send(PT.NEW_ORDER_REQ, payload);
       session.close();
+      const openWarnings = portfolioCtx ? contextWarnings(portfolioCtx) : [];
+      const responseBody = {
+        ok: true,
+        message: 'Order submitted',
+        accountId,
+        isDemo,
+        ...(portfolioCtx ? { ...portfolioFields(portfolioCtx) } : {}),
+        ...(openWarnings.length > 0 ? { warnings: openWarnings } : {}),
+        result,
+      };
+      if (idemKey && authenticatedUserId) {
+        await storeIdempotency({
+          key: idemKey,
+          user_id: authenticatedUserId,
+          account_id: accountId!,
+          params_hash: paramsHash,
+          status: 'completed',
+          result: responseBody,
+        });
+      }
       await auditLog(200);
-      res.status(200).json({ ok: true, message: 'Order submitted', accountId, isDemo, result });
+      res.status(200).json(responseBody);
       return;
     }
 
@@ -546,7 +715,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       session.close();
       await auditLog(200);
-      res.status(200).json({ ok: true, message: 'Position closed', result });
+      res.status(200).json({ ok: true, message: 'Position closed', accountId, isDemo, result });
       return;
     }
 
@@ -574,7 +743,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const result = await session.send(PT.AMEND_POSITION_SLTP_REQ, payload);
       session.close();
       await auditLog(200);
-      res.status(200).json({ ok: true, message: 'Position SL/TP modified', result });
+      res.status(200).json({ ok: true, message: 'Position SL/TP modified', accountId, isDemo, result });
       return;
     }
 
@@ -604,7 +773,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const result = await session.send(PT.AMEND_ORDER_REQ, payload);
       session.close();
       await auditLog(200);
-      res.status(200).json({ ok: true, message: 'Pending order modified', result });
+      res.status(200).json({ ok: true, message: 'Pending order modified', accountId, isDemo, result });
       return;
     }
 
@@ -627,7 +796,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       session.close();
       await auditLog(200);
-      res.status(200).json({ ok: true, message: 'Pending order cancelled', result });
+      res.status(200).json({ ok: true, message: 'Pending order cancelled', accountId, isDemo, result });
       return;
     }
 

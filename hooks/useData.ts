@@ -1,13 +1,15 @@
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Trade, Note, DailyBias, UserProfile, EASession, CashTransaction } from '../types';
-import { dataService, mapTradeFromDB, mapCashTransactionFromDB } from '../services/dataService';
+import { dataService, mapTradeFromDB, mapCashTransactionFromDB, readTradePortfolioOverlay } from '../services/dataService';
 import { supabase } from '../lib/supabase';
 import { useToast } from '../components/ui/Toast';
 import { getSASTDateTime } from '../lib/timeUtils';
 
 import { useLocalStorage } from './useLocalStorage';
 import { repairCtraderTradeDirections } from '../lib/tradeDirectionRepair';
+import { hydrateUserKeysFromNative } from '../lib/persistentStore';
+import { readTradesCache, writeTradesCache, clearTradesCache } from '../lib/tradesCache';
 
 export const useData = (userId: string | null, userProfile: UserProfile | null) => {
   const [trades, setTrades] = useState<Trade[]>([]);
@@ -21,7 +23,16 @@ export const useData = (userId: string | null, userProfile: UserProfile | null) 
   const [isBridgeOnline, setIsBridgeOnline] = useState(false);
   const [offlineQueue, setOfflineQueue] = useLocalStorage<Trade[]>(`jfx_offline_trades_${userId}`, []);
   const [isSyncing, setIsSyncing] = useState(false);
+  const loadGenerationRef = useRef(0);
+  const hadUserRef = useRef<string | null>(null);
   const { addToast } = useToast();
+
+  // Native boot: copy durable Preferences copies (overlay, portfolios,
+  // offline queue) into the sync localStorage mirror BEFORE first fetch.
+  useEffect(() => {
+    void hydrateUserKeysFromNative(userId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const addToOfflineQueue = (trade: Trade) => {
     // Demo mode must never touch the real offline sync queue. Checked via
@@ -83,7 +94,21 @@ export const useData = (userId: string | null, userProfile: UserProfile | null) 
   }, [offlineQueue, userId]);
 
   const loadInitialData = async (currentUserId: string, currentUserProfile: UserProfile | null) => {
+    const loadGeneration = ++loadGenerationRef.current;
+    const isCurrentLoad = () => loadGeneration === loadGenerationRef.current;
     setIsDataLoading(true);
+    // Stale-while-revalidate: paint the last-good cache instantly so a slow
+    // handshake never flashes an empty journal (which used to trigger demo
+    // mode and look like a wipe). Server data replaces it below.
+    try {
+      const cached = await readTradesCache(currentUserId);
+      if (cached && cached.length > 0 && isCurrentLoad()) {
+        const { trades: repairedCached } = repairCtraderTradeDirections(cached);
+        setTrades(repairedCached);
+      }
+    } catch {
+      /* cache is best-effort */
+    }
     try {
       const [fetchedTrades, fetchedNotes, fetchedBias] = await Promise.all([
         dataService.getTrades(currentUserId),
@@ -102,22 +127,33 @@ export const useData = (userId: string | null, userProfile: UserProfile | null) 
       }
 
       const { trades: repairedTrades, changed: directionFixes } = repairCtraderTradeDirections(fetchedTrades);
+      if (!isCurrentLoad()) return;
       setTrades(repairedTrades);
+      // Durable last-good snapshot for the next cold start (offline-safe).
+      writeTradesCache(currentUserId, repairedTrades);
 
       if (directionFixes.length > 0) {
-        Promise.all(directionFixes.map(trade => dataService.updateTrade(trade)))
-          .then(() => {
-            addToast({
-              type: 'info',
-              title: 'Trade Directions Corrected',
-              message: `${directionFixes.length} cTrader trade(s) were synced with an inverted direction and have been fixed.`,
-              duration: 8000
-            });
-          })
-          .catch((error) => {
-            console.error("Failed to persist cTrader direction repairs:", error);
+        // Background repair in small chunks — never blocks paint, never
+        // floods Supabase with N concurrent full updateTrade round-trips.
+        void (async () => {
+          const CHUNK = 10;
+          let fixed = 0;
+          for (let i = 0; i < directionFixes.length; i += CHUNK) {
+            if (!isCurrentLoad()) return;
+            const slice = directionFixes.slice(i, i + CHUNK);
+            const results = await Promise.allSettled(slice.map(trade => dataService.updateTrade(trade)));
+            fixed += results.filter(r => r.status === 'fulfilled').length;
+          }
+          if (!isCurrentLoad() || fixed === 0) return;
+          addToast({
+            type: 'info',
+            title: 'Trade Directions Corrected',
+            message: `${fixed} cTrader trade(s) were synced with an inverted direction and have been fixed.`,
+            duration: 8000
           });
+        })();
       }
+      if (!isCurrentLoad()) return;
       setNotes(fetchedNotes);
       setDailyBias(fetchedBias);
       if (fetchedCashTransactions !== null) {
@@ -126,12 +162,12 @@ export const useData = (userId: string | null, userProfile: UserProfile | null) 
       
       if (currentUserProfile && currentUserProfile.eaConnected && currentUserProfile.syncKey) {
         const session = await dataService.getEASession(currentUserProfile.syncKey);
-        if (session) {
+        if (session && isCurrentLoad()) {
           setEASession(session);
         }
       }
 
-      if (fetchedTrades.length > 0) {
+      if (fetchedTrades.length > 0 && isCurrentLoad()) {
         const lastTradeDate = new Date(fetchedTrades[0].date); // First is newest
         const now = new Date();
         const diffTime = Math.abs(now.getTime() - lastTradeDate.getTime());
@@ -139,6 +175,7 @@ export const useData = (userId: string | null, userProfile: UserProfile | null) 
 
         if (diffDays > 3) {
           setTimeout(() => {
+            if (!isCurrentLoad()) return;
             addToast({
               type: 'info',
               title: 'Time to Journal?',
@@ -151,15 +188,38 @@ export const useData = (userId: string | null, userProfile: UserProfile | null) 
     } catch (error) {
       console.error("Error loading user data:", error);
     } finally {
-      setIsDataLoading(false);
+      if (isCurrentLoad()) setIsDataLoading(false);
     }
   };
 
   useEffect(() => {
     if (userId) {
-      loadInitialData(userId, userProfile);
+      hadUserRef.current = userId;
+      void loadInitialData(userId, userProfile);
+      return;
+    }
+    // Only clear on a REAL sign-out transition (had a user, now none).
+    // The initial null during auth bootstrap — or a transient flicker —
+    // must NEVER blank the journal; the cache-first paint above covers it.
+    if (hadUserRef.current !== null) {
+      const prevUser = hadUserRef.current;
+      hadUserRef.current = null;
+      clearTradesCache(prevUser);
+      loadGenerationRef.current += 1;
+      setTrades([]);
+      setNotes([]);
+      setDailyBias([]);
+      setCashTransactions([]);
+      setEditingTrade(null);
+      setIsDataLoading(false);
     }
   }, [userId, userProfile]);
+
+  // Keep the offline last-good snapshot fresh as realtime echoes land.
+  // writeTradesCache is internally throttled (5s) so this is cheap.
+  useEffect(() => {
+    if (userId && trades.length > 0) writeTradesCache(userId, trades);
+  }, [trades, userId]);
 
   useEffect(() => {
     if (!userId) return;
@@ -211,11 +271,30 @@ export const useData = (userId: string | null, userProfile: UserProfile | null) 
     const tradesChannel = supabase
       .channel(`trades_sync_${userId}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'trades', filter: `user_id=eq.${userId}` }, (payload) => {
+        // Reattach the portfolio overlay for rows written before the
+        // portfolio_id migration (server value null) so live echoes never
+        // strip the assignment and hide the row from its portfolio.
+        const withPid = (t: Trade): Trade => {
+          if ((t as Trade).portfolio_id) return t;
+          try {
+            const pid = readTradePortfolioOverlay(userId)[t.id];
+            if (pid) (t as Trade).portfolio_id = pid;
+          } catch {
+            /* non-fatal */
+          }
+          return t;
+        };
         if (payload.eventType === 'INSERT') {
           if (payload.new.deleted_at) return;
-          const newTrade = mapTradeFromDB(payload.new as any);
+          const newTrade = withPid(mapTradeFromDB(payload.new as any));
           setTrades(prev => {
-            if (prev.some(t => t.id === newTrade.id)) return prev;
+            const existing = prev.find(t => t.id === newTrade.id);
+            if (existing) {
+              if (existing.portfolio_id && !newTrade.portfolio_id) {
+                return prev.map(t => (t.id === newTrade.id ? { ...newTrade, portfolio_id: existing.portfolio_id } : t));
+              }
+              return prev;
+            }
             return [newTrade, ...prev];
           });
         }
@@ -223,7 +302,12 @@ export const useData = (userId: string | null, userProfile: UserProfile | null) 
           if (payload.new.deleted_at) {
             setTrades(prev => prev.filter(t => t.id !== payload.new.id));
           } else {
-            setTrades(prev => prev.map(t => t.id === payload.new.id ? mapTradeFromDB(payload.new as any) : t));
+            setTrades(prev => prev.map(t => {
+              if (t.id !== payload.new.id) return t;
+              const mapped = mapTradeFromDB(payload.new as any);
+              const resolved = withPid(mapped);
+              return { ...resolved, portfolio_id: resolved.portfolio_id || t.portfolio_id };
+            }));
           }
         }
         else if (payload.eventType === 'DELETE') {
@@ -243,7 +327,8 @@ export const useData = (userId: string | null, userProfile: UserProfile | null) 
           isList: dbNote.is_list,
           listItems: dbNote.list_items,
           tableData: dbNote.table_data,
-          date: dbNote.date || dbNote.created_at
+          date: dbNote.date || dbNote.created_at,
+          updatedAt: dbNote.updated_at,
         });
 
         if (payload.eventType === 'INSERT') {
@@ -346,11 +431,16 @@ const biasChannel = supabase
           if (accData && accData.account && isActive) {
             // Persist the last known balance so it survives disconnects —
             // timestamped so stale snapshots expire (see bridgeBalance.ts).
+            // Only write when the balance actually moved: every write
+            // re-renders App and rebuilds the analytics snapshot.
             if (typeof accData.account.balance === 'number') {
-              setLastKnownBridgeBalance({
-                v: 1,
-                balance: accData.account.balance,
-                capturedAt: new Date().toISOString(),
+              setLastKnownBridgeBalance(prev => {
+                if (prev && prev.balance === accData.account.balance) return prev;
+                return {
+                  v: 1,
+                  balance: accData.account.balance,
+                  capturedAt: new Date().toISOString(),
+                };
               });
             }
             setEASession(prev => {
@@ -359,16 +449,18 @@ const biasChannel = supabase
                 openPositions: [],
                 trades: []
               };
+              const prevAccount = currentData.account || {};
+              const nextAccount = { ...prevAccount, ...accData.account };
+              // Stable identity when nothing meaningful changed — otherwise
+              // every 3s poll rebuilds analytics + psychology memos.
+              if (JSON.stringify(prevAccount) === JSON.stringify(nextAccount)) return prev;
               return {
                 id: prev?.id || 'local-session',
                 sync_key: userProfile.syncKey || '',
                 last_updated: new Date().toISOString(),
                 data: {
                   ...currentData,
-                  account: {
-                    ...(currentData.account || {}),
-                    ...accData.account
-                  }
+                  account: nextAccount
                 }
               };
             });
@@ -379,7 +471,9 @@ const biasChannel = supabase
       }
     };
 
-    const interval = setInterval(pollLocalBridge, 3000);
+    // 5s cadence (was 3s): the stable-identity guard above already prevents
+    // no-op re-renders, this just reduces network churn on top.
+    const interval = setInterval(pollLocalBridge, 5000);
     pollLocalBridge();
 
     return () => {

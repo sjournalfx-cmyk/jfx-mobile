@@ -1,9 +1,9 @@
 import React, { useState, useCallback, useRef, useEffect } from 'react';
 import {
     MousePointer2, Slash, ArrowRight,
-    Minus, Square, Layers, Trash2, GripVertical, Magnet,
-    Lock, Unlock, TrendingUp, TrendingDown, Undo, Redo, MoreHorizontal,
-    ChevronLeft, ChevronUp, Percent, Pin, Type, Ruler
+    Minus, Square, Trash2, GripVertical, Magnet, RotateCcw,
+    Lock, Unlock, TrendingUp, TrendingDown, Undo, Redo,
+    ChevronLeft, ChevronUp, Percent, Type, Ruler
 } from 'lucide-react';
 import { ToolType } from './types';
 
@@ -20,13 +20,6 @@ const VerticalLineToolIcon = ({ size = 16, strokeWidth = 1.8 }: { size?: number;
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <path d="M12 3v18" />
         <path d="M8 4h8M8 20h8" />
-    </svg>
-);
-
-const ChannelToolIcon = ({ size = 16, strokeWidth = 1.8 }: { size?: number; strokeWidth?: number }) => (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <path d="M4 17 17 4" />
-        <path d="M7 20 20 7" />
     </svg>
 );
 
@@ -58,6 +51,7 @@ interface DrawingToolbarV2Props {
     selectedDrawingId?: string | null;
     selectedIds?: string[];
     onDeleteSelected?: () => void;
+    drawingsCount?: number;
     stickyMode?: boolean;
     toggleStickyMode?: () => void;
 }
@@ -82,23 +76,12 @@ const TOOLS: { id: ToolType; icon: any; title: string }[] = [
     { id: 'horizontal', icon: Minus, title: 'Horizontal Line (H)' },
     { id: 'vertical', icon: VerticalLineToolIcon, title: 'Vertical Line (N)' },
     { id: 'rect', icon: Square, title: 'Rectangle (B)' },
-    { id: 'channel', icon: ChannelToolIcon, title: 'Parallel Channel (C)' },
     { id: 'long', icon: TrendingUp, title: 'Long Position (L)' },
     { id: 'short', icon: TrendingDown, title: 'Short Position (S)' },
     { id: 'fib', icon: Percent, title: 'Fib Retracement (F)' },
     { id: 'text', icon: Type, title: 'Text (W)' },
     { id: 'measure', icon: Ruler, title: 'Measure (U)' },
 ];
-
-const RECENT_KEY = 'jfx_recent_tools';
-const readRecentTools = (): ToolType[] => {
-    try {
-        const raw = localStorage.getItem(RECENT_KEY);
-        const arr: unknown = raw ? JSON.parse(raw) : [];
-        if (!Array.isArray(arr)) return [];
-        return arr.filter((t): t is ToolType => typeof t === 'string');
-    } catch { return []; }
-};
 
 const ToolButton = React.memo(({
     active, title, onClick, onDoubleClick, onLongPress, pinned, dark, children, vertical,
@@ -161,7 +144,7 @@ ToolButton.displayName = 'ToolButtonV2';
  * Same tool icons, same callbacks — only the integration changed:
  *  - `style` / `onPositionChange` (free-floating position) are ignored.
  *  - `orientation` now means dock side: 'vertical' = left rail,
- *    'horizontal' = top bar. Toggled with the Layers button, persisted by
+  *    'horizontal' = top bar. Toggled with the dock-side button, persisted by
  *    the parent exactly like before.
  */
 export const DrawingToolbarV2 = React.memo<DrawingToolbarV2Props>(({
@@ -187,17 +170,36 @@ export const DrawingToolbarV2 = React.memo<DrawingToolbarV2Props>(({
     setStrokeStyle,
     selectedIds,
     onDeleteSelected,
+    drawingsCount = 0,
     stickyMode,
     toggleStickyMode,
 }) => {
     const dark = !!isDarkMode;
     const vertical = orientation === 'vertical';
+    // Kept for compat (selection delete now lives in the popup flyout).
+    void selectedIds; void onDeleteSelected;
     // Single menu state (not 4 booleans) — one re-render per open/close.
-    const [openMenu, setOpenMenu] = useState<null | 'color' | 'width' | 'style' | 'more'>(null);
     const [collapsed, setCollapsed] = useState(false);
+    // Minimal two-tap confirm for delete-all (rail trash): 1st tap arms,
+    // 2nd tap clears. Auto-disarms after 3s. No modal, no window.confirm.
+    const [confirmClearAll, setConfirmClearAll] = useState(false);
+    const confirmTimer = useRef<number | null>(null);
+    useEffect(() => () => { if (confirmTimer.current !== null) window.clearTimeout(confirmTimer.current); }, []);
+    useEffect(() => { if (!drawingsCount) setConfirmClearAll(false); }, [drawingsCount]);
+    const handleClearAllClick = useCallback(() => {
+        if (!drawingsCount) return;
+        if (!confirmClearAll) {
+            setConfirmClearAll(true);
+            if (confirmTimer.current !== null) window.clearTimeout(confirmTimer.current);
+            confirmTimer.current = window.setTimeout(() => setConfirmClearAll(false), 3000);
+            return;
+        }
+        if (confirmTimer.current !== null) { window.clearTimeout(confirmTimer.current); confirmTimer.current = null; }
+        setConfirmClearAll(false);
+        clearDrawings();
+    }, [drawingsCount, confirmClearAll, clearDrawings]);
     const isCoarse = useRef(typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches).current;
     // Recently-used tools (TV one-tap re-arm) + first-run sticky hint.
-    const [recentTools, setRecentTools] = useState<ToolType[]>(() => readRecentTools());
     const [showStickyHint, setShowStickyHint] = useState(false);
     // Short landscape heights: start collapsed so the rail never covers the chart.
     useEffect(() => {
@@ -273,18 +275,9 @@ export const DrawingToolbarV2 = React.memo<DrawingToolbarV2Props>(({
         window.addEventListener('pointerup', onUp);
         window.addEventListener('pointercancel', onUp);
     }, []);
-    const toggleMenu = useCallback((m: NonNullable<typeof openMenu>) => {
-        setOpenMenu(prev => (prev === m ? null : m));
-    }, []);
-
     const handleToolSelect = useCallback((toolId: ToolType) => {
         setActiveTool(toolId);
         if (toolId !== 'cursor') {
-            setRecentTools(prev => {
-                const next = [toolId, ...prev.filter(t => t !== toolId)].slice(0, 4);
-                try { localStorage.setItem(RECENT_KEY, JSON.stringify(next)); } catch { /* no-op */ }
-                return next;
-            });
             // First-run hint: how to keep drawing + sticky gesture (mobile).
             try {
                 if (!localStorage.getItem('jfx_tool_hint_seen')) {
@@ -296,8 +289,6 @@ export const DrawingToolbarV2 = React.memo<DrawingToolbarV2Props>(({
         }
     }, [setActiveTool]);
 
-    const closeMenu = useCallback(() => setOpenMenu(null), []);
-
     const barTheme = 'bg-transparent border-transparent text-zinc-200';
     const divider = dark ? 'bg-white/10' : 'bg-slate-200';
     const subtleBtn = dark
@@ -308,11 +299,8 @@ export const DrawingToolbarV2 = React.memo<DrawingToolbarV2Props>(({
         : 'bg-white border-slate-200 shadow-slate-300/40';
     // Popovers open away from the canvas: right of the rail, below the top bar.
     const popPos = vertical ? 'left-full ml-2 top-0' : 'top-full mt-2 left-0';
-    const morePos = vertical ? 'left-full ml-2 bottom-0 top-auto' : 'top-full mt-2 right-0 left-auto';
 
     const CollapseIcon = vertical ? ChevronLeft : ChevronUp;
-
-    const styleLabel = currentStrokeStyle === 'solid' ? 'Line' : currentStrokeStyle === 'dashed' ? 'Dashed' : 'Dotted';
 
     // Collapsed: slim strip with active-tool icon + expand. Keeps chart
     // chrome minimal on small screens without unmounting state.
@@ -372,7 +360,7 @@ export const DrawingToolbarV2 = React.memo<DrawingToolbarV2Props>(({
                 aria-label={vertical ? 'Dock to top' : 'Dock to left'}
                 className="w-9 h-9 grid place-items-center rounded-lg touch-manipulation shrink-0 text-zinc-500 hover:bg-[#2962ff]/10 hover:text-[#2962ff]"
             >
-                <Layers size={15} />
+                <RotateCcw size={15} />
             </button>
 
             <div className={`${vertical ? 'w-6 h-px' : 'w-px h-6'} mx-0.5 shrink-0 ${divider}`} />
@@ -401,214 +389,6 @@ export const DrawingToolbarV2 = React.memo<DrawingToolbarV2Props>(({
             )}
 
             <div className={`${vertical ? 'w-6 h-px' : 'w-px h-6'} mx-0.5 shrink-0 ${divider}`} />
-
-            {/* Color */}
-            <div className="relative shrink-0">
-                <button
-                    onClick={() => toggleMenu('color')}
-                    title="Stroke color"
-                    aria-label="Stroke color"
-                    className={`h-9 px-2 rounded-lg flex items-center gap-1.5 touch-manipulation ${subtleBtn} ${openMenu === 'color' ? (dark ? 'bg-white/10 text-white' : 'bg-slate-100 text-slate-900') : ''}`}
-                >
-                    <span className={`w-4 h-4 rounded border ${dark ? 'border-white/20' : 'border-slate-300'}`} style={{ backgroundColor: currentColor }} />
-                </button>
-                {openMenu === 'color' && (
-                    <>
-                        <div className="fixed inset-0 z-40" onClick={closeMenu} />
-                        <div className={`absolute ${popPos} z-50 w-56 rounded-xl border shadow-lg p-2 ${popTheme}`}>
-                            <div className="grid grid-cols-10 gap-1">
-                                {TOOL_COLORS.map(color => (
-                                    <button
-                                        key={color}
-                                        onClick={() => { setCurrentColor?.(color); closeMenu(); }}
-                                        aria-label={`Color ${color}`}
-                                        className={`w-5 h-5 rounded ring-1 ring-inset ${currentColor === color ? 'ring-2 ring-[#2962ff] scale-110' : (dark ? 'ring-white/10' : 'ring-slate-300')}`}
-                                        style={{ backgroundColor: color }}
-                                    />
-                                ))}
-                            </div>
-                            <div className={`h-px my-2 ${divider}`} />
-                            <div className="grid grid-cols-10 gap-1">
-                                {EXTRA_COLORS.map(color => (
-                                    <button
-                                        key={color}
-                                        onClick={() => { setCurrentColor?.(color); closeMenu(); }}
-                                        aria-label={`Color ${color}`}
-                                        className={`w-5 h-5 rounded ring-1 ring-inset hover:scale-110 ${currentColor === color ? 'ring-2 ring-[#2962ff]' : (dark ? 'ring-white/10' : 'ring-slate-300')}`}
-                                        style={{ backgroundColor: color }}
-                                    />
-                                ))}
-                            </div>
-                        </div>
-                    </>
-                )}
-            </div>
-
-            {/* Width */}
-            <div className="relative shrink-0">
-                <button
-                    onClick={() => toggleMenu('width')}
-                    title="Stroke width"
-                    aria-label="Stroke width"
-                    className={`h-9 px-2 rounded-lg flex items-center gap-1.5 text-[11px] font-semibold touch-manipulation ${subtleBtn} ${openMenu === 'width' ? (dark ? 'bg-white/10 text-white' : 'bg-slate-100 text-slate-900') : ''}`}
-                >
-                    <Minus size={14} className="opacity-60" />
-                    <span>{currentStrokeWidth}px</span>
-                </button>
-                {openMenu === 'width' && (
-                    <>
-                        <div className="fixed inset-0 z-40" onClick={closeMenu} />
-                        <div className={`absolute ${popPos} z-50 w-28 rounded-xl border shadow-lg p-1 ${popTheme}`}>
-                            {[1, 2, 3, 4].map(width => (
-                                <button
-                                    key={width}
-                                    onClick={() => { setStrokeWidth?.(width); closeMenu(); }}
-                                    className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs ${currentStrokeWidth === width ? 'bg-[#2962ff] text-white' : (dark ? 'text-zinc-300 hover:bg-white/10' : 'text-slate-600 hover:bg-slate-100')}`}
-                                >
-                                    <span>{width}px</span>
-                                    <Minus size={14} strokeWidth={Math.max(1, width)} />
-                                </button>
-                            ))}
-                        </div>
-                    </>
-                )}
-            </div>
-
-            {/* Style */}
-            <div className="relative shrink-0">
-                <button
-                    onClick={() => toggleMenu('style')}
-                    title="Stroke style"
-                    aria-label="Stroke style"
-                    className={`h-9 px-2 rounded-lg items-center gap-2 text-[11px] font-semibold touch-manipulation ${vertical ? 'hidden' : 'flex'} ${subtleBtn} ${openMenu === 'style' ? (dark ? 'bg-white/10 text-white' : 'bg-slate-100 text-slate-900') : ''}`}
-                >
-                    <span className="flex flex-col gap-0.5 w-5">
-                        <span className={`h-px w-full ${currentStrokeStyle === 'dotted' ? 'border-b border-dotted' : currentStrokeStyle === 'dashed' ? 'border-b border-dashed' : 'bg-current'}`} />
-                        <span className={`h-px w-full ${currentStrokeStyle === 'dotted' ? 'border-b border-dotted' : currentStrokeStyle === 'dashed' ? 'border-b border-dashed' : 'bg-current'}`} />
-                    </span>
-                    <span>{styleLabel}</span>
-                </button>
-                {/* In the left rail the style button is an icon to save space */}
-                <button
-                    onClick={() => toggleMenu('style')}
-                    title={`Stroke style: ${styleLabel}`}
-                    aria-label="Stroke style"
-                    className={`h-9 w-9 rounded-lg items-center justify-center touch-manipulation ${vertical ? 'grid' : 'hidden'} ${subtleBtn}`}
-                >
-                    <span className="flex flex-col gap-0.5 w-5">
-                        <span className={`h-0 w-full ${currentStrokeStyle === 'dotted' ? 'border-b-2 border-dotted' : currentStrokeStyle === 'dashed' ? 'border-b-2 border-dashed' : 'border-b-2 border-current'}`} />
-                    </span>
-                </button>
-                {openMenu === 'style' && (
-                    <>
-                        <div className="fixed inset-0 z-40" onClick={closeMenu} />
-                        <div className={`absolute ${popPos} z-50 w-40 rounded-xl border shadow-lg p-1 ${popTheme}`}>
-                            {([
-                                { key: 'solid', label: 'Line' },
-                                { key: 'dashed', label: 'Dashed line' },
-                                { key: 'dotted', label: 'Dotted line' },
-                            ] as const).map(option => (
-                                <button
-                                    key={option.key}
-                                    onClick={() => { setStrokeStyle?.(option.key); closeMenu(); }}
-                                    className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-xs ${currentStrokeStyle === option.key ? 'bg-[#2962ff] text-white' : (dark ? 'text-zinc-300 hover:bg-white/10' : 'text-slate-600 hover:bg-slate-100')}`}
-                                >
-                                    <span className="w-8 flex items-center">
-                                        <span className={`w-8 ${option.key === 'dotted' ? 'border-b-2 border-dotted' : option.key === 'dashed' ? 'border-b-2 border-dashed' : 'border-b-2 border-current'}`} />
-                                    </span>
-                                    <span>{option.label}</span>
-                                </button>
-                            ))}
-                        </div>
-                    </>
-                )}
-            </div>
-
-            {/* More: magnet / lock / undo / redo / delete */}
-            <div className="relative shrink-0">
-                <button
-                    onClick={() => toggleMenu('more')}
-                    title="More drawing options"
-                    aria-label="More drawing options"
-                    className={`w-10 h-10 grid place-items-center rounded-lg touch-manipulation ${subtleBtn} ${openMenu === 'more' ? (dark ? 'bg-white/10 text-white' : 'bg-slate-100 text-slate-900') : ''}`}
-                >
-                    <MoreHorizontal size={17} />
-                </button>
-                {openMenu === 'more' && (
-                    <>
-                        <div className="fixed inset-0 z-40" onClick={closeMenu} />
-                        <div className={`absolute ${morePos} z-50 w-56 rounded-xl border shadow-lg p-2 ${popTheme}`}>
-                            {/* Recently-used tools (TV one-tap re-arm) */}
-                            {recentTools.length > 0 && (
-                                <>
-                                    <div className="px-2 pt-1 pb-1.5 text-[10px] font-black uppercase tracking-widest opacity-50">Recent</div>
-                                    <div className="flex gap-1 mb-1.5 px-0.5">
-                                        {recentTools.map(rt => {
-                                            const found = TOOLS.find(t => t.id === rt);
-                                            if (!found) return null;
-                                            const RIcon = found.icon as any;
-                                            return (
-                                                <button
-                                                    key={rt}
-                                                    onClick={() => { handleToolSelect(rt); closeMenu(); }}
-                                                    title={found.title}
-                                                    aria-label={found.title}
-                                                    className={`w-10 h-10 grid place-items-center rounded-lg touch-manipulation shrink-0 ${activeTool === rt ? 'bg-[#2962ff] text-white' : (dark ? 'bg-white/[0.06] text-zinc-300 hover:bg-white/10' : 'bg-slate-100 text-slate-600 hover:bg-slate-200')}`}
-                                                >
-                                                    <RIcon size={16} strokeWidth={1.8} />
-                                                </button>
-                                            );
-                                        })}
-                                    </div>
-                                    <div className={`h-px my-1 ${divider}`} />
-                                </>
-                            )}
-                            <div className="grid grid-cols-2 gap-1 mb-1">
-                                <button
-                                    onClick={() => { onUndo?.(); closeMenu(); }}
-                                    disabled={!canUndo}
-                                    className={`flex items-center gap-2 px-3 py-2 rounded-lg text-xs ${canUndo ? (dark ? 'hover:bg-white/10 text-zinc-200' : 'hover:bg-slate-100 text-slate-700') : 'opacity-30 cursor-not-allowed'}`}
-                                >
-                                    <Undo size={14} /> Undo
-                                </button>
-                                <button
-                                    onClick={() => { onRedo?.(); closeMenu(); }}
-                                    disabled={!canRedo}
-                                    className={`flex items-center gap-2 px-3 py-2 rounded-lg text-xs ${canRedo ? (dark ? 'hover:bg-white/10 text-zinc-200' : 'hover:bg-slate-100 text-slate-700') : 'opacity-30 cursor-not-allowed'}`}
-                                >
-                                    <Redo size={14} /> Redo
-                                </button>
-                            </div>
-                            <div className="grid grid-cols-2 gap-1">
-                                <button
-                                    onClick={toggleMagnetMode}
-                                    className={`flex items-center gap-2 px-3 py-2 rounded-lg text-xs ${magnetMode ? 'bg-[#2962ff] text-white' : (dark ? 'hover:bg-white/10 text-zinc-200' : 'hover:bg-slate-100 text-slate-700')}`}
-                                >
-                                    <Magnet size={14} /> Magnet
-                                </button>
-                                <button
-                                    onClick={toggleLocked}
-                                    className={`flex items-center gap-2 px-3 py-2 rounded-lg text-xs ${isLocked ? 'bg-[#2962ff] text-white' : (dark ? 'hover:bg-white/10 text-zinc-200' : 'hover:bg-slate-100 text-slate-700')}`}
-                                >
-                                    {isLocked ? <Lock size={14} /> : <Unlock size={14} />} {isLocked ? 'Unlock' : 'Lock'}
-                                </button>
-                                <button
-                                    onClick={() => { toggleStickyMode?.(); }}
-                                    className={`col-span-2 flex items-center gap-2 px-3 py-2 rounded-lg text-xs ${stickyMode ? 'bg-[#2962ff] text-white' : (dark ? 'hover:bg-white/10 text-zinc-200' : 'hover:bg-slate-100 text-slate-700')}`}
-                                >
-                                    <Pin size={14} /> {stickyMode ? 'Sticky tools: on' : 'Sticky tools: off'}
-                                </button>
-                                <button
-                                    onClick={() => { clearDrawings(); closeMenu(); }}
-                                    className="col-span-2 flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-rose-500 hover:bg-rose-500/10"
-                                >
-                                    <Trash2 size={14} /> Delete drawings
-                                </button>
-                            </div>
-                        </div>
-                    </>
-                )}
-            </div>
 
             {/* Quick undo/redo on touch (no keyboard = no Ctrl+Z otherwise) */}
             {isCoarse && (
@@ -654,14 +434,16 @@ export const DrawingToolbarV2 = React.memo<DrawingToolbarV2Props>(({
             >
                 {isLocked ? <Lock size={16} /> : <Unlock size={16} />}
             </button>
-            {/* Delete selected drawing(s) — enabled when canvas selection exists */}
+            {/* Delete ALL drawings — minimal two-tap confirm (1st tap arms, 2nd clears) */}
             <button
-                onClick={() => onDeleteSelected?.()}
-                disabled={!(selectedIds && selectedIds.length)}
-                title={selectedIds && selectedIds.length > 1 ? `Delete ${selectedIds.length} selected drawings (Del)` : 'Delete selected drawing (Del)'}
-                aria-label="Delete selected drawing"
-                className={`w-10 h-10 grid place-items-center rounded-lg touch-manipulation shrink-0 ${selectedIds && selectedIds.length ? 'text-rose-500 hover:bg-rose-500/10' : 'opacity-30 cursor-not-allowed ' + subtleBtn}`} >
+                onClick={handleClearAllClick}
+                onBlur={() => setConfirmClearAll(false)}
+                disabled={!drawingsCount}
+                title={confirmClearAll ? `Tap again to delete all ${drawingsCount} drawings` : 'Delete all drawings'}
+                aria-label={confirmClearAll ? 'Confirm delete all drawings' : 'Delete all drawings'}
+                className={`min-w-10 h-10 px-2 flex items-center justify-center gap-1 rounded-lg touch-manipulation shrink-0 ${!drawingsCount ? 'opacity-30 cursor-not-allowed ' + subtleBtn : confirmClearAll ? 'bg-rose-500 text-white hover:bg-rose-600' : 'text-rose-500 hover:bg-rose-500/10'}`} >
                 <Trash2 size={16} />
+                {confirmClearAll && <span className="text-[11px] font-bold leading-none">Sure?</span>}
             </button>
 
             <button

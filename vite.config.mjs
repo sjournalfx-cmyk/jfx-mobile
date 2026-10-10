@@ -639,24 +639,24 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
             },
           });
 
-          const timeframes = (readCtraderEnv('HARVEST_TIMEFRAMES') || 'M15,H1,H4,D1').split(',').map(t => t.trim().toUpperCase()).filter(Boolean);
+          const timeframes = (readCtraderEnv('HARVEST_TIMEFRAMES') || 'M1,M5,M15,M30,H1,H4,D1').split(',').map(t => t.trim().toUpperCase()).filter(Boolean);
           const batchSize = Math.max(1, Number(readCtraderEnv('HARVEST_BATCH_SIZE') || 5));
-          const MAX_BARS = 2000;
+          const MAX_BARS = 10000;
+          // Overfetch: cTrader sometimes returns one fewer bar than requested;
+          // capToNewest below discards the surplus. Mirrors api/candles/harvest.ts.
+          const FETCH_COUNT = MAX_BARS + 100;
+
+          // Always ensure every symbol×timeframe pair exists (cheap no-op when
+          // complete) so newly added timeframes seed without a full drain.
+          const seedTargets = await listSymbols(session);
+          const seedRows = seedTargets.flatMap(t => timeframes.map(tf => ({ symbol: t.symbolName, symbol_id: t.symbolId, digits: t.digits, timeframe: tf })));
+          if (seedRows.length > 0) {
+            await supabase.from('harvest_queue').upsert(seedRows, { onConflict: 'symbol_id,timeframe', ignoreDuplicates: true });
+          }
 
           let { data: queue } = await supabase.from('harvest_queue')
             .select('id, symbol, symbol_id, digits, timeframe')
             .eq('status', 'pending').order('id', { ascending: true }).limit(batchSize);
-
-          if (!queue || queue.length === 0) {
-            const targets = await listSymbols(session);
-            const rows = targets.flatMap(t => timeframes.map(tf => ({ symbol: t.symbolName, symbol_id: t.symbolId, digits: t.digits, timeframe: tf })));
-            if (rows.length > 0) {
-              await supabase.from('harvest_queue').upsert(rows, { onConflict: 'symbol_id,timeframe', ignoreDuplicates: true });
-            }
-            ({ data: queue } = await supabase.from('harvest_queue')
-              .select('id, symbol, symbol_id, digits, timeframe')
-              .eq('status', 'pending').order('id', { ascending: true }).limit(batchSize));
-          }
 
           if (!queue || queue.length === 0) {
             closeSession(session);
@@ -669,7 +669,7 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
           for (const job of queue) {
             try {
               const target = { symbolName: job.symbol, symbolId: job.symbol_id, digits: job.digits };
-              const incoming = await fetchTrendbarsServer(session, target, job.timeframe, { count: MAX_BARS });
+              const incoming = await fetchTrendbarsServer(session, target, job.timeframe, { count: FETCH_COUNT });
               const { data: existingRow } = await supabase.from('candle_series')
                 .select('bars').eq('symbol', job.symbol).eq('timeframe', job.timeframe).maybeSingle();
               const merged = capToNewest(mergeBars(Array.isArray(existingRow?.bars) ? existingRow.bars : null, incoming), MAX_BARS);
@@ -1054,6 +1054,8 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
       // -----------------------------------------------------------------------
       // /api/ctrader/trade — local dev mirror of api/ctrader/trade.ts (API-key auth + live execution)
       // -----------------------------------------------------------------------
+      // Dev-only order idempotency store (prod uses Supabase api_order_idempotency).
+      const idemDevStore = new Map();
       server.middlewares.use('/api/ctrader/trade', async (req, res) => {
         res.setHeader('Content-Type', 'application/json');
         res.setHeader('Access-Control-Allow-Origin', '*');
@@ -1115,7 +1117,7 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
         const authHeader = (req.headers['authorization'] || req.headers['x-api-key'] || req.headers['x-access-token'] || '');
         const rawKey = String(authHeader).replace(/^Bearer\s+/i, '').trim();
         const action = String(body.action || (req.method === 'GET' ? 'get_positions' : 'open')).toLowerCase();
-        const isReadAction = action === 'get_positions' || action === 'positions' || req.method === 'GET';
+        const isReadAction = action === 'get_positions' || action === 'positions' || action === 'get_accounts' || action === 'accounts' || action === 'get_portfolios' || action === 'portfolios' || req.method === 'GET';
 
         const clientId = readCtraderEnv('VITE_CTRADER_CLIENT_ID');
         const clientSecret = readCtraderEnv('VITE_CTRADER_CLIENT_SECRET');
@@ -1135,12 +1137,14 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
           const keyHash = hashTokenDev(rawKey);
           let apiKey = null;
           try {
-            const qr = await fetch(`${supabaseUrl}/rest/v1/api_keys?key_hash=eq.${keyHash}&select=id,user_id,scopes,expires_at`, { headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` } });
+            let qr = await fetch(`${supabaseUrl}/rest/v1/api_keys?key_hash=eq.${keyHash}&select=id,user_id,scopes,expires_at,status,revoked_at`, { headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` } });
+            if (!qr.ok) qr = await fetch(`${supabaseUrl}/rest/v1/api_keys?key_hash=eq.${keyHash}&select=id,user_id,scopes,expires_at`, { headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` } });
             const rows = await qr.json().catch(() => []);
             apiKey = Array.isArray(rows) ? rows[0] : null;
           } catch {}
           if (!apiKey) { res.statusCode = 401; res.end(JSON.stringify({ error: 'invalid_api_key' })); return; }
           if (apiKey.expires_at && new Date(apiKey.expires_at).getTime() <= Date.now()) { res.statusCode = 401; res.end(JSON.stringify({ error: 'expired_api_key' })); return; }
+          if ((apiKey.status && apiKey.status !== 'active') || apiKey.revoked_at) { res.statusCode = 401; res.end(JSON.stringify({ error: 'revoked_api_key' })); return; }
           const scopes = apiKey.scopes || [];
           const requiredScope = isReadAction ? 'trades:read' : 'trades:write';
           if (!scopes.includes(requiredScope) && !scopes.includes('trades:write')) {
@@ -1228,6 +1232,68 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
             } catch {}
           }
           session = await openCtraderSessionDev(host, clientId, clientSecret, accountId, accessToken);
+          // Shared dev portfolio attribution (mirrors resolvePortfolioContext).
+          const devPortfolioCtx = { fields: null, warnings: [] };
+          if (authenticatedUserId && supabaseUrl && serviceKey) {
+            try {
+              const pr = await fetch(`${supabaseUrl}/rest/v1/portfolios?user_id=eq.${authenticatedUserId}&select=id,name,is_archived,accounts`, { headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` } });
+              if (pr.ok) {
+                const rows3 = await pr.json().catch(() => []);
+                const hits = (Array.isArray(rows3) ? rows3 : []).filter((r) => r?.is_archived !== true && ((r?.accounts) || []).some((x) => x?.provider === 'ctrader' && String(x?.externalAccountId) === String(accountId)));
+                if (hits.length > 0) {
+                  devPortfolioCtx.fields = { portfolioId: String(hits[0].id), portfolioName: typeof hits[0].name === 'string' ? hits[0].name : null, ...(hits.length > 1 ? { portfolioIds: hits.map((h) => String(h.id)) } : {}) };
+                  if (hits.length > 1) devPortfolioCtx.warnings.push('multiple_portfolios_linked');
+                } else { devPortfolioCtx.fields = { portfolioId: null, portfolioName: null }; devPortfolioCtx.warnings.push('account_not_linked_to_portfolio'); }
+              } else devPortfolioCtx.warnings.push('locks_unchecked');
+            } catch { devPortfolioCtx.warnings.push('locks_unchecked'); }
+          }
+          if (action === 'get_portfolios' || action === 'portfolios') {
+            if (!authenticatedUserId || !supabaseUrl || !serviceKey) { session.close(); res.statusCode = 400; res.end(JSON.stringify({ error: 'user_context_required', message: 'Portfolio listing needs a JFX API key or app session, not a raw broker token.' })); return; }
+            const sH = { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` };
+            let rows = [];
+            try {
+              let pr = await fetch(`${supabaseUrl}/rest/v1/portfolios?user_id=eq.${authenticatedUserId}&select=id,name,is_default,is_archived,created_at,accounts`, { headers: sH });
+              if (!pr.ok) pr = await fetch(`${supabaseUrl}/rest/v1/portfolios?user_id=eq.${authenticatedUserId}&select=id,accounts`, { headers: sH });
+              if (pr.ok) { const j = await pr.json().catch(() => []); if (Array.isArray(j)) rows = j; }
+            } catch {}
+            const matchAcct = (accs, id) => (accs || []).some((a) => a?.provider === 'ctrader' && String(a?.externalAccountId) === String(id));
+            const portfolios = [];
+            for (const r of rows) {
+              if (!r?.id || r?.is_archived === true) continue;
+              const linked = ((r?.accounts) || []).filter((a) => a?.provider === 'ctrader' && a?.externalAccountId != null).map((a) => String(a.externalAccountId));
+              let locks = null;
+              try {
+                const lr = await fetch(`${supabaseUrl}/rest/v1/portfolio_locks?user_id=eq.${authenticatedUserId}&portfolio_id=eq.${encodeURIComponent(String(r.id))}&select=locks&limit=1`, { headers: sH });
+                if (lr.ok) { const lj = await lr.json().catch(() => []); const raw = Array.isArray(lj) ? lj[0]?.locks : null; if (raw && typeof raw === 'object') locks = { pairWhitelist: { active: !!raw.pairWhitelist?.enabled, symbolIds: (raw.pairWhitelist?.symbolIds || []).map(Number).filter(Number.isFinite) }, maxTrades: { active: !!raw.maxTrades?.enabled, maxPerDay: Number.isFinite(Number(raw.maxTrades?.maxPerDay)) ? Number(raw.maxTrades.maxPerDay) : null }, lotGuard: { active: !!raw.lotGuard?.enabled, minLots: Number.isFinite(Number(raw.lotGuard?.minLots)) ? Number(raw.lotGuard.minLots) : null, maxLots: Number.isFinite(Number(raw.lotGuard?.maxLots)) ? Number(raw.lotGuard.maxLots) : null } }; }
+              } catch {}
+              portfolios.push({ id: String(r.id), name: typeof r.name === 'string' ? r.name : null, isDefault: r.is_default === true, isArchived: false, createdAt: typeof r.created_at === 'string' ? r.created_at : null, linkedCtraderAccountIds: linked, locks });
+            }
+            session.close(); res.statusCode = 200; res.end(JSON.stringify({ ok: true, portfolios })); return;
+          }
+          if (action === 'get_accounts' || action === 'accounts') {
+            const out = []; const errs = [];
+            for (const env of [{ d: true, h: 'demo.ctraderapi.com' }, { d: false, h: 'live.ctraderapi.com' }]) {
+              try {
+                const tmp = await openCtraderSessionDev(env.h, clientId, clientSecret, 0, accessToken);
+                const ar = await tmp.send(PT_DEV.GET_ACCOUNTS_BY_TOKEN_REQ, { accessToken }); tmp.close();
+                for (const a of (ar.ctidTraderAccount || [])) {
+                  const id = Number(a?.ctidTraderAccountId); if (!Number.isFinite(id) || id <= 0) continue;
+                  let pid = null; let pname = null;
+                  if (authenticatedUserId && supabaseUrl && serviceKey) {
+                    try {
+                      const pr = await fetch(`${supabaseUrl}/rest/v1/portfolios?user_id=eq.${authenticatedUserId}&select=id,name,accounts`, { headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` } });
+                      if (pr.ok) { const rows2 = await pr.json().catch(() => []); const hit = (Array.isArray(rows2) ? rows2 : []).find((r) => ((r?.accounts) || []).some((x) => x?.provider === 'ctrader' && String(x?.externalAccountId) === String(id))); if (hit?.id) { pid = String(hit.id); pname = typeof hit.name === 'string' ? hit.name : null; } }
+                    } catch {}
+                  }
+                  out.push({ ctidTraderAccountId: id, isDemo: env.d, isDefault: id === defaultAccountId && env.d === defaultIsDemo, portfolioId: pid, portfolioName: pname });
+                }
+              } catch (e) { errs.push(`${env.h}: ${e?.message || String(e)}`); }
+            }
+            out.sort((a, b) => ((b.isDefault ? 1 : 0) - (a.isDefault ? 1 : 0)) || ((b.isDemo ? 1 : 0) - (a.isDemo ? 1 : 0)) || (a.ctidTraderAccountId - b.ctidTraderAccountId));
+            session.close();
+            if (!out.length) { res.statusCode = errs.length ? 500 : 400; res.end(JSON.stringify({ error: errs.length ? 'Trading request failed' : 'No cTrader accounts found for this user', ...(errs.length ? { details: errs } : {}) })); return; }
+            res.statusCode = 200; res.end(JSON.stringify({ ok: true, defaultAccountId, defaultIsDemo, accounts: out, ...(errs.length ? { warnings: errs.map((h) => `host_unreachable:${h}`) } : {}) })); return;
+          }
           if (isReadAction) {
             const reconcile = await session.send(PT_DEV.RECONCILE_REQ, { ctidTraderAccountId: accountId });
             const rawPositions = reconcile.position || []; const rawOrders = reconcile.order || [];
@@ -1236,7 +1302,7 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
               return { positionId: Number(pos.positionId), symbol: td.symbolName || td.symbol || String(td.symbolId || ''), symbolId: Number(td.symbolId), volumeLots: Number(td.volume ?? 0) / 10000000, tradeSide: td.tradeSide === 1 ? 'buy' : 'sell', openPrice: Number(pos.price ?? td.openPrice ?? 0), currentPrice: Number(pos.currentPrice ?? 0), profit: Number(pos.profit ?? 0) / 100, stopLoss: pos.stopLoss ? Number(pos.stopLoss) : null, takeProfit: pos.takeProfit ? Number(pos.takeProfit) : null, openTimestamp: new Date(Number(td.openTimestamp ?? Date.now())).toISOString() };
             });
             const orders = rawOrders.map((ord) => ({ orderId: Number(ord.orderId), symbol: ord.symbolName || ord.symbol || String(ord.symbolId || ''), symbolId: Number(ord.symbolId), volumeLots: Number(ord.volume ?? 0) / 10000000, tradeSide: ord.tradeSide === 1 ? 'buy' : 'sell', orderType: ord.orderType === 1 ? 'market' : ord.orderType === 2 ? 'limit' : ord.orderType === 3 ? 'stop' : 'stop_limit', limitPrice: ord.limitPrice ? Number(ord.limitPrice) : null, stopPrice: ord.stopPrice ? Number(ord.stopPrice) : null, stopLoss: ord.stopLoss ? Number(ord.stopLoss) : null, takeProfit: ord.takeProfit ? Number(ord.takeProfit) : null }));
-            session.close(); res.statusCode = 200; res.end(JSON.stringify({ ok: true, accountId, isDemo, positions, orders })); return;
+            session.close(); res.statusCode = 200; res.end(JSON.stringify({ ok: true, accountId, isDemo, ...(devPortfolioCtx.fields ? devPortfolioCtx.fields : {}), ...(devPortfolioCtx.warnings.length ? { warnings: devPortfolioCtx.warnings } : {}), positions, orders })); return;
           }
           if (action === 'open' || action === 'new_order' || action === 'order' || action === 'buy' || action === 'sell') {
             if ((action === 'buy' || action === 'sell') && !body.side && !body.tradeSide) body.side = action;
@@ -1245,16 +1311,32 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
             if (!symbolId && rawSymbol) {
               const symbolsRes = await session.send(PT_DEV.SYMBOLS_LIST_REQ, { ctidTraderAccountId: accountId });
               const cleanName = String(rawSymbol).toUpperCase().replace(/[^A-Z0-9]/g, '');
-              const match = (symbolsRes.symbol || []).find((s) => String(s.symbolName || s.name || '').toUpperCase().replace(/[^A-Z0-9]/g, '') === cleanName || String(s.symbolName || s.name || '').toUpperCase().replace(/[^A-Z0-9]/g, '').includes(cleanName));
-              if (match?.symbolId) symbolId = Number(match.symbolId); else { session.close(); res.statusCode = 400; res.end(JSON.stringify({ error: `Symbol '${rawSymbol}' not found on account ${accountId}` })); return; }
+              const cleanDev = (s) => String(s.symbolName || s.name || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+              const match = (symbolsRes.symbol || []).find((s) => cleanDev(s) === cleanName) || (symbolsRes.symbol || []).find((s) => cleanDev(s).includes(cleanName));
+              if (match?.symbolId) symbolId = Number(match.symbolId); else { const sug = (symbolsRes.symbol || []).filter((s) => cleanDev(s).includes(cleanName)).slice(0, 5).map((s) => s.symbolName || s.name); session.close(); res.statusCode = 400; res.end(JSON.stringify({ error: `Symbol '${rawSymbol}' not found on account ${accountId}`, ...(sug.length ? { suggestions: sug } : {}) })); return; }
             }
             if (!symbolId) { session.close(); res.statusCode = 400; res.end(JSON.stringify({ error: 'Missing symbol or symbolId' })); return; }
             const rawSide = String(body.side || body.tradeSide || 'buy').toLowerCase(); const tradeSide = rawSide === 'sell' ? 2 : 1;
             const rawType = String(body.orderType || 'market').toLowerCase(); let orderType = 1; if (rawType === 'limit') orderType = 2; else if (rawType === 'stop') orderType = 3; else if (rawType === 'stop_limit') orderType = 4;
             const volumeLots = Number(body.volume || body.volumeLots || 0.01); const volumeCents = toVolumeCentsDev(volumeLots);
+            // Dev idempotency mirror (prod persists to api_order_idempotency): PAT opens require a key.
+            const idemKey = String(req.headers['idempotency-key'] || body.idempotencyKey || body.idempotency_key || '').trim().slice(0, 128);
+            const idemHash = `${accountId}|${symbolId}|${rawSide}|${orderType}|${volumeCents}|${Number(body.limitPrice) || ''}|${Number(body.stopPrice) || ''}|${Number(body.stopLoss) || ''}|${Number(body.takeProfit) || ''}`;
+            if (keyId) {
+              if (!idemKey) { session.close(); res.statusCode = 400; res.end(JSON.stringify({ error: 'idempotency_key_required', message: 'Send a unique Idempotency-Key header (or idempotencyKey body field) with every open order.' })); return; }
+              const prior = idemDevStore.get(`${authenticatedUserId}:${idemKey}`);
+              if (prior) {
+                session.close();
+                if (prior.hash === idemHash) { res.statusCode = 200; res.end(JSON.stringify({ ...prior.result, deduplicated: true })); return; }
+                res.statusCode = 409; res.end(JSON.stringify({ error: 'idempotency_conflict', message: 'This Idempotency-Key was already used for a different order.' })); return;
+              }
+            }
             const payload = { ctidTraderAccountId: accountId, symbolId, orderType, tradeSide, volume: volumeCents };
             if (body.limitPrice) payload.limitPrice = Number(body.limitPrice); if (body.stopPrice) payload.stopPrice = Number(body.stopPrice); if (body.stopLoss) payload.stopLoss = Number(body.stopLoss); if (body.takeProfit) payload.takeProfit = Number(body.takeProfit); if (body.comment) payload.comment = String(body.comment);
-            const result = await session.send(PT_DEV.NEW_ORDER_REQ, payload); session.close(); res.statusCode = 200; res.end(JSON.stringify({ ok: true, message: 'Order submitted', accountId, isDemo, result })); return;
+            const result = await session.send(PT_DEV.NEW_ORDER_REQ, payload); session.close();
+            const devBody = { ok: true, message: 'Order submitted', accountId, isDemo, ...(devPortfolioCtx.fields ? devPortfolioCtx.fields : {}), ...(devPortfolioCtx.warnings.length ? { warnings: devPortfolioCtx.warnings } : {}), result };
+            if (keyId && idemKey) idemDevStore.set(`${authenticatedUserId}:${idemKey}`, { hash: idemHash, result: devBody });
+            res.statusCode = 200; res.end(JSON.stringify(devBody)); return;
           }
           if (action === 'close' || action === 'close_position') {
             const positionId = Number(body.positionId); if (!positionId) { session.close(); res.statusCode = 400; res.end(JSON.stringify({ error: 'Missing positionId' })); return; }
@@ -1277,6 +1359,90 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
           }
           session.close(); res.statusCode = 400; res.end(JSON.stringify({ error: `Unknown action '${action}'` }));
         } catch (err) { if (session) try { session.close(); } catch {} res.statusCode = 500; res.end(JSON.stringify({ error: err?.message || 'Trading request failed' })); }
+      });
+
+      // -----------------------------------------------------------------------
+      // /api/ctrader/candles — local dev mirror of api/ctrader/candles.ts
+      // (live per-user trendbars; PAT with trades:read or raw cTrader token)
+      // -----------------------------------------------------------------------
+      server.middlewares.use('/api/ctrader/candles', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key, X-Access-Token');
+        if (req.method === 'OPTIONS') { res.statusCode = 204; res.end(); return; }
+        if (req.method !== 'GET') { res.statusCode = 405; res.end(JSON.stringify({ error: 'Method not allowed' })); return; }
+        const TOKEN_PATTERN_C = /^jfx_pat_[a-z0-9]{8}_[A-Za-z0-9]{32}$/;
+        const PT_C = { APPLICATION_AUTH_REQ: 2100, ACCOUNT_AUTH_REQ: 2102, SYMBOLS_LIST_REQ: 2114, GET_TRENDBARS_REQ: 2137, GET_ACCOUNTS_BY_TOKEN_REQ: 2149, ERROR_RES: 2142 };
+        const periodFor = (tf) => { const t = String(tf || 'H1').toUpperCase().trim(); const m = { M1: 1, M2: 2, M3: 3, M4: 4, M5: 5, M10: 6, M15: 7, M30: 8, H1: 9, H4: 10, D1: 11, W1: 12, MN1: 13 }; return m[t] || 9; };
+        const cleanSym = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        const openSession = (host, cid, csec, acct, tok, ms = 25000) => new Promise((resolve, reject) => {
+          let ws; try { ws = new (_require('ws'))(`wss://${host}:5036`); } catch (e) { return reject(e); }
+          const timer = setTimeout(() => { try { ws.close(); } catch {} reject(new Error(`Connection timeout to ${host}`)); }, ms);
+          let msgId = 0; const pending = new Map();
+          const send = (pt, p) => new Promise((res2, rej2) => { const id = `devc_${++msgId}_${Date.now()}`; pending.set(id, { resolve: res2, reject: rej2 }); ws.send(JSON.stringify({ clientMsgId: id, payloadType: pt, payload: p })); });
+          ws.on('message', (d) => { try { const m = JSON.parse(d.toString()); if (m.clientMsgId && pending.has(m.clientMsgId)) { const q = pending.get(m.clientMsgId); pending.delete(m.clientMsgId); if (m.payloadType === PT_C.ERROR_RES) q.reject(new Error(m.payload?.description || m.payload?.errorCode || 'cTrader Error')); else q.resolve(m.payload); } } catch {} });
+          ws.on('error', (e) => { clearTimeout(timer); reject(e); });
+          ws.on('open', async () => { try { await send(PT_C.APPLICATION_AUTH_REQ, { clientId: cid, clientSecret: csec }); if (acct && acct > 0) await send(PT_C.ACCOUNT_AUTH_REQ, { ctidTraderAccountId: acct, accessToken: tok }); clearTimeout(timer); resolve({ send, close: () => { try { ws.close(); } catch {} } }); } catch (e) { clearTimeout(timer); try { ws.close(); } catch {} reject(e); } });
+        });
+        let q = {};
+        try { const u = new URL(req.url || '', 'http://127.0.0.1'); for (const [k, v] of u.searchParams) q[k] = v; } catch {}
+        const cid = readCtraderEnv('VITE_CTRADER_CLIENT_ID'); const csec = readCtraderEnv('VITE_CTRADER_CLIENT_SECRET');
+        const sUrl = readCtraderEnv('SUPABASE_URL') || process.env.VITE_SUPABASE_URL || ''; const sKey = readCtraderEnv('SUPABASE_SERVICE_ROLE_KEY') || '';
+        if (!cid || !csec) { res.statusCode = 503; res.end(JSON.stringify({ error: 'cTrader credentials not configured on server' })); return; }
+        const hk = (req.headers['authorization'] || req.headers['x-api-key'] || req.headers['x-access-token'] || '');
+        const rawKey = String(hk).replace(/^Bearer\s+/i, '').trim();
+        let accessToken = ''; let defaultAccountId = null; let defaultIsDemo = true;
+        if (TOKEN_PATTERN_C.test(rawKey)) {
+          if (!sUrl || !sKey) { res.statusCode = 503; res.end(JSON.stringify({ error: 'Database service not configured' })); return; }
+          try {
+            const { createHash } = _require('crypto'); const kh = createHash('sha256').update(rawKey).digest('hex');
+            let qr = await fetch(`${sUrl}/rest/v1/api_keys?key_hash=eq.${kh}&select=id,user_id,scopes,expires_at,status,revoked_at`, { headers: { apikey: sKey, Authorization: `Bearer ${sKey}` } });
+            if (!qr.ok) qr = await fetch(`${sUrl}/rest/v1/api_keys?key_hash=eq.${kh}&select=id,user_id,scopes,expires_at`, { headers: { apikey: sKey, Authorization: `Bearer ${sKey}` } });
+            const rows = await qr.json().catch(() => []); const k = Array.isArray(rows) ? rows[0] : null;
+            if (!k) { res.statusCode = 401; res.end(JSON.stringify({ error: 'invalid_api_key' })); return; }
+            if (k.expires_at && new Date(k.expires_at).getTime() <= Date.now()) { res.statusCode = 401; res.end(JSON.stringify({ error: 'expired_api_key' })); return; }
+            if ((k.status && k.status !== 'active') || k.revoked_at) { res.statusCode = 401; res.end(JSON.stringify({ error: 'revoked_api_key' })); return; }
+            const sc = k.scopes || [];
+            if (!sc.includes('trades:read') && !sc.includes('trades:write')) { res.statusCode = 403; res.end(JSON.stringify({ error: 'insufficient_scope', need: 'trades:read', have: sc })); return; }
+            const tr = await fetch(`${sUrl}/rest/v1/user_ctrader_tokens?user_id=eq.${k.user_id}&select=refresh_token,default_account_id,is_demo`, { headers: { apikey: sKey, Authorization: `Bearer ${sKey}` } });
+            let rt = ''; if (tr.ok) { const rws = await tr.json().catch(() => []); const ut = Array.isArray(rws) ? rws[0] : null; if (ut?.refresh_token) { rt = ut.refresh_token; defaultAccountId = ut.default_account_id ? Number(ut.default_account_id) : null; defaultIsDemo = ut.is_demo !== undefined ? Boolean(ut.is_demo) : true; } }
+            if (!rt) { res.statusCode = 400; res.end(JSON.stringify({ error: 'ctrader_not_connected' })); return; }
+            const tu = new URL('https://openapi.ctrader.com/apps/token'); tu.searchParams.set('grant_type', 'refresh_token'); tu.searchParams.set('refresh_token', rt); tu.searchParams.set('client_id', cid); tu.searchParams.set('client_secret', csec);
+            const mr = await fetch(tu.toString(), { headers: { Accept: 'application/json' } }); const mb = await mr.json().catch(() => ({}));
+            if (!mr.ok || !mb.accessToken) { res.statusCode = 502; res.end(JSON.stringify({ error: 'ctrader_auth_failed' })); return; }
+            accessToken = String(mb.accessToken);
+          } catch (e) { res.statusCode = 500; res.end(JSON.stringify({ error: e?.message || 'auth failed' })); return; }
+        } else if (rawKey) { accessToken = rawKey; } else { res.statusCode = 401; res.end(JSON.stringify({ error: 'Missing X-API-Key or Authorization header' })); return; }
+        const rawSymbol = String(q.symbol || q.pair || '');
+        if (!rawSymbol) { res.statusCode = 400; res.end(JSON.stringify({ error: "Query param 'symbol' is required" })); return; }
+        const timeframe = String(q.timeframe || 'H1').toUpperCase();
+        const count = Math.min(5000, Math.max(1, Number(q.count || 500) || 500));
+        let accountId = Number(q.ctidTraderAccountId || q.accountId || defaultAccountId) || null;
+        const isDemo = q.isDemo !== undefined ? (String(q.isDemo).toLowerCase() !== 'false' && String(q.isDemo) !== '0') : defaultIsDemo;
+        const host = isDemo ? 'demo.ctraderapi.com' : 'live.ctraderapi.com';
+        let session = null;
+        try {
+          if (!accountId) {
+            session = await openSession(host, cid, csec, 0, accessToken);
+            const al = await session.send(PT_C.GET_ACCOUNTS_BY_TOKEN_REQ, { accessToken });
+            const accs = al.ctidTraderAccount || []; session.close(); session = null;
+            if (!accs.length) { res.statusCode = 400; res.end(JSON.stringify({ error: 'No cTrader accounts found for this user' })); return; }
+            accountId = Number(accs[0].ctidTraderAccountId);
+          }
+          session = await openSession(host, cid, csec, accountId, accessToken);
+          const sl = await session.send(PT_C.SYMBOLS_LIST_REQ, { ctidTraderAccountId: accountId });
+          const list = sl.symbol || []; const cq = cleanSym(rawSymbol);
+          let hit = list.find((s) => cleanSym(s.symbolName || s.name) === cq) || list.find((s) => cleanSym(s.symbolName || s.name).includes(cq));
+          if (!hit?.symbolId) { const sug = list.filter((s) => cleanSym(s.symbolName || s.name).includes(cq)).slice(0, 5).map((s) => s.symbolName || s.name); session.close(); res.statusCode = 400; res.end(JSON.stringify({ error: `Symbol '${rawSymbol}' not found on account ${accountId}`, ...(sug.length ? { suggestions: sug } : {}) })); return; }
+          const digits = Number.isFinite(Number(hit.digits)) ? Number(hit.digits) : (/JPY/.test(cq) ? 3 : 5);
+          const tp = { ctidTraderAccountId: accountId, symbolId: Number(hit.symbolId), period: periodFor(timeframe), count };
+          if (Number(q.from)) tp.fromTimestamp = Number(q.from); if (Number(q.to)) tp.toTimestamp = Number(q.to);
+          const br = await session.send(PT_C.GET_TRENDBARS_REQ, tp); session.close(); session = null;
+          const div = Math.pow(10, digits);
+          const bars = (br.trendbar || []).map((b) => { const lo = Number(b.low || 0) / div; let t = 0; if (b.utcTimestampInMinutes) t = Number(b.utcTimestampInMinutes) * 60; else if (b.utcTimestamp) t = Math.floor(Number(b.utcTimestamp) / 1000); else if (b.timestamp) t = Math.floor(Number(b.timestamp) / 1000); return { time: t, open: Number((lo + Number(b.deltaOpen || 0) / div).toFixed(digits)), high: Number((lo + Number(b.deltaHigh || 0) / div).toFixed(digits)), low: Number(lo.toFixed(digits)), close: Number((lo + Number(b.deltaClose || 0) / div).toFixed(digits)) }; }).sort((a, b2) => a.time - b2.time);
+          res.statusCode = 200; res.end(JSON.stringify({ ok: true, symbol: hit.symbolName || hit.name, symbolId: Number(hit.symbolId), timeframe, digits, accountId, isDemo, count: bars.length, bars })); return;
+        } catch (e) { if (session) try { session.close(); } catch {} res.statusCode = 500; res.end(JSON.stringify({ error: e?.message || 'Candles request failed' })); }
       });
 
 
@@ -1400,6 +1566,9 @@ export default defineConfig(({ mode }) => {
     server: {
       port: 3000,
       host: '127.0.0.1',
+      // Dev only: never let phones/browsers cache index.html or transforms,
+      // otherwise localhost testing shows a stale mix of old and new UI.
+      headers: { 'Cache-Control': 'no-store' },
       hmr: {
         host: '127.0.0.1',
         protocol: 'ws',

@@ -117,6 +117,39 @@ export const PortfolioSwitcher: React.FC<PortfolioSwitcherProps> = ({
         </p>
       )}
       <div className="space-y-1.5">
+        {portfolios.length > 1 && (
+          <div
+            className={`w-full rounded-xl border flex items-center justify-between text-left transition-all ${
+              variant === 'drawer'
+                ? activeId === 'all'
+                  ? 'bg-[#000000] border-[#FF4F01] text-white shadow-[0_2px_8px_rgba(255,79,1,0.2)]'
+                  : 'bg-[#000000] border-[#27272a] text-zinc-300'
+                : activeId === 'all'
+                  ? 'bg-[#FF4F01]/[0.07] border-[#FF4F01]/60'
+                  : dark ? 'bg-black/20 border-white/[0.08]' : 'bg-white border-slate-200'
+            }`}
+          >
+            <button
+              onClick={() => {
+                try { haptic.selection(); } catch { /* noop */ }
+                onSelect('all');
+              }}
+              className="flex-1 min-w-0 p-2.5 flex items-center gap-2.5 text-left"
+            >
+              <Layers size={16} className={`shrink-0 ${activeId === 'all' ? 'text-[#FF4F01]' : 'text-zinc-500'}`} />
+              <div className="min-w-0 flex-1">
+                <p className={`text-xs font-bold truncate ${variant === 'drawer' ? '' : dark ? 'text-white' : 'text-slate-900'}`}>
+                  All Portfolios
+                </p>
+                <p className="text-[10px] text-zinc-400 truncate">
+                  Combined view across all portfolios
+                  {typeof tradeCounts?.['all'] === 'number' ? ` · ${tradeCounts['all']} trades` : ''}
+                </p>
+              </div>
+              {activeId === 'all' && <CheckCircle2 size={16} className="text-[#FF4F01] shrink-0" />}
+            </button>
+          </div>
+        )}
         {portfolios.map(p => {
           const isSelected = activeId === p.id;
           const isDefault = p.id === defaultId || p.isDefault;

@@ -24,6 +24,7 @@ interface CustomChartProps {
   onSelectBarMove?: (index: number) => void;
   disablePan?: boolean;
   children?: React.ReactNode;
+  autoFitTrades?: boolean;
   // Drawing-tool overlays (TradingView parity): selection + hover highlight,
   // live-measure preview while drawing, and magnet snap indicator.
   selectedIds?: string[];
@@ -32,8 +33,16 @@ interface CustomChartProps {
   previewDrawing?: Drawing | null;
   previewMouse?: { x: number; y: number } | null;
   snapIndicator?: { x: number; y: number } | null;
+  // Placement cursor (TradingView-mobile aim model): blue dot + full crosshair
+  // following the finger while a drawing tool is armed on touch.  Hosts only
+  // set this on the touch aim path, so desktop hover is unaffected.
+  placementCursor?: { x: number; y: number; snapped?: boolean } | null;
   showScrollToRealtime?: boolean;
   onScrollToRealtime?: () => void;
+  // Extra prices that must stay inside the auto y-domain even while their
+  // markers are still hidden.  Lets a progressive surface (replay) reserve the
+  // vertical range up front so nothing shifts when a marker appears.
+  priceAnchors?: number[];
 }
 
 export const PADDING_RIGHT = 60;
@@ -85,6 +94,57 @@ const formatTimeLabel = (time: number, intervalSec: number, prevTime?: number): 
     return `${hh}:${mm}`;
 };
 
+/** Parse trade timestamps (ISO strings, epoch seconds/ms, Date) to seconds. Null when missing/invalid. */
+const parseTradeTimeSec = (value: unknown): number | null => {
+    if (value === null || value === undefined) return null;
+    if (typeof value === 'number') {
+        if (!Number.isFinite(value) || value <= 0) return null;
+        return value > 1e11 ? Math.floor(value / 1000) : Math.floor(value);
+    }
+    if (value instanceof Date) {
+        const ms = value.getTime();
+        return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+    }
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (!trimmed) return null;
+        const ms = Date.parse(trimmed);
+        if (Number.isFinite(ms)) return Math.floor(ms / 1000);
+        const alt = Date.parse(trimmed.replace(/\./g, '/'));
+        if (!Number.isFinite(alt)) return null;
+        return Math.floor(alt / 1000);
+    }
+    return null;
+};
+
+const findClosestCandleIndex = (candles: { time: number }[], targetSec: number | null): number => {
+    if (targetSec === null || candles.length === 0) return -1;
+    let best = -1;
+    let minDiff = Infinity;
+    for (let i = 0; i < candles.length; i++) {
+        const t = candles[i].time;
+        if (!Number.isFinite(t)) continue;
+        const diff = Math.abs(t - targetSec);
+        if (diff < minDiff) {
+            minDiff = diff;
+            best = i;
+        }
+    }
+    // Guard: if the closest candle is too far from the target time, the trade
+    // probably falls outside the loaded data range.  Use 50× the average bar
+    // interval as the tolerance so we don't place an arrow on a wrong bar.
+    if (best >= 0 && candles.length >= 2) {
+        const avgInterval = Math.abs(candles[candles.length - 1].time - candles[0].time) / (candles.length - 1);
+        if (avgInterval > 0 && minDiff > avgInterval * 50) return -1;
+    }
+    return best;
+};
+
+const clampY = (y: number, chartHeight: number): number => {
+    if (!Number.isFinite(y)) return chartHeight / 2;
+    return Math.max(18, Math.min(chartHeight - 22, y));
+};
+
 const CustomChart: React.FC<CustomChartProps> = ({
   data,
   trades,
@@ -110,8 +170,11 @@ const CustomChart: React.FC<CustomChartProps> = ({
   previewDrawing,
   previewMouse,
   snapIndicator,
+  placementCursor,
   showScrollToRealtime = true,
   onScrollToRealtime,
+  autoFitTrades = false,
+  priceAnchors,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -138,6 +201,14 @@ const CustomChart: React.FC<CustomChartProps> = ({
 
   // TradingView-style crosshair position (screen coords inside the canvas).
   const crosshairRef = useRef<{ x: number; y: number } | null>(null);
+  // True when the crosshair was last set by a touch contact. Touch uses the
+  // aim cursor + drawing preview instead — rendering the hover crosshair too
+  // would paint a second, stale set of dashed lines at the finger (it never
+  // receives a mouse-leave to clear it). Mouse (desktop) is unaffected.
+  const crosshairTouchRef = useRef(false);
+
+  const autoFitSigRef = useRef<string | null>(null);
+  const userInteractedRef = useRef(false);
 
   const [chartRevision, setChartRevision] = useState(0);
   // Stable ref so onCoordinatesChange never depends on mockApi identity
@@ -171,25 +242,35 @@ const CustomChart: React.FC<CustomChartProps> = ({
 
   const getY = useCallback((price: number) => {
     const { height, minPrice, maxPrice } = viewState.current;
-    if (isNaN(minPrice) || isNaN(maxPrice) || minPrice === maxPrice) return 0;
     const chartHeight = height - PADDING_BOTTOM;
+    // A collapsed / non-finite range has no meaningful mapping.  Centre the
+    // result instead of returning 0, which used to slam geometry into the top
+    // edge for a frame and read as a corrupted chart.
+    if (!Number.isFinite(minPrice) || !Number.isFinite(maxPrice) || maxPrice === minPrice) {
+      return Math.max(0, chartHeight / 2);
+    }
+    if (!Number.isFinite(price) || !Number.isFinite(chartHeight) || chartHeight <= 0) {
+      return Math.max(0, chartHeight / 2);
+    }
     const priceRange = maxPrice - minPrice || 1;
     return chartHeight - ((price - minPrice) / priceRange) * chartHeight;
   }, [chartRevision]);
 
   const getPriceFromY = useCallback((y: number) => {
     const { height, minPrice, maxPrice } = viewState.current;
-    if (isNaN(minPrice) || isNaN(maxPrice) || minPrice === maxPrice) return 0;
+    if (!Number.isFinite(minPrice) || !Number.isFinite(maxPrice) || maxPrice === minPrice) return 0;
     const chartHeight = height - PADDING_BOTTOM;
+    if (!Number.isFinite(chartHeight) || chartHeight <= 0) return minPrice;
     const priceRange = maxPrice - minPrice || 1;
     return minPrice + ((chartHeight - y) / chartHeight) * priceRange;
   }, [chartRevision]);
 
   const getIndexFromX = useCallback((x: number) => {
     const { width, offsetX, scaleX } = viewState.current;
-    if (isNaN(scaleX) || scaleX === 0) return 0;
+    if (!Number.isFinite(scaleX) || scaleX === 0) return 0;
     const chartWidth = width - PADDING_RIGHT;
-    return (x - (chartWidth - offsetX)) / scaleX + (data.length - 1);
+    const out = (x - (chartWidth - offsetX)) / scaleX + (data.length - 1);
+    return Number.isFinite(out) ? out : 0;
   }, [data.length, chartRevision]);
 
   // Mock "Chart/Series" objects for compatibility with existing DrawingLayer
@@ -337,6 +418,38 @@ const CustomChart: React.FC<CustomChartProps> = ({
     const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) return;
 
+    if (autoFitTrades && viewState.current.width > 0 && trades && trades.length > 0) {
+      const sigParts: string[] = [String(data.length), String(data[0]?.time ?? ''), String(data[data.length - 1]?.time ?? '')];
+      for (const t of trades) {
+        sigParts.push(`${(t as any)?.id ?? ''}:${(t as any)?.openTime ?? ''}:${(t as any)?.closeTime ?? ''}`);
+      }
+      const sig = sigParts.join('|');
+      if (autoFitSigRef.current !== sig && !(userInteractedRef.current && autoFitSigRef.current !== null)) {
+        let minIdx = Infinity;
+        let maxIdx = -Infinity;
+        for (const t of trades) {
+          if (!t) continue;
+          const ei = findClosestCandleIndex(data, parseTradeTimeSec((t as any).openTime ?? (t as any).open_time ?? (t as any).time ?? (t as any).entry_time));
+          const xi = findClosestCandleIndex(data, parseTradeTimeSec((t as any).closeTime ?? (t as any).close_time ?? (t as any).exit_time));
+          if (ei >= 0) { minIdx = Math.min(minIdx, ei); maxIdx = Math.max(maxIdx, ei); }
+          if (xi >= 0) { minIdx = Math.min(minIdx, xi); maxIdx = Math.max(maxIdx, xi); }
+        }
+        if (Number.isFinite(minIdx) && Number.isFinite(maxIdx)) {
+          const fitWidth = viewState.current.width - PADDING_RIGHT;
+          if (fitWidth > 0) {
+            const CONTEXT = 8;
+            const fromIdx = Math.max(0, Math.floor(minIdx) - CONTEXT);
+            const toIdx = Math.min(data.length - 1, Math.ceil(maxIdx) + CONTEXT);
+            const span = Math.max(1, toIdx - fromIdx + 1);
+            viewState.current.scaleX = Math.max(0.5, Math.min(200, fitWidth / span));
+            viewState.current.offsetX = (data.length - 1 - toIdx) * viewState.current.scaleX * -1;
+            autoFitSigRef.current = sig;
+            userInteractedRef.current = false;
+          }
+        }
+      }
+    }
+
     const { width, height, scaleX, offsetX, isManualPriceRange, manualMinPrice, manualMaxPrice } = viewState.current;
     const chartWidth = width - PADDING_RIGHT;
     const chartHeight = height - PADDING_BOTTOM;
@@ -344,9 +457,10 @@ const CustomChart: React.FC<CustomChartProps> = ({
     const intervalSec = getInterval();
 
     // TradingView-style crosshair (hover state), only active when enabled.
+    // Never touch-driven: fingers use the aim cursor + preview instead.
     const crossPos = crosshairRef.current;
     const isDragging = mouse.current.isDown;
-    const showCross = tradingView && crossPos !== null && !isDragging &&
+    const showCross = tradingView && crossPos !== null && !isDragging && !crosshairTouchRef.current &&
       crossPos.x >= 0 && crossPos.x <= chartWidth && crossPos.y >= 0 && crossPos.y <= chartHeight;
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -379,6 +493,37 @@ const CustomChart: React.FC<CustomChartProps> = ({
       dataMax = 100;
     }
 
+    // Prices that must be inside the y-domain regardless of marker visibility.
+    // `priceAnchors` lets a progressive surface (replay) reserve the range from
+    // the first frame so the chart never rescales when a marker appears.
+    if (!isManualPriceRange) {
+      const candleSpan = dataMax - dataMin || 1;
+      const isOnScale = (p: number) =>
+        Number.isFinite(p) && p > 0 &&
+        p >= dataMin - candleSpan * 0.5 &&
+        p <= dataMax + candleSpan * 0.5;
+
+      const expand = (p: number) => {
+        if (!isOnScale(p)) return;
+        if (p < dataMin) dataMin = p;
+        if (p > dataMax) dataMax = p;
+      };
+
+      if (priceAnchors) for (const p of priceAnchors) expand(Number(p));
+
+      if (trades && trades.length > 0) {
+        // Only expand for trade prices that are reasonably close to the candle
+        // data.  Off-scale prices (e.g. lot size stored in entryPrice by
+        // mistake, or a different symbol's scale) would otherwise compress the
+        // entire chart into a tiny band.
+        for (const t of trades) {
+          if (!t) continue;
+          expand(Number((t as any).entryPrice ?? (t as any).entry ?? (t as any).price));
+          expand(Number((t as any).exitPrice ?? (t as any).exit));
+        }
+      }
+    }
+
     if (!isManualPriceRange) {
       const padding = (dataMax - dataMin) * 0.1 || 0.0001;
       viewState.current.minPrice = dataMin - padding;
@@ -399,7 +544,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
     }
 
     const { minPrice, maxPrice } = viewState.current;
-    if (isNaN(minPrice) || isNaN(maxPrice)) return;
+    if (!Number.isFinite(minPrice) || !Number.isFinite(maxPrice)) return;
 
     // 2. Clear
     ctx.fillStyle = '#000000';
@@ -428,6 +573,10 @@ const CustomChart: React.FC<CustomChartProps> = ({
 
     data.slice(start, end + 1).forEach((candle, i) => {
       const idx = start + i;
+      // Skip malformed bars instead of painting NaN/Inf geometry, which
+      // silently corrupts the canvas for the rest of the frame.
+      if (!Number.isFinite(candle.open) || !Number.isFinite(candle.close) ||
+        !Number.isFinite(candle.high) || !Number.isFinite(candle.low)) return;
       const x = getX(idx);
       const yOpen = getY(candle.open);
       const yClose = getY(candle.close);
@@ -748,6 +897,14 @@ const CustomChart: React.FC<CustomChartProps> = ({
         ctx.globalAlpha = 0.04;
         ctx.fillRect(fMinX, fMinY, fMaxX - fMinX, fDiff);
         ctx.globalAlpha = 1.0;
+        if (isSelected) {
+          ctx.save();
+          ctx.setLineDash([5, 4]);
+          ctx.strokeStyle = '#2962ff';
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(fMinX - 3, fMinY - 3, (fMaxX - fMinX) + 6, fDiff + 6);
+          ctx.restore();
+        }
       }
       else if (d.type === 'channel') {
         const channelDx = x2 - x1;
@@ -783,6 +940,18 @@ const CustomChart: React.FC<CustomChartProps> = ({
         ctx.moveTo(x2, y2); ctx.lineTo(cx3, cy3);
         ctx.stroke();
         ctx.setLineDash([]);
+        if (isSelected) {
+          ctx.save();
+          ctx.setLineDash([5, 4]);
+          ctx.strokeStyle = '#2962ff';
+          ctx.lineWidth = 1.5;
+          const chMinX = Math.min(x1, x2, cx3, cx4) - 3;
+          const chMaxX = Math.max(x1, x2, cx3, cx4) + 3;
+          const chMinY = Math.min(y1, y2, cy3, cy4) - 3;
+          const chMaxY = Math.max(y1, y2, cy3, cy4) + 3;
+          ctx.strokeRect(chMinX, chMinY, chMaxX - chMinX, chMaxY - chMinY);
+          ctx.restore();
+        }
       }
       else if (d.type === 'text') {
         ctx.setLineDash([]);
@@ -929,19 +1098,55 @@ const CustomChart: React.FC<CustomChartProps> = ({
         ctx.stroke();
       }
     }
+
+    // 5e. Placement cursor (TradingView-mobile aim model): blue dot with
+    // intersecting crosshair lines that follows the finger while a drawing
+    // tool is armed on touch — set BEFORE the first point exists, so the
+    // user aims without their finger covering the target.  A tap commits the
+    // point at this dot (handled by the host, not here).
+    if (placementCursor) {
+      const pcx = placementCursor.x;
+      const pcy = placementCursor.y;
+      ctx.save();
+      // Full-plot crosshair lines, dashed like TradingView (the arm ghost
+      // stays solid-dashed [5,4], so the two remain distinguishable).
+      ctx.strokeStyle = '#2962ff';
+      ctx.globalAlpha = 0.7;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([6, 5]);
+      ctx.beginPath();
+      ctx.moveTo(0, pcy); ctx.lineTo(chartWidth, pcy);
+      ctx.moveTo(pcx, 0); ctx.lineTo(pcx, chartHeight);
+      ctx.stroke();
+      ctx.restore();
+      // Blue dot with white ring (TradingView size).
+      ctx.beginPath();
+      ctx.fillStyle = '#2962ff';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.5;
+      ctx.arc(pcx, pcy, 4, 0, Math.PI * 2);
+      ctx.fill(); ctx.stroke();
+    }
     ctx.restore(); // End plot clip — axes/scale paint after this.
 
-    // 5. Trade Entry & Exit Markers & Arrows
+    // 5. Trade Entry & Exit Markers — MT5-style solid arrows + dashed
+    // entry→exit connector, clipped to the plot so markers never spill
+    // onto the price scale.
     if (trades && trades.length > 0) {
-      const drawUpArrow = (centerX: number, tipY: number, color: string, label: string) => {
-        const arrowW = 12;
-        const arrowH = 10;
+      const MT5_BUY = '#2E9BFF';
+      const MT5_SELL = '#F23645';
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, chartWidth, height);
+      ctx.clip();
+      // MT5-style solid arrow pointing UP: tip at (centerX, tipY), body below it.
+      const drawUpArrow = (centerX: number, tipY: number, color: string) => {
+        const arrowW = 14;
+        const arrowH = 11;
         ctx.save();
         ctx.fillStyle = color;
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 1.5;
-
-        // Draw Triangle pointing UP
+        ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+        ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(centerX, tipY);
         ctx.lineTo(centerX - arrowW / 2, tipY + arrowH);
@@ -949,40 +1154,17 @@ const CustomChart: React.FC<CustomChartProps> = ({
         ctx.closePath();
         ctx.fill();
         ctx.stroke();
-
-        // Draw Badge Label
-        ctx.font = 'bold 9px sans-serif';
-        const labelW = ctx.measureText(label).width + 8;
-        const badgeH = 14;
-        const badgeY = tipY + arrowH + 2;
-        ctx.fillStyle = isDarkMode ? 'rgba(0, 0, 0, 0.85)' : 'rgba(255, 255, 255, 0.95)';
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        if (typeof ctx.roundRect === 'function') {
-          ctx.roundRect(centerX - labelW / 2, badgeY, labelW, badgeH, 3);
-        } else {
-          ctx.rect(centerX - labelW / 2, badgeY, labelW, badgeH);
-        }
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = color;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(label, centerX, badgeY + badgeH / 2);
         ctx.restore();
       };
 
-      const drawDownArrow = (centerX: number, tipY: number, color: string, label: string) => {
-        const arrowW = 12;
-        const arrowH = 10;
+      // MT5-style solid arrow pointing DOWN: tip at (centerX, tipY), body above it.
+      const drawDownArrow = (centerX: number, tipY: number, color: string) => {
+        const arrowW = 14;
+        const arrowH = 11;
         ctx.save();
         ctx.fillStyle = color;
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 1.5;
-
-        // Draw Triangle pointing DOWN
+        ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+        ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(centerX, tipY);
         ctx.lineTo(centerX - arrowW / 2, tipY - arrowH);
@@ -990,117 +1172,120 @@ const CustomChart: React.FC<CustomChartProps> = ({
         ctx.closePath();
         ctx.fill();
         ctx.stroke();
-
-        // Draw Badge Label
-        ctx.font = 'bold 9px sans-serif';
-        const labelW = ctx.measureText(label).width + 8;
-        const badgeH = 14;
-        const badgeY = tipY - arrowH - badgeH - 2;
-        ctx.fillStyle = isDarkMode ? 'rgba(0, 0, 0, 0.85)' : 'rgba(255, 255, 255, 0.95)';
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        if (typeof ctx.roundRect === 'function') {
-          ctx.roundRect(centerX - labelW / 2, badgeY, labelW, badgeH, 3);
-        } else {
-          ctx.rect(centerX - labelW / 2, badgeY, labelW, badgeH);
-        }
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = color;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(label, centerX, badgeY + badgeH / 2);
         ctx.restore();
       };
 
       trades.forEach(trade => {
         if (!trade) return;
-        const isBuy = (trade.direction === 'Long' || (trade as any).type === 'BUY' || (trade as any).tradeSide === 'buy');
+        const isBuy = trade.direction
+          ? trade.direction === 'Long'
+          : ((trade as any).type === 'BUY' || (trade as any).tradeSide === 'buy');
         const entryPrice = trade.entryPrice ?? (trade as any).entry ?? (trade as any).price;
         const exitPrice = trade.exitPrice ?? (trade as any).exit;
 
-        // Resolve entry time in seconds
-        let entrySec: number | null = null;
-        if (trade.openTime) {
-          entrySec = Math.floor(new Date(trade.openTime).getTime() / 1000);
-        } else if ((trade as any).time) {
-          const t = (trade as any).time;
-          entrySec = t > 1e11 ? Math.floor(t / 1000) : t;
-        }
+        const entrySec = parseTradeTimeSec(
+          (trade as any).openTime ?? (trade as any).open_time ?? (trade as any).time ?? (trade as any).entry_time
+        );
+        const exitSec = parseTradeTimeSec(
+          (trade as any).closeTime ?? (trade as any).close_time ?? (trade as any).exit_time
+        );
 
-        // Resolve exit time in seconds
-        let exitSec: number | null = null;
-        if (trade.closeTime) {
-          exitSec = Math.floor(new Date(trade.closeTime).getTime() / 1000);
-        }
-
-        // Find closest candle index for entry
-        let entryIdx = -1;
-        if (entrySec !== null) {
-          let minDiff = Infinity;
-          for (let i = 0; i < data.length; i++) {
-            const diff = Math.abs(data[i].time - entrySec);
-            if (diff < minDiff) {
-              minDiff = diff;
-              entryIdx = i;
-            }
-          }
-        }
-
-        // Find closest candle index for exit
-        let exitIdx = -1;
-        if (exitSec !== null) {
-          let minDiff = Infinity;
-          for (let i = 0; i < data.length; i++) {
-            const diff = Math.abs(data[i].time - exitSec);
-            if (diff < minDiff) {
-              minDiff = diff;
-              exitIdx = i;
-            }
-          }
-        }
+        const entryIdx = findClosestCandleIndex(data, entrySec);
+        const exitIdx = findClosestCandleIndex(data, exitSec);
 
         const hasEntryPrice = Number.isFinite(Number(entryPrice)) && Number(entryPrice) > 0;
         const hasExitPrice = Number.isFinite(Number(exitPrice)) && Number(exitPrice) > 0;
 
-        // Render Entry Arrow on entry candlestick, tipped at the actual fill price when known
+        // Detect prices that are wildly off-scale from the visible candle
+        // range — e.g. lot-size stored as entryPrice, or a different
+        // symbol's scale. Fall back to candle wick when off-scale.
+        const { minPrice: visMin, maxPrice: visMax } = viewState.current;
+        const visSpan = visMax - visMin || 1;
+        const priceOnScale = (p: number) =>
+          p >= visMin - visSpan * 0.5 && p <= visMax + visSpan * 0.5;
+        const useEntryPrice = hasEntryPrice && priceOnScale(Number(entryPrice));
+        const useExitPrice  = hasExitPrice  && priceOnScale(Number(exitPrice));
+
+        // MT5 entry arrow, tipped at the fill price when known, otherwise just
+        // outside the wick so it never hides inside the candle body.
+        let entryTip: { x: number; y: number; up: boolean; color: string } | null = null;
         if (entryIdx >= 0) {
           const candle = data[entryIdx];
-          const candleX = getX(entryIdx);
-          const entryColor = isBuy ? '#10b981' : '#ef4444';
-          const entryLabel = isBuy ? 'BUY' : 'SELL';
+          const sameBar = entryIdx === exitIdx && exitIdx >= 0;
+          const candleX = getX(entryIdx) + (sameBar ? -7 : 0);
 
           if (isBuy) {
-            // Long entry -> arrow pointing UP at entry price (candle low fallback)
-            const tipY = hasEntryPrice ? getY(Number(entryPrice)) : getY(candle.low) + 4;
-            drawUpArrow(candleX, tipY, entryColor, entryLabel);
+            // Long entry (buy) -> blue arrow pointing UP
+            const tipY = clampY(useEntryPrice ? getY(Number(entryPrice)) : getY(candle.low) + 10, chartHeight);
+            entryTip = { x: candleX, y: tipY, up: true, color: MT5_BUY };
           } else {
-            // Short entry -> arrow pointing DOWN at entry price (candle high fallback)
-            const tipY = hasEntryPrice ? getY(Number(entryPrice)) : getY(candle.high) - 4;
-            drawDownArrow(candleX, tipY, entryColor, entryLabel);
+            // Short entry (sell) -> red arrow pointing DOWN
+            const tipY = clampY(useEntryPrice ? getY(Number(entryPrice)) : getY(candle.high) - 10, chartHeight);
+            entryTip = { x: candleX, y: tipY, up: false, color: MT5_SELL };
           }
         }
 
-        // Render Exit Arrow on exit candlestick, tipped at the actual fill price when known
+        // MT5 exit arrow + dashed entry→exit connector (connector under the arrows).
+        let exitTip: { x: number; y: number; up: boolean; color: string } | null = null;
         if (exitIdx >= 0) {
           const candle = data[exitIdx];
-          const exitX = getX(exitIdx);
-          const exitColor = '#f59e0b'; // amber for exit
-          const exitLabel = 'EXIT';
+          const sameBar = entryIdx === exitIdx && entryIdx >= 0;
+          const exitX = getX(exitIdx) + (sameBar ? 7 : 0);
 
           if (isBuy) {
-            // Long exit -> arrow pointing DOWN at exit price (candle high fallback)
-            const tipY = hasExitPrice ? getY(Number(exitPrice)) : getY(candle.high) - 4;
-            drawDownArrow(exitX, tipY, exitColor, exitLabel);
+            // Long exit (sell) -> red arrow pointing DOWN
+            const tipY = clampY(useExitPrice ? getY(Number(exitPrice)) : getY(candle.high) - 10, chartHeight);
+            exitTip = { x: exitX, y: tipY, up: false, color: MT5_SELL };
           } else {
-            // Short exit -> arrow pointing UP at exit price (candle low fallback)
-            const tipY = hasExitPrice ? getY(Number(exitPrice)) : getY(candle.low) + 4;
-            drawUpArrow(exitX, tipY, exitColor, exitLabel);
+            // Short exit (buy) -> blue arrow pointing UP
+            const tipY = clampY(useExitPrice ? getY(Number(exitPrice)) : getY(candle.low) + 10, chartHeight);
+            exitTip = { x: exitX, y: tipY, up: true, color: MT5_BUY };
           }
         }
+
+        if (entryTip && exitTip) {
+          ctx.save();
+          ctx.strokeStyle = isDarkMode ? 'rgba(129,140,248,0.7)' : 'rgba(71,85,171,0.6)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(entryTip.x, entryTip.y);
+          ctx.lineTo(exitTip.x, exitTip.y);
+          ctx.stroke();
+          ctx.restore();
+        }
+        const drawMarkerLabel = (text: string, x: number, tipY: number, isUp: boolean, color: string) => {
+          ctx.save();
+          ctx.font = 'bold 9px system-ui, -apple-system, BlinkMacSystemFont, sans-serif';
+          ctx.textAlign = 'center';
+          // Up-pointing arrow: tip is at tipY, base extends down to tipY + 11. Text goes below base.
+          // Down-pointing arrow: tip is at tipY, base extends up to tipY - 11. Text goes above base.
+          const textY = isUp ? tipY + 14 : tipY - 14;
+          ctx.textBaseline = isUp ? 'top' : 'bottom';
+
+          // Crisp stroke outline so text is legible across candlesticks and grid lines
+          ctx.strokeStyle = isDarkMode ? 'rgba(0, 0, 0, 0.85)' : 'rgba(255, 255, 255, 0.9)';
+          ctx.lineWidth = 2.5;
+          ctx.lineJoin = 'round';
+          ctx.strokeText(text, x, textY);
+
+          ctx.fillStyle = color;
+          ctx.fillText(text, x, textY);
+          ctx.restore();
+        };
+
+        if (entryTip) {
+          if (entryTip.up) drawUpArrow(entryTip.x, entryTip.y, entryTip.color);
+          else drawDownArrow(entryTip.x, entryTip.y, entryTip.color);
+          drawMarkerLabel('Entry', entryTip.x, entryTip.y, entryTip.up, entryTip.color);
+        }
+        if (exitTip) {
+          if (exitTip.up) drawUpArrow(exitTip.x, exitTip.y, exitTip.color);
+          else drawDownArrow(exitTip.x, exitTip.y, exitTip.color);
+          drawMarkerLabel('Exit', exitTip.x, exitTip.y, exitTip.up, exitTip.color);
+        }
       });
+      ctx.restore(); // End trade-marker plot clip.
     }
 
     // 5b. TradingView-style symbol + timeframe watermark
@@ -1292,7 +1477,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
         }
       }
     }
-  }, [data, isDarkMode, getX, getY, getPriceFromY, getIndexFromX, getInterval, drawings, trades, tradingView, symbol, timeframe, selectedIds, selectedDrawingId, hoveredDrawingId, previewDrawing, previewMouse, snapIndicator, isSelectBarMode, selectBarIndex]);
+  }, [data, isDarkMode, getX, getY, getPriceFromY, getIndexFromX, getInterval, drawings, trades, tradingView, symbol, timeframe, selectedIds, selectedDrawingId, hoveredDrawingId, previewDrawing, previewMouse, snapIndicator, placementCursor, isSelectBarMode, selectBarIndex, autoFitTrades, priceAnchors]);
 
   // Sync API with parent whenever mockApi changes or onCoordinatesChange updates
   useEffect(() => {
@@ -1303,6 +1488,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
 
   // Interaction Handlers — Select-Bar has its own drag type so the line can be dragged left/right (TradingView parity) then click to cut
   const handleMouseDown = (e: React.MouseEvent) => {
+    crosshairTouchRef.current = false;
     const rect = canvasRef.current?.getBoundingClientRect();
     if (!rect) return;
     const x = e.clientX - rect.left;
@@ -1337,6 +1523,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
     else if (!disablePan) dragType = 'PAN';
 
     mouse.current = { ...mouse.current, isDown: true, lastX: x, lastY: y, dragType };
+    if (dragType !== 'NONE') userInteractedRef.current = true;
 
     if (containerRef.current) {
       if (dragType === 'PRICE_SCALE') containerRef.current.style.cursor = 'ns-resize';
@@ -1347,7 +1534,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
   };
 
   const handleMouseMove = (e: React.MouseEvent) => {
-
+    crosshairTouchRef.current = false;
     const rect = canvasRef.current?.getBoundingClientRect();
 
     if (!rect) return;
@@ -1494,6 +1681,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
   };
 
   const handleTouchStart = (e: React.TouchEvent) => {
+    crosshairTouchRef.current = true;
     if (e.touches.length === 1) {
       const p = getTouchPos(e.touches[0]);
       if (!p) return;
@@ -1534,6 +1722,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
   };
 
   const handleTouchMove = (e: React.TouchEvent) => {
+    crosshairTouchRef.current = true;
     if (isSelectBarMode && e.touches.length === 1) {
       const p = getTouchPos(e.touches[0]);
       if (p) {
@@ -1636,6 +1825,13 @@ const CustomChart: React.FC<CustomChartProps> = ({
     if (isSelectBarMode) draw();
     if (e.touches.length === 0) {
       lastTouchRef.current = null;
+      // Touch never leaves a hover crosshair behind: without this the last
+      // finger position keeps a stale set of dashed lines on screen (there
+      // is no mouse-leave on touch to clear it).
+      if (crosshairRef.current !== null) {
+        crosshairRef.current = null;
+        draw();
+      }
     } else if (e.touches.length === 1) {
       const p = getTouchPos(e.touches[0]);
       if (p) {
@@ -1648,6 +1844,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
 
   const handleWheel = useCallback((e: WheelEvent) => {
     e.preventDefault();
+    userInteractedRef.current = true;
     const rect = canvasRef.current?.getBoundingClientRect();
     if (!rect) return;
     const x = e.clientX - rect.left;
@@ -1705,7 +1902,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
     };
   }, [draw, handleWheel]);
 
-  useEffect(() => { draw(); }, [draw, data, trades, drawings, selectedIds, selectedDrawingId, hoveredDrawingId, previewDrawing, previewMouse, snapIndicator]);
+  useEffect(() => { draw(); }, [draw, data, trades, drawings, selectedIds, selectedDrawingId, hoveredDrawingId, previewDrawing, previewMouse, snapIndicator, placementCursor]);
 
   // Live overlay bindings: DrawingLayer positions its SVG handles through the
   // chart/series converters it receives as props. Those props are set from
@@ -1767,19 +1964,24 @@ const CustomChart: React.FC<CustomChartProps> = ({
           onClick={handleScrollToRealtime}
           title="Scroll to Most Recent Bar"
           aria-label="Scroll to Most Recent Bar"
-          className={`absolute z-20 flex items-center justify-center w-8 h-8 rounded-lg shadow-lg border backdrop-blur-md cursor-pointer transition-all duration-200 active:scale-90 ${
+          className={`absolute z-20 flex items-center justify-center w-8 h-8 bg-transparent border-0 shadow-none cursor-pointer transition-all duration-200 active:scale-90 [filter:drop-shadow(0_1px_4px_rgba(0,0,0,0.6))] ${
             isScrolledBack ? 'opacity-100 scale-100 pointer-events-auto' : 'opacity-0 scale-75 pointer-events-none'
           } ${
             isDarkMode
-              ? 'bg-[#18181b]/90 border-white/15 text-zinc-300 hover:text-white hover:bg-zinc-800'
-              : 'bg-white/95 border-slate-300 text-slate-700 hover:text-slate-900 hover:bg-slate-100'
+              ? 'text-zinc-300 hover:text-white'
+              : 'text-slate-600 hover:text-slate-900'
           }`}
           style={{
             right: PADDING_RIGHT + 8,
             bottom: PADDING_BOTTOM + 8,
+            background: 'transparent',
+            border: 'none',
+            boxShadow: 'none',
+            backdropFilter: 'none',
+            WebkitBackdropFilter: 'none',
           }}
         >
-          <ArrowRightToLine size={16} strokeWidth={2.2} />
+          <ArrowRightToLine size={20} strokeWidth={2.2} />
         </button>
       )}
     </div>

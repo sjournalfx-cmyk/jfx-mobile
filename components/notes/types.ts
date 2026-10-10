@@ -26,6 +26,9 @@ export interface Note {
   labels: string[];
   createdAt: number;
   updatedAt: number;
+  /** Server revision (ISO timestamp) for stale-write protection. Carried
+   * alongside the ms display value and sent back on updates. */
+  serverUpdatedAt?: string;
   isList?: boolean;
   listItems?: ListItem[];
   image?: string; // Base64 or URL

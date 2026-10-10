@@ -36,7 +36,7 @@ import { AnimatePresence, motion } from 'motion/react';
 interface SidebarProps {
   currentView: string;
   onViewChange: (view: string) => void;
-  onSettingsTabChange?: (tab: 'profile' | 'account' | 'appearance' | 'billing' | 'security' | 'help') => void;
+  onSettingsTabChange?: (tab: 'profile' | 'account' | 'appearance' | 'billing' | 'security' | 'developer-tools' | 'help') => void;
   isDarkMode: boolean;
   onOpenQuickLog: () => void;
   onLogout: () => void;

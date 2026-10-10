@@ -2,17 +2,20 @@ import React, { useEffect, useRef, useState, useMemo, useCallback } from 'react'
 import { motion, AnimatePresence } from 'motion/react';
 import {
     Play, Pause, ChevronRight, ChevronLeft, RotateCcw,
-    TrendingUp, TrendingDown, XCircle, X,
+    XCircle, X,
     Zap, ArrowLeftToLine, StepForward, StepBack, ChevronDown,
     Trash2, Lock, Unlock, Check, Search, Download, FileUp, RefreshCw,
-    ZoomIn, ZoomOut, Calendar, List, Star, Loader2, Monitor, SlidersHorizontal,
-    Maximize, Minimize, LocateFixed, Copy
+    ZoomIn, ZoomOut, Calendar, List, Star, Loader2, Monitor,
+    Maximize, Minimize, LocateFixed, Copy, Palette, Minus,
 } from 'lucide-react';
 import { useToast } from './ui/Toast';
+import Drawer from './ui/Drawer';
 import { DrawingToolbarV2 } from './backtest/DrawingToolbarV2';
 import { DrawingLayer } from './backtest/DrawingLayer';
 import { Drawing, Point, ToolType } from './backtest/types';
 import { timeToNearestBarIndex } from './backtest/utils';
+import { ColorDrawer, WidthDrawer, LineStyleDrawer, LineStyleKey } from './backtest/DrawingStyleDrawers';
+import { usePlacementCursor, PlacementCursorPoint, computeAimGap } from './backtest/usePlacementCursor';
 import { useMT5Bridge } from '../hooks/useMT5Bridge';
 import { useLocalStorage } from '../hooks/useLocalStorage';
 import { MT5_BRIDGE_URL } from '../lib/constants';
@@ -326,6 +329,8 @@ const BacktestLab: React.FC<BacktestLabProps> = ({ isDarkMode, userProfile, onUp
     const [isSpeedSheetOpen, setIsSpeedSheetOpen] = useState(false);
     const [isJumpSheetOpen, setIsJumpSheetOpen] = useState(false);
     const [jumpInput, setJumpInput] = useState('');
+    // Selection-pill style drawers: which one is open (null = none).
+    const [styleDrawer, setStyleDrawer] = useState<'color' | 'width' | 'style' | null>(null);
     // Fullscreen dock auto-fade (TV controls dim after 3s idle).
     const [dockFaded, setDockFaded] = useState(false);
     const dockIdleTimer = useRef<number | null>(null);
@@ -399,7 +404,6 @@ const BacktestLab: React.FC<BacktestLabProps> = ({ isDarkMode, userProfile, onUp
     const selectedDrawingId = selectedIds.length ? selectedIds[selectedIds.length - 1] : null;
     const [stickyMode, setStickyMode] = useLocalStorage<boolean>('jfx_tool_sticky', false);
     const [snapIndicator, setSnapIndicator] = useState<{ x: number, y: number } | null>(null);
-    const [drawingSettings, setDrawingSettings] = useState<{ x: number, y: number, id: string } | null>(null);
 
 
     const [hoveredDrawingId, setHoveredDrawingId] = useState<string | null>(null);
@@ -438,7 +442,46 @@ const BacktestLab: React.FC<BacktestLabProps> = ({ isDarkMode, userProfile, onUp
     // toolbar only renders when something it displays actually changes.
     const [toolbarOrientation, setToolbarOrientation] = useLocalStorage<'horizontal' | 'vertical'>('jfx_backtest_toolbar_orientation_v2', 'vertical');
     const toggleMagnetModeCb = useCallback(() => setMagnetMode((v: boolean) => !v), [setMagnetMode]);
-    const toggleLockedCb = useCallback(() => setIsLocked((v: boolean) => !v), [setIsLocked]);
+    // Toolbar lock = Unlock-all (TradingView parity): locked drawings are
+    // click-through so canvas pan works starting on top of them. Pressing the
+    // button while anything is locked clears ALL locks (global + per-drawing).
+    const toggleLockedCb = useCallback(() => {
+        if (isLocked) {
+            setDrawings(prev => prev.map(d => (d.isLocked ? { ...d, isLocked: false } : d)));
+            setSelectedIds([]);
+            setIsLocked(false);
+        } else if (drawings.some(d => d.isLocked)) {
+            setDrawings(prev => prev.map(d => (d.isLocked ? { ...d, isLocked: false } : d)));
+            setSelectedIds([]);
+        } else {
+            setSelectedIds([]);
+            setIsLocked(true);
+        }
+    }, [isLocked, drawings, setDrawings, setIsLocked]);
+    // Show the toolbar as locked when global lock OR any single drawing is
+    // locked, so users can discover the unlock-all action.
+    const toolbarLocked = isLocked || drawings.some(d => d.isLocked);
+    // Locked drawings are click-through: drop them from selection (and close
+    // their settings) so no selection glow gets stuck and pan stays free.
+    useEffect(() => {
+        setSelectedIds(prev => {
+            if (prev.length === 0) return prev;
+            if (isLocked) return [];
+            const next = prev.filter(id => {
+                const d = drawings.find(x => x.id === id);
+                return d && !d.isLocked;
+            });
+            return next.length === prev.length ? prev : next;
+        });
+        if (styleDrawer) {
+            const ids = selectedIds.length ? selectedIds : [];
+            const anyValid = ids.some(id => {
+                const d = drawings.find(x => x.id === id);
+                return d && !d.isLocked;
+            });
+            if (!anyValid || isLocked) setStyleDrawer(null);
+        }
+    }, [isLocked, drawings, selectedIds, styleDrawer]);
     const toggleToolbarOrientationCb = useCallback(() => setToolbarOrientation(prev => (prev === 'horizontal' ? 'vertical' : 'horizontal')), [setToolbarOrientation]);
 
 // Replay Modes
@@ -475,6 +518,11 @@ const BacktestLab: React.FC<BacktestLabProps> = ({ isDarkMode, userProfile, onUp
 
     const [clipboard, setClipboard] = useState<Drawing | null>(null);
 
+    // Latest-ref for resetAim (declared below via usePlacementCursor).
+    // resetDrawingInteractionState must stay up here (earlier callbacks list
+    // it in their deps), so it calls resetAim through this ref instead of
+    // reading the binding directly, which would hit its TDZ on first render.
+    const resetAimRef = useRef<() => void>(() => {});
     const resetDrawingInteractionState = useCallback(() => {
         setSelectedIds([]);
         setHoveredDrawingId(null);
@@ -483,6 +531,8 @@ const BacktestLab: React.FC<BacktestLabProps> = ({ isDarkMode, userProfile, onUp
         setClipboard(null);
         setDragState(null);
         setDragStartPos(null);
+        setStyleDrawer(null);
+        resetAimRef.current();
     }, []);
 
 // Undo/Redo State
@@ -595,8 +645,10 @@ useEffect(() => {
             const account = accounts.find(a => a.ctidTraderAccountId === savedAccountId) || accounts[0];
             if (!account) return null;
             // Inclusive fromTimestamp so the still-open live bar gets its
-            // final values; 300 bars comfortably covers any short absence.
-            const fresh = await fetchCtraderCandles(account.ctidTraderAccountId, sym, tf, 300, account.isDemo, 2, meta.lastTime * 1000);
+            // final values. 2000 bars per top-up so even a weeks-long absence
+            // heals in a couple of opens and the replay count grows every
+            // fetch until the 10000-bar store cap.
+            const fresh = await fetchCtraderCandles(account.ctidTraderAccountId, sym, tf, 2000, account.isDemo, 2, meta.lastTime * 1000);
             const existing = loadSeries(sym, tf) || [];
             const merged = mergeBars(existing, fresh);
             if (merged.length === 0) return null;
@@ -661,7 +713,7 @@ useEffect(() => {
                         const savedAccountId = getSelectedAccountId();
                         const account = accounts.find(a => a.ctidTraderAccountId === savedAccountId) || accounts[0];
                         if (!account) return;
-                        const candles = await fetchCtraderCandles(account.ctidTraderAccountId, sym, tf, 500, account.isDemo, 2);
+                        const candles = await fetchCtraderCandles(account.ctidTraderAccountId, sym, tf, 2000, account.isDemo, 2);
                         if (candles && candles.length > 0) saveToLocalCache(candles, sym, tf);
                     }
                 } catch { /* silent — background warm-up only */ }
@@ -851,7 +903,7 @@ setAllData(validData);
                     type: 'error',
                     title: explicitMt5 ? 'MT5 Sync Failed' : 'History Unavailable',
                     message: explicitMt5
-                        ? `MT5 Bridge is offline and shared history has no bars for ${activeSymbol} ${activeTF}. Start the JournalFX Bridge app or pick another pair.`
+                        ? `MT5 Bridge is offline and shared history has no bars for ${activeSymbol} ${activeTF}. Start the JFX-JOURNAL Bridge app or pick another pair.`
                         : `No bars for ${activeSymbol} ${activeTF} — cache empty, shared history empty, MT5 Bridge offline.`
                 });
             }
@@ -912,7 +964,13 @@ setAllData(validData);
             if (!hasCustomFilter) {
                 const toppedShared = await topUpSharedSeries(activeSymbol, activeTF);
                 if (seq !== activeFetchSeqRef.current) return;
-                if (toppedShared && toppedShared.added > 0) {
+                // A successful top-up is authoritative: merged is the union of
+                // stored + fresh bars, so the replay count can only grow (or
+                // stay at the 10000-bar cap). Serve it even when added === 0
+                // (live-bar-only update) instead of re-downloading the full
+                // series for zero gain. Null means nothing stored / fetch
+                // failed → fall through to the full load below.
+                if (toppedShared) {
                     setAllData(toppedShared.merged);
                     setCurrentIdx(prev => Math.min(prev, toppedShared.merged.length - 1));
                     setDataSource('ctrader');
@@ -981,7 +1039,10 @@ setAllData(validData);
             if (!hasCustomFilter) {
                 const topped = await topUpCtraderSeries(activeSymbol, activeTF);
                 if (seq !== activeFetchSeqRef.current) return;
-                if (topped && topped.added > 0) {
+                // Same authoritative-merge contract as the shared path: the
+                // merged union can only grow the replay count, so serve it
+                // whenever the top-up succeeded (null = nothing stored/failed).
+                if (topped) {
                     candles = topped.merged;
                     incremental = true;
                     addedCount = topped.added;
@@ -991,7 +1052,7 @@ setAllData(validData);
             if (!candles) {
                 // When preserving the visible window, fetch enough bars to cover it
                 // (cTrader returns bars within the from/to range, capped by count).
-                const candleCount = customOptions?.count || (prevVisibleRange ? 5000 : 500);
+                const candleCount = customOptions?.count || (prevVisibleRange ? 10000 : 2000);
                 const rangeFromMs = customOptions?.fromTimestamp ?? (prevVisibleRange ? prevVisibleRange.from * 1000 : undefined);
                 const rangeToMs = customOptions?.toTimestamp ?? (prevVisibleRange ? prevVisibleRange.to * 1000 : undefined);
                 candles = await fetchCtraderCandles(
@@ -1062,13 +1123,13 @@ setAllData(validData);
                 window.setTimeout(() => backfillCtraderTimeframes(activeSymbol), 1200);
             }
 
-            if (incremental) {
+            if (incremental && addedCount > 0) {
                 addToast({
                     type: 'info',
                     title: 'History Synced',
                     message: `Added ${addedCount} new bar${addedCount === 1 ? '' : 's'} to ${activeSymbol} ${activeTF}.`
                 });
-            } else {
+            } else if (!incremental) {
                 const firstDate = candles[0]?.time ? new Date(candles[0].time * 1000).toLocaleDateString() : '';
                 const lastDate = candles[candles.length - 1]?.time ? new Date(candles[candles.length - 1].time * 1000).toLocaleDateString() : '';
                 const rangeStr = firstDate && lastDate ? ` (${firstDate} – ${lastDate})` : '';
@@ -1292,7 +1353,6 @@ setAllData(validData);
     }, [drawings, selectedIds, selectedDrawingId, pushToHistory]);
     // Sticky tools (TV): when on, the tool stays armed after each drawing.
     const finishToolAfterDraw = useCallback(() => { if (!stickyMode) setActiveTool('cursor'); }, [stickyMode]);
-    const openSettingsFor = useCallback((id: string, x: number, y: number) => setDrawingSettings({ id, x, y }), []);
     // Coarse pointers (phones/tablets): bigger snap radius + haptics + sheets.
     const isCoarsePointer = useMemo(
         () => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches,
@@ -1348,16 +1408,13 @@ setAllData(validData);
 
     const clearDrawings = useCallback(() => {
         if (drawings.length === 0) return;
-        // Touch devices have no Ctrl+Z safety net — confirm before wiping.
-        if (isCoarsePointer && typeof window !== 'undefined') {
-            const ok = window.confirm(`Delete all ${drawings.length} drawing${drawings.length === 1 ? '' : 's'}? You can undo right after.`);
-            if (!ok) return;
-        }
+        // Confirm is handled inline by the rail trash two-tap (minimal UI),
+        // so clear directly here — Undo toast stays as the safety net.
         setDrawings([]);
         resetDrawingInteractionState();
         pushToHistory([]);
         addToast({ type: 'info', title: 'Drawings Cleared', message: 'Tap Undo in the toolbar to restore.' });
-    }, [drawings, pushToHistory, addToast, resetDrawingInteractionState, isCoarsePointer]);
+    }, [drawings, pushToHistory, addToast, resetDrawingInteractionState]);
 
     const handleUndo = useCallback(() => {
         if (historyPointerRef.current > 0) {
@@ -1413,6 +1470,29 @@ setAllData(validData);
 
     }, [pushToHistory, setToolDefaults, setCurrentColor]);
 
+    // Batch style edit for the style drawers: applies to EVERY selected
+    // drawing with a SINGLE history entry (per-id updateDrawingProperty calls
+    // would spam undo). Mirrors its toolDefaults + currentColor fan-out.
+    const applyStyleToSelection = useCallback((updates: { color?: string; strokeWidth?: number; strokeStyle?: LineStyleKey }) => {
+        const ids = selectedIds.length ? selectedIds : (selectedDrawingId ? [selectedDrawingId] : []);
+        if (ids.length === 0) return;
+        const types = new Set<string>();
+        drawings.filter(d => ids.includes(d.id)).forEach(d => types.add(d.type));
+        setDrawings(prev => {
+            const next = prev.map(d => (ids.includes(d.id) ? { ...d, ...updates } : d));
+            pushToHistory(next);
+            return next;
+        });
+        if (updates.color || updates.strokeWidth || updates.strokeStyle) {
+            setToolDefaults(prev => {
+                const next = { ...prev };
+                types.forEach(t => { next[t] = { ...(next[t] || {}), ...updates }; });
+                return next;
+            });
+        }
+        if (typeof updates.color === 'string') setCurrentColor(updates.color);
+    }, [selectedIds, selectedDrawingId, drawings, pushToHistory, setToolDefaults, setCurrentColor]);
+
     const handleToolbarColorChange = useCallback((color: string) => {
         if (selectedDrawingId) {
             updateDrawingProperty(selectedDrawingId, { color });
@@ -1461,37 +1541,6 @@ setAllData(validData);
             }
         }));
     }, [activeTool, selectedDrawingId, updateDrawingProperty, setToolDefaults]);
-
-    const handleDuplicateDrawing = useCallback((drawing: Drawing) => {
-        const tfSecondsMap: Record<string, number> = {
-            'M1': 60, 'M5': 300, 'M15': 900, 'M30': 1800, 'H1': 3600, 'H4': 14400, 'D1': 86400
-        };
-        const offsetTime = tfSecondsMap[timeframe] || 3600;
-
-        const newDrawing: Drawing = {
-            ...drawing,
-            id: Date.now().toString(),
-            p1: {
-                ...drawing.p1,
-                time: drawing.p1.time + offsetTime,
-                logical: drawing.p1.logical !== undefined ? drawing.p1.logical + 1 : undefined
-            },
-            p2: drawing.p2 ? {
-                ...drawing.p2,
-                time: drawing.p2.time + offsetTime,
-                logical: drawing.p2.logical !== undefined ? drawing.p2.logical + 1 : undefined
-            } : undefined,
-            entry: drawing.entry,
-            target: drawing.target,
-            stop: drawing.stop
-        };
-        setDrawings(prev => {
-            const next = [...prev, newDrawing];
-            pushToHistory(next);
-            return next;
-        });
-
-    }, [timeframe, pushToHistory, addToast]);
 
     const getChartCoordinates = useCallback((x: number, y: number) => {
         if (!chartRef.current || !candlestickSeriesRef.current) return null;
@@ -1547,7 +1596,7 @@ setAllData(validData);
     }, [magnetMode, allData]);
 
     const onMouseDown = (e: React.MouseEvent) => {
-        if ((e.target as Element)?.closest?.('[data-drawing-toolbar], [data-drawing-settings]')) return;
+        if ((e.target as Element)?.closest?.('[data-drawing-toolbar]')) return;
         if (!chartRef.current || !candlestickSeriesRef.current || e.button !== 0) return;
 
         const rect = chartContainerRef.current?.getBoundingClientRect();
@@ -1559,11 +1608,12 @@ setAllData(validData);
         if (!coords) return;
 
         if (isSelectBarMode) {
+            // TradingView confirm model: mouse-down / hover only moves the cut
+            // line (preview). The actual cut happens on mouse-up tap
+            // (container + CustomChart), so drag-to-preview never cuts early.
             const foundIdx = Math.max(0, Math.min(allData.length - 1, Math.round(coords.logical as number)));
-            // TradingView: click (or tap) at the selector position cuts the replay
-            setCurrentIdx(foundIdx);
-            setIsSelectBarMode(false);
-            setSelectBarIndex(null);
+            if (selectBarIndex !== foundIdx) setSelectBarIndex(foundIdx);
+            selectBarMouseDownRef.current = { x: e.clientX, y: e.clientY };
             return;
         }
 
@@ -1592,8 +1642,9 @@ setAllData(validData);
         }
 
         if (activeTool === 'cursor') {
-            const startedOnToolbar = (e.target as Element)?.closest?.('[data-drawing-toolbar], [data-drawing-settings]');
-            if (startedOnToolbar) return;
+            const startedOnDrawing = (e.target as Element)?.closest?.('[data-drawing-hit]');
+            const startedOnToolbar = (e.target as Element)?.closest?.('[data-drawing-toolbar]');
+            if (startedOnToolbar || startedOnDrawing) return;
             if (selectedDrawingId) setSelectedIds([]);
             return;
         }
@@ -1635,14 +1686,13 @@ setAllData(validData);
             drawingProps.stop = isLong ? entryPrice - defaultRisk : entryPrice + defaultRisk;
         }
 
-        // Text tool (TV): single click places it and opens the text editor.
+        // Text tool (TV): single click places it, selected with default text.
         if (activeTool === 'text') {
             drawingProps.text = drawingProps.text || 'Text';
             const next = [...drawings, drawingProps];
             setDrawings(next);
             pushToHistory(next);
             setSelectedIds([drawingProps.id]);
-            setDrawingSettings({ x: e.clientX, y: e.clientY, id: drawingProps.id });
             finishToolAfterDraw();
             return;
         }
@@ -1771,7 +1821,31 @@ setAllData(validData);
         }
     };
 
-    const handleMouseUp = () => {
+    const handleMouseUp = (e?: React.MouseEvent) => {
+        // Select-bar tap-to-cut (desktop): a press without drag commits the
+        // previewed index. Works even when the press started on a drawing
+        // (canvas never sees those events).
+        if (isSelectBarMode) {
+            const down = selectBarMouseDownRef.current;
+            selectBarMouseDownRef.current = null;
+            const upX = e?.clientX ?? down?.x ?? null;
+            const upY = e?.clientY ?? down?.y ?? null;
+            const moved = down && upX !== null && upY !== null
+                ? Math.hypot(upX - down.x, upY - down.y)
+                : 0;
+            if (down && moved !== null && moved < 8 && selectBarIndex !== null) {
+                setCurrentIdx(selectBarIndex);
+                setTick(t => t + 1);
+                if (chartRef.current) chartRef.current.timeScale().updateOffsetForNewBar(isAutoFollow);
+                setIsSelectBarMode(false);
+                setSelectBarIndex(null);
+                return;
+            }
+            // Drag-release (or hover-click handled by CustomChart): keep the
+            // preview parked, don't cut.
+            if (!down) return;
+            return;
+        }
         // Only snapshot history when the drawing actually moved — a plain
         // click on a selected drawing leaves history untouched.
         if (dragState && dragMovedRef.current) pushToHistory(drawings);
@@ -1854,18 +1928,17 @@ setAllData(validData);
     }, [mousePos, isLocked, activeTool, getChartCoordinates, drawings]);
 
     // Suppress the native browser menu on the chart. Selection actions live
-    // in the floating pill (Style / Lock / Copy / Delete / Close) — no popup menu.
+    // in the floating pill (Lock / Copy / Delete / Close) — no popup menu.
     const handleContextMenuInternal = (e: React.MouseEvent) => {
         e.preventDefault();
         if (activeTool !== 'cursor' || currentDrawing) { setActiveTool('cursor'); setCurrentDrawing(null); }
     };
 
-    // Double-click a drawing opens its style settings (TV parity).
+    // Double-click a drawing selects it.
     const handleDoubleClickDrawing = useCallback((e: React.MouseEvent, drawing: Drawing) => {
         e.stopPropagation();
         setSelectedIds([drawing.id]);
-        openSettingsFor(drawing.id, e.clientX, e.clientY);
-    }, [openSettingsFor]);
+    }, []);
 
     // ── Touch handling for drawing (single-finger = draw, long-press = context menu) ──
     const longPressTimerRef = useRef<number | null>(null);
@@ -1919,13 +1992,213 @@ setAllData(validData);
 
     useEffect(() => () => { clearLongPress(); }, [clearLongPress]);
 
+    // ── Placement cursor (TradingView aim model, touch only) ─────────────
+    // While a drawing tool is armed on a coarse pointer, single-finger drags
+    // move a decoupled cursor (blue dot + crosshair, rendered by CustomChart)
+    // and taps commit AT THE CURSOR — the finger never covers the target.
+    // Desktop mouse flow below is untouched (aimPlacement is false there).
+    // Pause replay the moment a drawing tool is armed (TV parity): the
+    // chart must not scroll new bars under the aiming finger, or the
+    // cursor and in-progress drawings visibly drift mid-gesture.
+    useEffect(() => {
+        if (activeTool !== 'cursor') setIsPlaying(false);
+    }, [activeTool]);
+
+    const resolvePlacementCursor = useCallback((x: number, y: number): PlacementCursorPoint | null => {
+        if (!chartRef.current || !candlestickSeriesRef.current) return null;
+        const c = getChartCoordinates(x, y);
+        if (!c) return null;
+        const r = snapPoint(x, y, c.time as number, c.price as number, c.logical);
+        // WYSIWYG dot: when magnet snaps, the dot must sit ON the snapped
+        // bar — not at the finger's x — or the drawing visibly shifts
+        // horizontally the moment it commits.
+        let cx = x;
+        if (r.snapped) {
+            const idx = Math.round((r.point as any).logical ?? (c.logical as number) ?? 0);
+            const bx = chartRef.current.timeScale().logicalToCoordinate(idx);
+            if (typeof bx === 'number' && Number.isFinite(bx)) cx = bx;
+        }
+        return {
+            x: cx,
+            y: r.snapped && r.snapY !== undefined ? r.snapY : y,
+            time: (r.point as any).time,
+            price: (r.point as any).price,
+            logical: (r.point as any).logical ?? (c.logical as number) ?? 0,
+            snapped: r.snapped,
+        };
+    }, [getChartCoordinates, snapPoint]);
+
+    const {
+        cursor: aimCursor, phase: aimPhase, cursorRef: aimCursorRef, phaseRef: aimPhaseRef,
+        beginAim, moveAim, endAim, setPhase: setAimPhase, reset: resetAim,
+    } = usePlacementCursor(
+        resolvePlacementCursor,
+        // Adaptive thumb gap: ~18% of chart height mid-chart, shrinking
+        // toward thumb clearance near the bottom edge. dimensions is
+        // declared below, so read it lazily at event time (see hook docs).
+        (fingerYPx: number) => computeAimGap(fingerYPx, dimensions.height),
+    );
+    // Latest-ref: resetDrawingInteractionState is declared above this hook
+    // but still needs to call resetAim. Reading resetAim directly up there
+    // hits its TDZ and crashes first render, so it goes through this ref.
+    useEffect(() => {
+        resetAimRef.current = resetAim;
+    }, [resetAim]);
+
+    const aimPlacement = activeTool !== 'cursor' && isCoarsePointer && !isSelectBarMode && !isLocked;
+
+    // Shared first-point assembly (tap-tap path below AND aim taps): tool
+    // style + long/short entry/target/stop defaults from the trailing
+    // 20-bar average range.
+    const makeDrawingProps = useCallback((point: any): any => {
+        const toolStyle = (toolDefaults as any)[activeTool] || {};
+        const props: any = withOrigin({
+            id: Date.now().toString(),
+            type: activeTool,
+            p1: point,
+            p2: point,
+            ...toolStyle,
+            color: toolStyle.color || currentColor || '#2962ff',
+        });
+        if (activeTool === 'long' || activeTool === 'short') {
+            const isLong = activeTool === 'long';
+            const entryPrice = point.price;
+            const rrRatio = toolStyle.rr2 || 2;
+            const visibleData = allData.slice(Math.max(0, currentIndex - 19), currentIndex + 1);
+            const avgRange = visibleData.length > 0
+                ? visibleData.reduce((sum, cc) => sum + (cc.high - cc.low), 0) / visibleData.length
+                : entryPrice * 0.005;
+            const defaultRisk = avgRange || entryPrice * 0.005;
+            props.entry = entryPrice;
+            props.target = isLong ? entryPrice + (defaultRisk * rrRatio) : entryPrice - (defaultRisk * rrRatio);
+            props.stop = isLong ? entryPrice - defaultRisk : entryPrice + defaultRisk;
+        }
+        return props;
+    }, [activeTool, toolDefaults, currentColor, withOrigin, allData, currentIndex]);
+
+    // Snap-enter haptic for the aim cursor (mirrors the drag-path feedback).
+    const noteAimSnap = useCallback((c: PlacementCursorPoint | null) => {
+        if (!c) return;
+        if (c.snapped && !snapHapticOnRef.current) { snapHapticOnRef.current = true; hapticTick(5); }
+        if (!c.snapped) snapHapticOnRef.current = false;
+    }, [hapticTick]);
+
+    // Arm a two-point stub at the aim cursor (tap-tap model): called from
+    // commitAimTap when the first tap lifts in phase aim-p1.
+    // One-click/text tools never enter this path.
+    const armAimStub = useCallback((): boolean => {
+        if (aimPhaseRef.current !== 'aim-p1') return false;
+        const tool = activeTool;
+        if (tool === 'horizontal' || tool === 'vertical' || tool === 'text') return false;
+        const c = aimCursorRef.current;
+        if (!c) return false;
+        const pt = { time: c.time, price: c.price, logical: c.logical };
+        const props = makeDrawingProps(pt);
+        // Pause autoplay the moment a drawing starts (TV parity).
+        setIsPlaying(false);
+        hapticTick(8);
+        setCurrentDrawing(props);
+        setMousePos({ x: c.x, y: c.y });
+        setAimPhase('aim-p2');
+        return true;
+    }, [aimPhaseRef, aimCursorRef, setAimPhase, activeTool, makeDrawingProps, setIsPlaying, hapticTick, setCurrentDrawing]);
+
+    // Commit a tap at the aim cursor: p1 for one-click/text/two-point tools,
+    // p2 finalize when a stub is armed.  Aim drags commit nothing.
+    const commitAimTap = useCallback(() => {
+        const c = aimCursorRef.current;
+        if (!c || aimPhaseRef.current === 'idle') return;
+        const pt = { time: c.time, price: c.price, logical: c.logical };
+        const tool = activeTool;
+        const afterCommit = () => {
+            if (stickyMode) setAimPhase('aim-p1');
+            else resetAim();
+        };
+        if (aimPhaseRef.current === 'aim-p1') {
+            if (tool === 'horizontal' || tool === 'vertical') {
+                const props = makeDrawingProps(pt);
+                const final: any = tool === 'horizontal'
+                    ? { ...props, p1: { ...props.p1, price: pt.price }, p2: { ...props.p2, price: pt.price } }
+                    : { ...props, p1: { ...props.p1, time: pt.time, logical: pt.logical }, p2: { ...props.p2, time: pt.time, logical: pt.logical } };
+                const next = [...drawings, withOrigin(final)];
+                setDrawings(next);
+                pushToHistory(next);
+                setSelectedIds([props.id]);
+                setSnapIndicator(null);
+                snapHapticOnRef.current = false;
+                hapticTick(8);
+                finishToolAfterDraw();
+                afterCommit();
+                return;
+            }
+            if (tool === 'text') {
+            const props = makeDrawingProps(pt);
+            props.text = props.text || 'Text';
+            const nextT = [...drawings, props];
+            setDrawings(nextT);
+            pushToHistory(nextT);
+            setSelectedIds([props.id]);
+            finishToolAfterDraw();
+            afterCommit();
+            return;
+        }
+        // Two-point tools: the first tap arms the stub at the cursor
+        // (tap-tap p1); the second tap finalizes via the aim-p2 path below.
+        armAimStub();
+        return;
+    }
+        const cur = currentDrawing;
+        if (!cur) { setAimPhase('aim-p1'); return; }
+        // Screen-space minimum extent: a second point landing within 6px of
+        // the anchor (finger jitter, not intent) keeps the preview armed
+        // instead of committing a dot-sized drawing. Matches the old
+        // release-distance rule, in the same screen space the dot shows in.
+        try {
+            const p1 = (cur as any).p1;
+            const p1x = chartRef.current?.timeScale()?.logicalToCoordinate?.(p1.logical ?? 0);
+            const p1y = candlestickSeriesRef.current?.priceToCoordinate?.(p1.price);
+            if (typeof p1x === 'number' && typeof p1y === 'number' && Number.isFinite(p1x) && Number.isFinite(p1y)) {
+                if (Math.hypot(c.x - p1x, c.y - p1y) < 6) return;
+            }
+        } catch { /* fall through to the data guard below */ }
+        const tdx = (pt.logical ?? 0) - ((cur as any).p1.logical ?? 0);
+        const tdy = (pt.price ?? 0) - ((cur as any).p1.price ?? 0);
+        // Tap on the anchor keeps the preview armed (same guard as tap-tap).
+        if (Math.abs(tdx) < 0.5 && Math.abs(tdy) < 1e-9) return;
+        let finalized: any;
+        if (cur.type === 'long' || cur.type === 'short') {
+            const isLong = cur.type === 'long';
+            const entryPrice = (cur as any).entry ?? (cur as any).p1.price;
+            const mousePriceDist = Math.abs(pt.price - entryPrice);
+            const defaults = (toolDefaults as any)[cur.type] || {};
+            const rrRatio = defaults.rr2 || 2;
+            const visibleData = allData.slice(Math.max(0, currentIndex - 19), currentIndex + 1);
+            const avgRange = visibleData.length > 0 ? visibleData.reduce((sum, cc) => sum + (cc.high - cc.low), 0) / visibleData.length : entryPrice * 0.005;
+            const risk = mousePriceDist > 0 ? mousePriceDist : (avgRange || entryPrice * 0.005);
+            finalized = { ...cur, p2: pt, target: isLong ? entryPrice + (risk * rrRatio) : entryPrice - (risk * rrRatio), stop: isLong ? entryPrice - risk : entryPrice + risk };
+        } else {
+            finalized = { ...cur, p2: pt };
+        }
+        const next = [...drawings, withOrigin(finalized)];
+        setDrawings(next);
+        pushToHistory(next);
+        setSelectedIds([cur.id]);
+        setCurrentDrawing(null);
+        setSnapIndicator(null);
+        snapHapticOnRef.current = false;
+        hapticTick(8);
+        finishToolAfterDraw();
+        afterCommit();
+    }, [aimCursorRef, aimPhaseRef, setAimPhase, resetAim, activeTool, makeDrawingProps, drawings, withOrigin, pushToHistory, setSelectedIds, setCurrentDrawing, finishToolAfterDraw, setIsPlaying, hapticTick, toolDefaults, allData, currentIndex, stickyMode, currentDrawing, armAimStub]);
+
     const onTouchStart = useCallback((e: React.TouchEvent) => {
-        if ((e.target as Element)?.closest?.('[data-drawing-toolbar], [data-drawing-settings]')) return;
+        if ((e.target as Element)?.closest?.('[data-drawing-toolbar]')) return;
         // Two-finger tap = cancel the in-progress drawing (standard TV gesture).
-        if (e.touches.length === 2 && currentDrawing) {
+        if (e.touches.length === 2 && (currentDrawing || aimPhaseRef.current !== 'idle')) {
             setCurrentDrawing(null);
             placingOneClickRef.current = null;
             setSnapIndicator(null);
+            resetAim();
             clearLongPress();
             setDragState(null);
             setDragStartPos(null);
@@ -1969,7 +2242,10 @@ setAllData(validData);
             }
             lastEmptyTapRef.current = { t: nowEmpty, x: touch.clientX, y: touch.clientY };
         }
-        longPressTimerRef.current = window.setTimeout(() => {
+        // While aiming, press-hold-drag IS the gesture (no hold-to-cancel);
+        // two-finger tap and the chip X remain the touch cancels. The timer
+        // stays for cursor mode (select-on-hold) and desktop.
+        if (!aimPlacement) longPressTimerRef.current = window.setTimeout(() => {
             longPressTriggeredRef.current = true;
             // A horizontal/vertical placement in progress survives the hold:
             // the ghost stays armed so lifting the finger still places the
@@ -2018,6 +2294,20 @@ setAllData(validData);
             if (selectBarIndex !== foundIdx) setSelectBarIndex(foundIdx);
             return;
         }
+        if (aimPlacement && !dragState) {
+            // Tap-tap model (touch): touch-down only seeds the aim cursor.
+            // The first tap arms p1 on lift (commitAimTap), the second tap
+            // finalizes p2; drags only move the cursor, nothing arms here.
+            // One-click/text tools only seed the cursor here — their tap
+            // commits on lift via commitAimTap.
+            snapHapticOnRef.current = false;
+            const ac = beginAim(touch.identifier, coords.x, coords.y);
+            if (ac) {
+                setMousePos({ x: ac.x, y: ac.y });
+                noteAimSnap(ac);
+            }
+            return;
+        }
         if (currentDrawing && (currentDrawing.type !== 'horizontal' && currentDrawing.type !== 'vertical')) {
             // Second tap finalizes AT this tap (tap-tap drawing). Rebase p2
             // onto the tap point; a tap on the anchor keeps the preview armed.
@@ -2039,7 +2329,7 @@ setAllData(validData);
             // A tap that began on a drawing already selected it in DrawingLayer;
             // don't immediately deselect it (and let the chart pan from there).
             const startedOnDrawing = (e.target as Element)?.closest?.('[data-drawing-hit]');
-            const startedOnToolbar = (e.target as Element)?.closest?.('[data-drawing-toolbar], [data-drawing-settings]');
+            const startedOnToolbar = (e.target as Element)?.closest?.('[data-drawing-toolbar]');
             if (selectedDrawingId && !startedOnDrawing && !startedOnToolbar) setSelectedIds([]);
             return;
         }
@@ -2051,39 +2341,16 @@ setAllData(validData);
         setSnapIndicator(snapResT.snapped && snapResT.snapY !== undefined ? { x: coords.x, y: snapResT.snapY } : null);
         if (snapResT.snapped && !snapHapticOnRef.current) { snapHapticOnRef.current = true; hapticTick(5); }
         if (!snapResT.snapped) snapHapticOnRef.current = false;
-        const toolStyle = (toolDefaults as any)[activeTool] || {};
-        let drawingProps: any = withOrigin({
-            id: Date.now().toString(),
-            type: activeTool,
-            p1: snapped,
-            p2: snapped,
-            ...toolStyle,
-            color: toolStyle.color || currentColor || '#2962ff',
-        });
+        let drawingProps: any = makeDrawingProps(snapped);
         // Pause autoplay the moment a drawing starts (TV parity) + anchor tick.
         setIsPlaying(false);
         hapticTick(8);
-        if (activeTool === 'long' || activeTool === 'short') {
-            const isLong = activeTool === 'long';
-            const entryPrice = snapped.price;
-            const defaults = toolStyle;
-            const rrRatio = defaults.rr2 || 2;
-            const visibleData = allData.slice(Math.max(0, currentIndex - 19), currentIndex + 1);
-            const avgRange = visibleData.length > 0
-                ? visibleData.reduce((sum, c) => sum + (c.high - c.low), 0) / visibleData.length
-                : entryPrice * 0.005;
-            const defaultRisk = avgRange || entryPrice * 0.005;
-            drawingProps.entry = entryPrice;
-            drawingProps.target = isLong ? entryPrice + (defaultRisk * rrRatio) : entryPrice - (defaultRisk * rrRatio);
-            drawingProps.stop = isLong ? entryPrice - defaultRisk : entryPrice + defaultRisk;
-        }
         if (activeTool === 'text') {
             drawingProps.text = drawingProps.text || 'Text';
             const nextT = [...drawings, drawingProps];
             setDrawings(nextT);
             pushToHistory(nextT);
             setSelectedIds([drawingProps.id]);
-            setDrawingSettings({ x: coords.clientX, y: coords.clientY, id: drawingProps.id });
             finishToolAfterDraw();
             return;
         }
@@ -2092,7 +2359,7 @@ setAllData(validData);
         // remember the in-progress placement so a hold-aim never discards it.
         placingOneClickRef.current = (activeTool === 'horizontal' || activeTool === 'vertical') ? activeTool : null;
         setMousePos({ x: coords.x, y: coords.y });
-    }, [getTouchCoords, getChartCoordinates, getSnappedPoint, snapPoint, activeTool, currentDrawing, drawings, isSelectBarMode, allData, currentIndex, isLocked, selectedDrawingId, selectedIds, selectBarIndex, toolDefaults, currentColor, hoveredDrawingId, pushToHistory, addToast, clearLongPress, finishToolAfterDraw, withOrigin, hapticTick]);
+    }, [getTouchCoords, getChartCoordinates, getSnappedPoint, snapPoint, activeTool, currentDrawing, drawings, isSelectBarMode, allData, currentIndex, isLocked, selectedDrawingId, selectedIds, selectBarIndex, toolDefaults, currentColor, hoveredDrawingId, pushToHistory, addToast, clearLongPress, finishToolAfterDraw, withOrigin, hapticTick, aimPlacement, dragState, beginAim, noteAimSnap, makeDrawingProps, aimPhaseRef, resetAim]);
 
     const onTouchMove = useCallback((e: React.TouchEvent) => {
         // Second finger down mid-gesture (pinch) cancels any drawing drag so
@@ -2116,6 +2383,18 @@ setAllData(validData);
         if (isSelectBarMode) {
             const idx = Math.max(0, Math.min(allData.length - 1, Math.round((chartCoords.logical as number) ?? 0)));
             if (selectBarIndex !== idx) setSelectBarIndex(idx);
+            return;
+        }
+        if (aimPlacement && !dragState) {
+            // Aim drag: move the decoupled cursor (magnet applied inside the
+            // resolver). Tap-tap model: nothing arms or commits on move; the
+            // first tap's lift arms p1 and the ghost follows after that.
+            const mc = moveAim(touch.identifier, coords.x, coords.y);
+            if (mc) {
+                setMousePos({ x: mc.x, y: mc.y });
+                noteAimSnap(mc);
+            }
+            queueTick();
             return;
         }
         if (dragState && dragStartPos) {
@@ -2197,7 +2476,7 @@ setAllData(validData);
             }
             queueTick();
         }
-    }, [getTouchCoords, getChartCoordinates, getSnappedPoint, snapPoint, activeTool, dragState, dragStartPos, currentDrawing, allData, currentIndex, toolDefaults, clearLongPress, queueTick, hapticTick]);
+    }, [getTouchCoords, getChartCoordinates, getSnappedPoint, snapPoint, activeTool, dragState, dragStartPos, currentDrawing, allData, currentIndex, toolDefaults, clearLongPress, queueTick, hapticTick, aimPlacement, moveAim, noteAimSnap, aimPhaseRef]);
 
     const onTouchEnd = useCallback((e: React.TouchEvent) => {
         clearLongPress();
@@ -2217,6 +2496,23 @@ setAllData(validData);
                 setIsSelectBarMode(false);
                 setSelectBarIndex(null);
             }
+            longPressTriggeredRef.current = false;
+            setDragState(null);
+            setDragStartPos(null);
+            return;
+        }
+        // Placement-cursor model (touch): taps commit at the cursor — the
+        // first tap arms p1, the second tap finalizes p2 (tap-tap). Drags
+        // only moved the cursor, so a drag-lift arms p1 at the lift point.
+        if (aimPlacement && !dragState) {
+            const lift = e.changedTouches[0];
+            const liftCoords = lift ? getTouchCoords(lift) : null;
+            const kind = lift && liftCoords ? endAim(lift.identifier, liftCoords.x, liftCoords.y) : null;
+            // Taps route through commitAimTap (p1 arm / h-v-text / p2
+            // finalize). Skip when another finger is still down —
+            // pinch/multi-touch contaminates the gesture and must never
+            // commit.
+            if (kind && e.touches.length === 0) commitAimTap();
             longPressTriggeredRef.current = false;
             setDragState(null);
             setDragStartPos(null);
@@ -2266,13 +2562,12 @@ setAllData(validData);
             touchStartDrawingRef.current = null;
             return;
         }
-        // Tap again on an already-selected drawing = open settings (TV "edit").
+        // Tap again on an already-selected drawing = re-affirm selection.
         // Drags (moved) fall through to the drag-commit path instead.
         const tapInfo = touchStartDrawingRef.current;
         touchStartDrawingRef.current = null;
         if (wasTap && tapDuration < 500 && tapInfo?.wasSelected && activeTool === 'cursor' && !currentDrawing) {
-            const t = e.changedTouches[0];
-            if (t) openSettingsFor(tapInfo.id, t.clientX, Math.max(0, t.clientY - 40));
+            setSelectedIds([tapInfo.id]);
             setDragState(null);
             setDragStartPos(null);
             dragMovedRef.current = false;
@@ -2298,9 +2593,11 @@ setAllData(validData);
                     hapticTick(8);
                     finishToolAfterDraw();
                 } else if (!isOneClickTool) {
-                    // Lifted finger without dragging: discard the zero-length
-                    // stub but keep the tool armed for a real tap-tap attempt.
-                    setCurrentDrawing(null);
+                    // Lifted finger without dragging: KEEP the stub armed so
+                    // the next tap finalizes tap-tap (mirrors desktop
+                    // mouse-up, which never discards). Discarding here made
+                    // touch tap-tap impossible — the stub never survived to
+                    // the second tap. A tap on the anchor keeps it armed.
                 }
             }
         }
@@ -2308,7 +2605,7 @@ setAllData(validData);
         setDragStartPos(null);
         setSnapIndicator(null);
         snapHapticOnRef.current = false;
-    }, [clearLongPress, dragState, drawings, currentDrawing, mousePos, pushToHistory, finishToolAfterDraw, isSelectBarMode, selectBarIndex, activeTool, openSettingsFor, withOrigin, hapticTick, getTouchCoords, getChartCoordinates, snapPoint]);
+    }, [clearLongPress, dragState, drawings, currentDrawing, mousePos, pushToHistory, finishToolAfterDraw, isSelectBarMode, selectBarIndex, activeTool, withOrigin, hapticTick, getTouchCoords, getChartCoordinates, snapPoint, aimPlacement, endAim, commitAimTap]);
 
     const [tick, setTick] = useState(0);
     const [dimensions, setDimensions] = useState({ width: 0, height: 0 });
@@ -2424,6 +2721,12 @@ setAllData(validData);
         if (chartRef.current) chartRef.current.timeScale().scrollToRealtime();
         setIsJumpSheetOpen(false);
     }, [allData.length]);
+
+    // Select-bar mouse tap tracking: mouse-down only previews the cut line,
+    // mouse-up commits on a tap (<8px). This keeps hover-then-click working
+    // on drawings (which the canvas never sees) while preserving
+    // drag-to-preview without cutting early (TradingView confirm model).
+    const selectBarMouseDownRef = useRef<{ x: number; y: number } | null>(null);
 
     // Long-press the step-back button = restart from bar 0 (saves dock space).
     const dockLpTimer = useRef<number | null>(null);
@@ -2576,10 +2879,11 @@ setAllData(validData);
 
             // Escape to deselect or exit modes
             if (e.code === 'Escape') {
-                setDrawingSettings(null);
+                setStyleDrawer(null);
                 setSelectedIds([]);
                 setCurrentDrawing(null); // Cancel active drawing
                 placingOneClickRef.current = null;
+                resetAim();
                 setIsSelectBarMode(false);
                 setActiveTool('cursor');
             }
@@ -2587,135 +2891,7 @@ setAllData(validData);
 
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [centerChart, magnetMode, isLocked, selectedIds, handleUndo, handleRedo, drawings, pushToHistory, addToast, duplicateSelected, clipboard, mousePos, handlePasteDrawing]);
-
-    // ── Drawing settings popover content (TV style dialog: dbl-click / right-click → Settings) ──
-    const drawingSettingsPopover = drawingSettings ? (() => {
-        const sd = drawings.find(d => d.id === drawingSettings.id);
-        if (!sd) return null;
-        const vw = typeof window !== 'undefined' ? window.innerWidth : 400;
-        const vh = typeof window !== 'undefined' ? window.innerHeight : 600;
-        const px = Math.max(8, Math.min(drawingSettings.x, vw - 272));
-        const py = Math.max(8, Math.min(drawingSettings.y, vh - 320));
-        const entry = sd.entry ?? sd.p1.price;
-        const stop = sd.stop ?? entry;
-        const risk = Math.abs(entry - stop);
-        const curRR = risk > 0 ? Math.abs((sd.target ?? entry) - entry) / risk : 2;
-        const applyRR = (rr: number) => {
-            if (!isFinite(rr) || rr <= 0) return;
-            const r = risk || Math.abs(entry) * 0.005 || 1;
-            const isLong = sd.type === 'long';
-            updateDrawingProperty(sd.id, {
-                target: isLong ? entry + r * rr : entry - r * rr,
-                stop: isLong ? entry - r : entry + r,
-            });
-        };
-        const FIB_PRESETS = [0, 0.236, 0.382, 0.5, 0.618, 0.65, 0.786, 1, 1.272, 1.618];
-        const activeFibLevels: number[] = Array.isArray((sd as any).fibLevels) && (sd as any).fibLevels.length > 0
-            ? [...(sd as any).fibLevels]
-            : [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
-        const toggleFibLevel = (lv: number) => {
-            const has = activeFibLevels.some(v => Math.abs(v - lv) < 1e-9);
-            const next = has ? activeFibLevels.filter(v => Math.abs(v - lv) >= 1e-9) : [...activeFibLevels, lv].sort((a, b) => a - b);
-            if (next.length === 0) return;
-            updateDrawingProperty(sd.id, { fibLevels: next } as any);
-        };
-        // Mobile bottom-sheet (TV): thumb-reachable, never under the finger.
-        const sheetMode = isCoarsePointer;
-        return (
-            <>
-                <div className="fixed inset-0 z-[540]" onClick={() => setDrawingSettings(null)} />
-                <div className={sheetMode
-                    ? `fixed z-[550] left-0 right-0 bottom-0 rounded-t-3xl border-t shadow-2xl p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] max-h-[72vh] overflow-y-auto overscroll-contain custom-scrollbar ${isDarkMode ? 'bg-[#141416] border-white/10 text-zinc-200' : 'bg-white border-slate-200 text-slate-700'}`
-                    : `fixed z-[550] w-[264px] rounded-2xl border shadow-2xl p-2.5 max-h-[min(68vh,360px)] overflow-y-auto overscroll-contain custom-scrollbar ${isDarkMode ? 'bg-[#18181b] border-white/10 text-zinc-200' : 'bg-white border-slate-200 text-slate-700'}`} style={sheetMode ? undefined : { left: px, top: py }}>
-                    <div className="flex items-center justify-between mb-1.5">
-                        <span className="text-[10px] font-black uppercase tracking-widest opacity-50">Drawing settings · {TOOL_LABELS[sd.type] || sd.type}</span>
-                        <button onClick={() => setDrawingSettings(null)} aria-label="Close settings" className="min-w-[44px] min-h-[44px] -mr-2 rounded-xl flex items-center justify-center opacity-70 hover:opacity-100 touch-manipulation"><X size={16} /></button>
-                    </div>
-                    <div className="text-[10px] font-bold mb-1 opacity-60 leading-none">Color</div>
-                    <div className="flex flex-wrap gap-1.5 mb-2">
-                        {['#2962ff', '#FF4F01', '#10b981', '#ef4444', '#f59e0b', '#8b5cf6', '#ec4899', '#787b86', '#ffffff', '#000000'].map(c => (
-                            <button key={c} onClick={() => updateDrawingProperty(sd.id, { color: c })} aria-label={`Color ${c}`} className={`w-9 h-10 rounded-xl ring-1 ring-inset touch-manipulation ${sd.color === c ? 'ring-2 ring-[#2962ff] scale-[1.04]' : (isDarkMode ? 'ring-white/10' : 'ring-slate-300')}`} style={{ backgroundColor: c }} />
-                        ))}
-                    </div>
-                    {sd.type !== 'text' && (
-                        <>
-                            <div className="text-[10px] font-bold mb-1 opacity-60 leading-none">Width</div>
-                            <div className="flex gap-1.5 mb-2">
-                                {[1, 2, 3, 4].map(w => (
-                                    <button key={w} onClick={() => updateDrawingProperty(sd.id, { strokeWidth: w })} className={`flex-1 min-h-[44px] py-2 rounded-xl text-xs font-bold touch-manipulation ${(sd.strokeWidth || 1) === w ? 'bg-[#2962ff] text-white' : (isDarkMode ? 'bg-white/[0.06] hover:bg-white/10' : 'bg-slate-100 hover:bg-slate-200')}`}>{w}px</button>
-                                ))}
-                            </div>
-                            <div className="text-[10px] font-bold mb-1 opacity-60 leading-none">Style</div>
-                            <div className="flex gap-1.5 mb-2">
-                                {(['solid', 'dashed', 'dotted'] as const).map(st => (
-                                    <button key={st} onClick={() => updateDrawingProperty(sd.id, { strokeStyle: st })} className={`flex-1 min-h-[44px] py-2 rounded-xl text-xs font-bold capitalize touch-manipulation ${(sd.strokeStyle || 'solid') === st ? 'bg-[#2962ff] text-white' : (isDarkMode ? 'bg-white/[0.06] hover:bg-white/10' : 'bg-slate-100 hover:bg-slate-200')}`}>{st === 'solid' ? 'Line' : st}</button>
-                                ))}
-                            </div>
-                        </>
-                    )}
-                    {(sd.type === 'trendline' || sd.type === 'ray') && (
-                        <div className="flex gap-1 mb-1.5">
-                            <button onClick={() => updateDrawingProperty(sd.id, { extendLeft: !sd.extendLeft })} className={`flex-1 min-h-[44px] py-2 rounded-xl text-xs font-bold touch-manipulation ${sd.extendLeft ? 'bg-[#2962ff] text-white' : (isDarkMode ? 'bg-white/[0.06] hover:bg-white/10' : 'bg-slate-100 hover:bg-slate-200')}`}>Extend ←</button>
-                            <button onClick={() => updateDrawingProperty(sd.id, { extendRight: !sd.extendRight })} className={`flex-1 min-h-[44px] py-2 rounded-xl text-xs font-bold touch-manipulation ${sd.extendRight ? 'bg-[#2962ff] text-white' : (isDarkMode ? 'bg-white/[0.06] hover:bg-white/10' : 'bg-slate-100 hover:bg-slate-200')}`}>Extend →</button>
-                        </div>
-                    )}
-                    {sd.type === 'rect' && (
-                        <button onClick={() => updateDrawingProperty(sd.id, { fillVisible: sd.fillVisible === false })} className={`w-full min-h-[44px] py-2 mb-2 rounded-xl text-xs font-bold touch-manipulation ${sd.fillVisible !== false ? 'bg-[#2962ff] text-white' : (isDarkMode ? 'bg-white/[0.06] hover:bg-white/10' : 'bg-slate-100 hover:bg-slate-200')}`}>Fill {sd.fillVisible !== false ? 'on' : 'off'}</button>
-                    )}
-                    {(sd.type === 'long' || sd.type === 'short') && (
-                        <div className="flex items-center gap-1.5 mb-1.5">
-                            <span className="text-[10px] font-bold opacity-60">R:R</span>
-                            <input key={sd.id + curRR.toFixed(2)} defaultValue={curRR.toFixed(2)} inputMode="decimal" className={`w-16 px-2 py-1 rounded-lg text-[11px] font-bold outline-none ${isDarkMode ? 'bg-white/[0.06] border border-white/10' : 'bg-slate-100 border border-slate-200'}`} onBlur={(e) => applyRR(parseFloat(e.target.value))} onKeyDown={(e) => { if (e.key === 'Enter') applyRR(parseFloat((e.target as HTMLInputElement).value)); }} />
-                            <span className="text-[10px] opacity-50 leading-none">drag TP/SL</span>
-                        </div>
-                    )}
-                    {sd.type === 'text' && (
-                        <div className="mb-1.5">
-                            <input defaultValue={sd.text || 'Text'} className={`w-full px-2 py-1 mb-1 rounded-lg text-xs font-bold outline-none ${isDarkMode ? 'bg-white/[0.06] border border-white/10' : 'bg-slate-100 border border-slate-200'}`} onBlur={(e) => updateDrawingProperty(sd.id, { text: e.target.value || 'Text' })} onKeyDown={(e) => { if (e.key === 'Enter') updateDrawingProperty(sd.id, { text: (e.target as HTMLInputElement).value || 'Text' }); }} />
-                            <div className="flex gap-1">
-                                {[12, 14, 18, 24].map(fs => (
-                                    <button key={fs} onClick={() => updateDrawingProperty(sd.id, { fontSize: fs })} className={`flex-1 min-h-[44px] py-2 rounded-xl text-xs font-bold touch-manipulation ${(sd.fontSize || 14) === fs ? 'bg-[#2962ff] text-white' : (isDarkMode ? 'bg-white/[0.06] hover:bg-white/10' : 'bg-slate-100 hover:bg-slate-200')}`}>{fs}</button>
-                                ))}
-                            </div>
-                        </div>
-                    )}
-                    {sd.type === 'fib' && (
-                        <>
-                            <div className="text-[10px] font-bold mb-1 opacity-60 leading-none">Levels (tap to toggle)</div>
-                            <div className="flex flex-wrap gap-1.5 mb-2">
-                                {FIB_PRESETS.map(lv => {
-                                    const on = activeFibLevels.some(v => Math.abs(v - lv) < 1e-9);
-                                    return (
-                                        <button key={lv} onClick={() => toggleFibLevel(lv)} className={`min-h-[40px] px-2.5 rounded-xl text-[11px] font-black tabular-nums touch-manipulation ${on ? 'bg-[#2962ff] text-white' : (isDarkMode ? 'bg-white/[0.06] text-zinc-400' : 'bg-slate-100 text-slate-500')}`}>
-                                            {(lv * 100).toFixed(lv < 1 ? 1 : 0)}%
-                                        </button>
-                                    );
-                                })}
-                            </div>
-                        </>
-                    )}
-                    {/* Per-drawing timeframe sync (TV): off = only on its home chart */}
-                    <button
-                        onClick={() => {
-                            const turningOff = (sd as any).syncAllTimeframes !== false;
-                            updateDrawingProperty(sd.id, turningOff
-                                ? ({ syncAllTimeframes: false, originKey: symbolTfKey } as any)
-                                : ({ syncAllTimeframes: true } as any));
-                        }}
-                        className={`w-full min-h-[44px] py-2 mb-2 rounded-xl text-xs font-bold touch-manipulation ${(sd as any).syncAllTimeframes !== false ? 'bg-[#2962ff] text-white' : (isDarkMode ? 'bg-white/[0.06] hover:bg-white/10' : 'bg-slate-100 hover:bg-slate-200')}`}
-                    >
-                        {(sd as any).syncAllTimeframes !== false ? 'Synced across timeframes ✓' : 'Only on this chart'}
-                    </button>
-                    <div className="flex gap-1.5 mt-1">
-                        <button onClick={() => { handleDuplicateDrawing(sd); setDrawingSettings(null); }} className={`flex-1 min-h-[48px] py-2 rounded-xl text-xs font-bold touch-manipulation ${isDarkMode ? 'bg-white/[0.06] hover:bg-white/10' : 'bg-slate-100 hover:bg-slate-200'}`}>Duplicate</button>
-                        <button onClick={() => { updateDrawingProperty(sd.id, { isLocked: !sd.isLocked }); }} className={`flex-1 min-h-[48px] py-2 rounded-xl text-xs font-bold touch-manipulation ${isDarkMode ? 'bg-white/[0.06] hover:bg-white/10' : 'bg-slate-100 hover:bg-slate-200'}`}>{sd.isLocked ? 'Unlock' : 'Lock'}</button>
-                        <button onClick={() => { const next = drawings.filter(d => d.id !== sd.id); setDrawings(next); pushToHistory(next); setSelectedIds([]); setDrawingSettings(null); }} className="flex-1 min-h-[48px] py-2 rounded-xl text-xs font-bold touch-manipulation text-rose-500 hover:bg-rose-500/10">Delete</button>
-                    </div>
-                </div>
-            </>
-        );
-    })() : null;
+    }, [centerChart, magnetMode, isLocked, selectedIds, handleUndo, handleRedo, drawings, pushToHistory, addToast, duplicateSelected, clipboard, mousePos, handlePasteDrawing, resetAim]);
 
 
     return (
@@ -2819,11 +2995,11 @@ setAllData(validData);
                         {isTFMenuOpen && (
                             <>
                                 <div className="fixed inset-0 z-40" onClick={() => setIsTFMenuOpen(false)} />
-                                <div className={`absolute top-full right-0 mt-2 w-44 border rounded-2xl shadow-2xl p-2 z-[100] ${isDarkMode ? 'bg-black border-zinc-700' : 'bg-white border-slate-200'}`}>
+                                <div className={`absolute top-full left-1/2 -translate-x-1/2 mt-2 w-16 rounded-2xl border shadow-2xl p-1.5 z-[100] backdrop-blur-xl animate-sheet-fade origin-top ${isDarkMode ? 'bg-black/85 border-white/10' : 'bg-white border-slate-200'}`}>
                                     {['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'].map(tf => (
-                                        <button key={tf} onClick={() => { setTimeframe(tf); setIsTFMenuOpen(false); handleFetchActiveSourceData(undefined, tf); }} className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-left ${timeframe === tf ? 'bg-[#FF4F01] text-white' : (isDarkMode ? 'text-zinc-400 hover:bg-white/5 hover:text-white' : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900')}`}>
-                                            <span className="text-xs sm:text-sm font-bold">{tf}</span>
-                                            {timeframe === tf && <Check size={14} className="text-white" />}
+                                        <button key={tf} onClick={() => { setTimeframe(tf); setIsTFMenuOpen(false); handleFetchActiveSourceData(undefined, tf); }} className={`w-full flex items-center justify-center gap-1 px-1 py-2 rounded-xl ${timeframe === tf ? 'bg-[#FF4F01] text-white' : (isDarkMode ? 'text-zinc-400 hover:bg-white/5 hover:text-white' : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900')}`}>
+                                            <span className="text-[11px] font-bold">{tf}</span>
+                                            {timeframe === tf && <Check size={12} className="text-white shrink-0" />}
                                         </button>
                                     ))}
                                 </div>
@@ -2847,7 +3023,7 @@ setAllData(validData);
                 <div
                     ref={chartContainerRef}
                     className="relative flex-1 w-full h-full min-h-0 min-w-0 outline-none"
-                    style={{ touchAction: activeTool !== 'cursor' ? 'none' : 'pan-y' }}
+                    style={{ touchAction: (activeTool !== 'cursor' || isSelectBarMode) ? 'none' : 'pan-y' }}
                     onContextMenu={handleContextMenuInternal}
                     onMouseDown={onMouseDown}
                     onMouseMove={onMouseMove}
@@ -2863,7 +3039,7 @@ setAllData(validData);
                     clearDrawings={clearDrawings}
                     magnetMode={magnetMode}
                     toggleMagnetMode={toggleMagnetModeCb}
-                    isLocked={isLocked}
+                    isLocked={toolbarLocked}
                     toggleLocked={toggleLockedCb}
                     orientation={toolbarOrientation}
                     toggleOrientation={toggleToolbarOrientationCb}
@@ -2881,6 +3057,7 @@ setAllData(validData);
                     selectedDrawingId={selectedDrawingId}
                     selectedIds={selectedIds}
                     onDeleteSelected={deleteSelected}
+                    drawingsCount={drawings.length}
                     stickyMode={stickyMode}
                     toggleStickyMode={() => setStickyMode((v: boolean) => !v)}
                 />
@@ -2890,10 +3067,16 @@ setAllData(validData);
                         {isChartOpen && allData.length > 0 && activeTool !== 'cursor' && (
                             <div className="absolute top-2 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 pl-3 pr-1.5 py-1 rounded-full bg-[#2962ff] text-white shadow-lg shadow-black/40 max-w-[calc(100%-120px)]">
                                 <span className="text-[11px] font-bold whitespace-nowrap overflow-hidden text-ellipsis">
-                                    {TOOL_LABELS[activeTool] || activeTool} — tap {activeTool === 'horizontal' || activeTool === 'vertical' || activeTool === 'text' ? 'once' : 'two points'}
+                                    {TOOL_LABELS[activeTool] || activeTool} — {isCoarsePointer ? (
+                                        activeTool === 'horizontal' || activeTool === 'vertical' || activeTool === 'text'
+                                            ? 'tap to place'
+                                            : (aimPhase === 'aim-p2' ? 'tap to set point 2/2' : 'tap to set point 1/2')
+                                    ) : (
+                                        <>tap {activeTool === 'horizontal' || activeTool === 'vertical' || activeTool === 'text' ? 'once' : 'two points'}</>
+                                    )}
                                 </span>
                                 <button
-                                    onClick={() => { setActiveTool('cursor'); setCurrentDrawing(null); }}
+                                    onClick={() => { setActiveTool('cursor'); setCurrentDrawing(null); resetAim(); }}
                                     aria-label="Cancel drawing tool"
                                     className="w-7 h-7 grid place-items-center rounded-full bg-white/20 hover:bg-white/30 active:scale-95 touch-manipulation shrink-0"
                                 >
@@ -2902,22 +3085,49 @@ setAllData(validData);
                             </div>
                         )}
                         {/* Selection quick-actions (TV edit flyout): no long-press needed */}
-                        {isChartOpen && allData.length > 0 && selectedDrawing && activeTool === 'cursor' && !drawingSettings && !isSelectBarMode && (
-                            <div className={`absolute top-2 left-1/2 -translate-x-1/2 z-40 flex items-center gap-0.5 p-1 rounded-2xl border shadow-xl backdrop-blur-xl ${isDarkMode ? 'bg-black/85 border-white/10' : 'bg-white/90 border-slate-200'}`}>
+                        {isChartOpen && allData.length > 0 && selectedDrawing && activeTool === 'cursor' && !isSelectBarMode && !styleDrawer && (
+                            <div
+                                data-drawing-toolbar
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onTouchStart={(e) => e.stopPropagation()}
+                                onPointerDown={(e) => e.stopPropagation()}
+                                className={`absolute top-2 left-1/2 -translate-x-1/2 z-40 flex items-center gap-0.5 p-1 rounded-2xl border shadow-xl backdrop-blur-xl overflow-x-auto no-scrollbar ${isDarkMode ? 'bg-black/85 border-white/10' : 'bg-white/90 border-slate-200'}`}>
                                 <button
-                                    onClick={(e) => openSettingsFor(selectedDrawing.id, e.clientX || window.innerWidth / 2, e.clientY || 120)}
-                                    title="Drawing settings"
-                                    aria-label="Drawing settings"
-                                    className="min-w-[44px] min-h-[44px] px-2 flex flex-col items-center justify-center gap-0.5 rounded-xl text-[#2962ff] hover:bg-[#2962ff]/10 active:scale-95 touch-manipulation"
+                                    onClick={() => { setStyleDrawer('color'); hapticTick(8); }}
+                                    title="Line color"
+                                    aria-label="Line color"
+                                    className={`min-w-[44px] min-h-[44px] px-2 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl active:scale-95 touch-manipulation ${isDarkMode ? 'text-zinc-300 hover:bg-white/10' : 'text-slate-600 hover:bg-slate-100'}`}
                                 >
-                                    <SlidersHorizontal size={16} />
-                                    <span className="text-[8px] font-bold leading-none">Style</span>
+                                    <Palette size={16} />
+                                    <span className="text-[8px] font-bold leading-none">Color</span>
                                 </button>
+                                {selectedDrawing.type !== 'text' && (
+                                    <button
+                                        onClick={() => { setStyleDrawer('width'); hapticTick(8); }}
+                                        title="Line width"
+                                        aria-label="Line width"
+                                        className={`min-w-[44px] min-h-[44px] px-2 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl active:scale-95 touch-manipulation ${isDarkMode ? 'text-zinc-300 hover:bg-white/10' : 'text-slate-600 hover:bg-slate-100'}`}
+                                    >
+                                        <Minus size={16} strokeWidth={Math.min(4, Math.max(1.5, selectedDrawing.strokeWidth || 1))} />
+                                        <span className="text-[8px] font-bold leading-none">Width</span>
+                                    </button>
+                                )}
+                                {selectedDrawing.type !== 'text' && (
+                                    <button
+                                        onClick={() => { setStyleDrawer('style'); hapticTick(8); }}
+                                        title="Line style"
+                                        aria-label="Line style"
+                                        className={`min-w-[44px] min-h-[44px] px-2 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl active:scale-95 touch-manipulation ${isDarkMode ? 'text-zinc-300 hover:bg-white/10' : 'text-slate-600 hover:bg-slate-100'}`}
+                                    >
+                                        <span className={`w-4 border-t-[3px] border-current ${selectedDrawing.strokeStyle === 'dashed' ? 'border-dashed' : selectedDrawing.strokeStyle === 'dotted' ? 'border-dotted' : 'border-solid'}`} />
+                                        <span className="text-[8px] font-bold leading-none">Line</span>
+                                    </button>
+                                )}
                                 <button
                                     onClick={() => { updateDrawingProperty(selectedDrawing.id, { isLocked: !selectedDrawing.isLocked }); hapticTick(8); }}
                                     title={selectedDrawing.isLocked ? 'Unlock' : 'Lock'}
                                     aria-label={selectedDrawing.isLocked ? 'Unlock' : 'Lock'}
-                                    className={`min-w-[44px] min-h-[44px] px-2 flex flex-col items-center justify-center gap-0.5 rounded-xl active:scale-95 touch-manipulation ${isDarkMode ? 'text-zinc-300 hover:bg-white/10' : 'text-slate-600 hover:bg-slate-100'}`}
+                                    className={`min-w-[44px] min-h-[44px] px-2 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl active:scale-95 touch-manipulation ${isDarkMode ? 'text-zinc-300 hover:bg-white/10' : 'text-slate-600 hover:bg-slate-100'}`}
                                 >
                                     {selectedDrawing.isLocked ? <Lock size={16} /> : <Unlock size={16} />}
                                     <span className="text-[8px] font-bold leading-none">{selectedDrawing.isLocked ? 'Locked' : 'Lock'}</span>
@@ -2926,25 +3136,25 @@ setAllData(validData);
                                     onClick={() => { duplicateSelected(); hapticTick(8); addToast({ type: 'success', title: selectedIds.length > 1 ? `${selectedIds.length} drawings copied` : 'Drawing copied', message: 'Duplicate selected — drag it into place.' }); }}
                                     title="Duplicate"
                                     aria-label="Duplicate drawing"
-                                    className={`min-w-[44px] min-h-[44px] px-2 flex flex-col items-center justify-center gap-0.5 rounded-xl active:scale-95 touch-manipulation ${isDarkMode ? 'text-zinc-300 hover:bg-white/10' : 'text-slate-600 hover:bg-slate-100'}`}
+                                    className={`min-w-[44px] min-h-[44px] px-2 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl active:scale-95 touch-manipulation ${isDarkMode ? 'text-zinc-300 hover:bg-white/10' : 'text-slate-600 hover:bg-slate-100'}`}
                                 >
                                     <Copy size={16} />
                                     <span className="text-[8px] font-bold leading-none">Copy</span>
                                 </button>
                                 <button
-                                    onClick={() => { const n = selectedIds.length; deleteSelected(); hapticTick(8); addToast({ type: 'info', title: n > 1 ? `${n} drawings deleted` : 'Drawing deleted', message: 'Tap Undo in the toolbar to restore.' }); }}
+                                    onClick={() => { const n = selectedIds.length; deleteSelected(); setStyleDrawer(null); hapticTick(8); addToast({ type: 'info', title: n > 1 ? `${n} drawings deleted` : 'Drawing deleted', message: 'Tap Undo in the toolbar to restore.' }); }}
                                     title="Delete"
                                     aria-label="Delete drawing"
-                                    className="min-w-[44px] min-h-[44px] px-2 flex flex-col items-center justify-center gap-0.5 rounded-xl text-rose-500 hover:bg-rose-500/10 active:scale-95 touch-manipulation"
+                                    className="min-w-[44px] min-h-[44px] px-2 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl text-rose-500 hover:bg-rose-500/10 active:scale-95 touch-manipulation"
                                 >
                                     <Trash2 size={16} />
                                     <span className="text-[8px] font-bold leading-none">Delete</span>
                                 </button>
                                 <button
-                                    onClick={() => setSelectedIds([])}
+                                    onClick={() => { setSelectedIds([]); setStyleDrawer(null); }}
                                     title="Deselect"
                                     aria-label="Deselect drawing"
-                                    className={`min-w-[40px] min-h-[44px] px-1 flex flex-col items-center justify-center gap-0.5 rounded-xl active:scale-95 touch-manipulation ${isDarkMode ? 'text-zinc-500 hover:bg-white/10' : 'text-slate-400 hover:bg-slate-100'}`}
+                                    className={`min-w-[40px] min-h-[44px] px-1 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl active:scale-95 touch-manipulation ${isDarkMode ? 'text-zinc-500 hover:bg-white/10' : 'text-slate-400 hover:bg-slate-100'}`}
                                 >
                                     <X size={16} />
                                     <span className="text-[8px] font-bold leading-none">Close</span>
@@ -2973,7 +3183,9 @@ setAllData(validData);
                             hoveredDrawingId={hoveredDrawingId}
                             previewDrawing={currentDrawing}
                             previewMouse={mousePos}
-                            snapIndicator={snapIndicator}                        >
+                            snapIndicator={snapIndicator}
+                            placementCursor={aimCursor ? { x: aimCursor.x, y: aimCursor.y, snapped: aimCursor.snapped } : null}
+                        >
                             <DrawingLayer drawings={visibleDrawings} currentDrawing={currentDrawing} selectedDrawingId={selectedDrawingId} hoveredDrawingId={hoveredDrawingId} mousePos={mousePos} chart={chartRef.current} series={candlestickSeriesRef.current} containerWidth={dimensions.width - PRICE_SCALE_WIDTH} containerHeight={dimensions.height} activeTool={activeTool} isSelectBarMode={isSelectBarMode} onMouseDownHandle={handleMouseDownHandle} onSelectDrawing={handleSelectDrawing} onHoverDrawing={setHoveredDrawingId} onDoubleClickDrawing={handleDoubleClickDrawing} selectedIds={selectedIds} tick={tick} isLocked={isLocked} isDarkMode={isDarkMode} />
                         </CustomChart>
                     </ChartErrorBoundary>
@@ -3077,9 +3289,9 @@ setAllData(validData);
 
                 {/* TradingView-style Watchlist Sidebar — fixed overlay drawer on mobile */}
                 {isWatchlistOpen && (
-                    <div className="fixed inset-0 z-[65] lg:hidden bg-black/40 backdrop-blur-[1px]" onClick={() => setIsWatchlistOpen(false)} aria-hidden />
+                    <div className="fixed inset-0 z-[65] lg:hidden bg-black/50 backdrop-blur-[2px] animate-sheet-fade" onClick={() => setIsWatchlistOpen(false)} aria-hidden />
                 )}
-                <div className={`${isWatchlistOpen ? 'translate-x-0' : 'translate-x-full'} fixed lg:static inset-y-0 right-0 z-[70] [@media(orientation:landscape)]:z-[110] lg:z-auto w-[85vw] max-w-[320px] [@media(orientation:landscape)]:w-[70vw] [@media(orientation:landscape)]:max-w-[280px] lg:w-72 lg:max-w-none border-l flex flex-col overflow-hidden transition-transform duration-300 lg:shrink-0 ${isWatchlistOpen ? 'lg:w-72' : 'lg:w-0 lg:border-l-0'} ${isDarkMode ? 'bg-[#000000] border-[#27272a]' : 'bg-white border-slate-200'}`}>
+                <div className={`${isWatchlistOpen ? 'translate-x-0' : 'translate-x-full'} fixed lg:static inset-y-0 right-0 z-[70] [@media(orientation:landscape)]:z-[110] lg:z-auto w-[85vw] max-w-[320px] [@media(orientation:landscape)]:w-[70vw] [@media(orientation:landscape)]:max-w-[280px] lg:w-72 lg:max-w-none border-l flex flex-col overflow-hidden transition-transform duration-300 lg:shrink-0 shadow-[0_0_44px_rgba(0,0,0,0.55)] ${isWatchlistOpen ? 'lg:w-72' : 'lg:w-0 lg:border-l-0'} ${isDarkMode ? 'bg-black/90 backdrop-blur-2xl border-white/10' : 'bg-white border-slate-200'}`}>
                     <div className="p-4 border-b shrink-0 flex items-center justify-between">
                         <h3 className="font-bold text-sm">Watchlist</h3>
                         <button onClick={() => setIsWatchlistOpen(false)} className="opacity-50 hover:opacity-100"><X size={16} /></button>
@@ -3149,7 +3361,7 @@ setAllData(validData);
                             {isSpeedMenuOpen && (
                                 <>
                                     <div className="fixed inset-0 z-40" onClick={() => setIsSpeedMenuOpen(false)} />
-                                    <div className={`absolute bottom-full right-0 mb-4 w-48 border rounded-xl shadow-2xl p-2 z-50 ${isDarkMode ? 'bg-black border-zinc-800' : 'bg-white border-slate-200'}`}>
+                                    <div className={`absolute bottom-full right-0 mb-4 w-48 rounded-xl border shadow-2xl p-2 z-50 backdrop-blur-xl animate-sheet-fade origin-bottom ${isDarkMode ? 'bg-black/85 border-white/10' : 'bg-white border-slate-200'}`}>
                                         {[{ l: '0.5x', v: 1000 }, { l: '1.0x', v: 500 }, { l: '2.5x', v: 200 }, { l: '10x', v: 50 }].map(opt => (
                                             <button key={opt.v} onClick={() => { setPlaySpeed(opt.v); setIsSpeedMenuOpen(false); }} className={`w-full text-left px-3 py-2.5 rounded-lg text-xs font-bold flex items-center justify-between ${playSpeed === opt.v ? 'bg-[#FF4F01]/10 text-[#FF4F01]' : (isDarkMode ? 'text-zinc-400 hover:bg-white/5' : 'text-slate-600 hover:bg-slate-50')}`}><span>{opt.l}</span>{playSpeed === opt.v && <Check size={14} />}</button>
                                         ))}
@@ -3277,63 +3489,73 @@ setAllData(validData);
                     )}
                 </div>
             )}
-            {/* Mobile speed picker sheet (tap Zap) — direct pick beats cycling */}
-            {isSpeedSheetOpen && (
-                <>
-                    <div className="fixed inset-0 z-[500] bg-black/50" onClick={() => setIsSpeedSheetOpen(false)} />
-                    <div className={`fixed bottom-0 left-0 right-0 z-[510] rounded-t-3xl border-t p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] ${isDarkMode ? 'bg-[#141416] border-white/10' : 'bg-white border-slate-200'}`}>
-                        <div className="w-10 h-1 rounded-full mx-auto mb-3 bg-zinc-600/40" />
-                        <p className="text-[10px] font-black uppercase tracking-[0.2em] opacity-50 mb-2 text-center">Replay speed</p>
-                        <div className="grid grid-cols-4 gap-2">
-                            {[{ l: '0.5x', v: 1000 }, { l: '1.0x', v: 500 }, { l: '2.5x', v: 200 }, { l: '10x', v: 50 }].map(opt => (
-                                <button
-                                    key={opt.v}
-                                    onClick={() => { setPlaySpeed(opt.v); setIsSpeedSheetOpen(false); hapticTick(8); }}
-                                    className={`min-h-[52px] rounded-2xl text-sm font-black flex items-center justify-center gap-1.5 touch-manipulation active:scale-95 ${playSpeed === opt.v ? 'bg-[#FF4F01] text-white' : (isDarkMode ? 'bg-white/[0.06] text-zinc-200' : 'bg-slate-100 text-slate-700')}`}
-                                >
-                                    {opt.l}{playSpeed === opt.v && <Check size={14} />}
-                                </button>
-                            ))}
-                        </div>
-                    </div>
-                </>
-            )}
+            {/* Selection-pill style drawers: color stays open for live-trying,
+                width/style close on pick (single-tap actions). */}
+            <ColorDrawer
+                open={styleDrawer === 'color'}
+                onClose={() => setStyleDrawer(null)}
+                isDarkMode={isDarkMode}
+                subtitle={selectedIds.length > 1 ? `${selectedIds.length} drawings` : (selectedDrawing ? (TOOL_LABELS[selectedDrawing.type] || selectedDrawing.type) : undefined)}
+                value={selectedDrawing?.color || '#2962ff'}
+                onPick={(color) => applyStyleToSelection({ color })}
+                buzz={hapticTick}
+            />
+            <WidthDrawer
+                open={styleDrawer === 'width'}
+                onClose={() => setStyleDrawer(null)}
+                isDarkMode={isDarkMode}
+                subtitle={selectedIds.length > 1 ? `${selectedIds.length} drawings` : (selectedDrawing ? (TOOL_LABELS[selectedDrawing.type] || selectedDrawing.type) : undefined)}
+                value={selectedDrawing?.strokeWidth || 1}
+                onPick={(strokeWidth) => { applyStyleToSelection({ strokeWidth }); setStyleDrawer(null); hapticTick(8); }}
+            />
+            <LineStyleDrawer
+                open={styleDrawer === 'style'}
+                onClose={() => setStyleDrawer(null)}
+                isDarkMode={isDarkMode}
+                subtitle={selectedIds.length > 1 ? `${selectedIds.length} drawings` : (selectedDrawing ? (TOOL_LABELS[selectedDrawing.type] || selectedDrawing.type) : undefined)}
+                value={selectedDrawing?.strokeStyle || 'solid'}
+                onPick={(strokeStyle) => { applyStyleToSelection({ strokeStyle }); setStyleDrawer(null); hapticTick(8); }}
+            />
+            {/* Mobile speed picker sheet (tap Zap) — shared Drawer shell */}
+            <Drawer open={isSpeedSheetOpen} onClose={() => setIsSpeedSheetOpen(false)} title="Replay speed" isDarkMode={isDarkMode} maxHeight="max-h-[60dvh]">
+                <div className="grid grid-cols-4 gap-2">
+                    {[{ l: '0.5x', v: 1000 }, { l: '1.0x', v: 500 }, { l: '2.5x', v: 200 }, { l: '10x', v: 50 }].map(opt => (
+                        <button
+                            key={opt.v}
+                            onClick={() => { setPlaySpeed(opt.v); setIsSpeedSheetOpen(false); hapticTick(8); }}
+                            className={`min-h-[52px] rounded-2xl text-sm font-black flex items-center justify-center gap-1.5 touch-manipulation active:scale-95 transition-colors ${playSpeed === opt.v ? 'bg-[#FF4F01] text-white' : (isDarkMode ? 'bg-white/[0.06] text-zinc-200' : 'bg-slate-100 text-slate-700')}`}
+                        >
+                            {opt.l}{playSpeed === opt.v && <Check size={14} />}
+                        </button>
+                    ))}
+                </div>
+            </Drawer>
             {/* Mobile jump-to-bar sheet (tap the bar counter) */}
-            {isJumpSheetOpen && (
-                <>
-                    <div className="fixed inset-0 z-[500] bg-black/50" onClick={() => setIsJumpSheetOpen(false)} />
-                    <div className={`fixed bottom-0 left-0 right-0 z-[510] rounded-t-3xl border-t p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] ${isDarkMode ? 'bg-[#141416] border-white/10' : 'bg-white border-slate-200'}`}>
-                        <div className="w-10 h-1 rounded-full mx-auto mb-3 bg-zinc-600/40" />
-                        <p className="text-[10px] font-black uppercase tracking-[0.2em] opacity-50 mb-2 text-center">
-                            Jump to bar · {symbol} {timeframe}
-                        </p>
-                        <div className="flex gap-2 mb-2">
-                            <input
-                                value={jumpInput}
-                                onChange={(e) => setJumpInput(e.target.value.replace(/[^0-9]/g, ''))}
-                                inputMode="numeric"
-                                placeholder={`1 – ${allData.length}`}
-                                aria-label="Bar number"
-                                className={`flex-1 min-h-[52px] px-4 rounded-2xl text-base font-black tabular-nums outline-none ${isDarkMode ? 'bg-white/[0.06] border border-white/10 text-white' : 'bg-slate-100 border border-slate-200 text-slate-900'}`}
-                                onKeyDown={(e) => { if (e.key === 'Enter') jumpToBar(parseInt(jumpInput, 10) - 1); }}
-                            />
-                            <button
-                                onClick={() => jumpToBar(parseInt(jumpInput, 10) - 1)}
-                                className="min-h-[52px] px-6 rounded-2xl bg-[#FF4F01] text-white text-sm font-black touch-manipulation active:scale-95"
-                            >
-                                Go
-                            </button>
-                        </div>
-                        <div className="grid grid-cols-4 gap-2">
-                            <button onClick={() => jumpToBar(0)} className={`min-h-[48px] rounded-2xl text-xs font-black touch-manipulation active:scale-95 ${isDarkMode ? 'bg-white/[0.06] text-zinc-200' : 'bg-slate-100 text-slate-700'}`}>Start</button>
-                            <button onClick={() => jumpToBar(currentIndex - 50)} className={`min-h-[48px] rounded-2xl text-xs font-black touch-manipulation active:scale-95 ${isDarkMode ? 'bg-white/[0.06] text-zinc-200' : 'bg-slate-100 text-slate-700'}`}>−50</button>
-                            <button onClick={() => jumpToBar(currentIndex + 50)} className={`min-h-[48px] rounded-2xl text-xs font-black touch-manipulation active:scale-95 ${isDarkMode ? 'bg-white/[0.06] text-zinc-200' : 'bg-slate-100 text-slate-700'}`}>+50</button>
-                            <button onClick={jumpLive} className={`min-h-[48px] rounded-2xl text-xs font-black touch-manipulation active:scale-95 ${isDarkMode ? 'bg-white/[0.06] text-zinc-200' : 'bg-slate-100 text-slate-700'}`}>Live</button>
-                        </div>
-                    </div>
-                </>
-            )}
-            {drawingSettingsPopover}
+            <Drawer open={isJumpSheetOpen} onClose={() => setIsJumpSheetOpen(false)} title="Jump to bar" subtitle={`${symbol} · ${timeframe}`} isDarkMode={isDarkMode} maxHeight="max-h-[60dvh]">
+                <div className="flex gap-2 mb-2">
+                    <input
+                        value={jumpInput}
+                        onChange={(e) => setJumpInput(e.target.value.replace(/[^0-9]/g, ''))}
+                        inputMode="numeric"
+                        placeholder={`1 – ${allData.length}`}
+                        aria-label="Bar number"
+                        className={`flex-1 min-h-[52px] px-4 rounded-2xl text-base font-black tabular-nums outline-none ${isDarkMode ? 'bg-white/[0.06] border border-white/10 text-white' : 'bg-slate-100 border border-slate-200 text-slate-900'}`}
+                        onKeyDown={(e) => { if (e.key === 'Enter') jumpToBar(parseInt(jumpInput, 10) - 1); }}
+                    />
+                    <button
+                        onClick={() => jumpToBar(parseInt(jumpInput, 10) - 1)}
+                        className="min-h-[52px] px-6 rounded-2xl bg-[#FF4F01] text-white text-sm font-black touch-manipulation active:scale-95"
+                    >
+                        Go
+                    </button>
+                </div>
+                <div className="grid grid-cols-4 gap-2">
+                    <button onClick={() => jumpToBar(0)} className={`min-h-[48px] rounded-2xl text-xs font-black touch-manipulation active:scale-95 ${isDarkMode ? 'bg-white/[0.06] text-zinc-200' : 'bg-slate-100 text-slate-700'}`}>Start</button>
+                    <button onClick={() => jumpToBar(currentIndex - 50)} className={`min-h-[48px] rounded-2xl text-xs font-black touch-manipulation active:scale-95 ${isDarkMode ? 'bg-white/[0.06] text-zinc-200' : 'bg-slate-100 text-slate-700'}`}>−50</button>
+                    <button onClick={() => jumpToBar(currentIndex + 50)} className={`min-h-[48px] rounded-2xl text-xs font-black touch-manipulation active:scale-95 ${isDarkMode ? 'bg-white/[0.06] text-zinc-200' : 'bg-slate-100 text-slate-700'}`}>+50</button>
+                    <button onClick={jumpLive} className={`min-h-[48px] rounded-2xl text-xs font-black touch-manipulation active:scale-95 ${isDarkMode ? 'bg-white/[0.06] text-zinc-200' : 'bg-slate-100 text-slate-700'}`}>Live</button>
+                </div>
+            </Drawer>
         </div>
     );
 };

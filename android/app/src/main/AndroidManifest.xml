@@ -38,6 +38,14 @@
                 <data android:scheme="site.jfxjournal.app" android:host="ctrader" />
             </intent-filter>
 
+            <!-- Google sign-in return via Custom Tab: site.jfxjournal.app://auth-callback?code=... (Supabase redirectTo, PKCE exchange in-app) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="site.jfxjournal.app" android:host="auth-callback" />
+            </intent-filter>
+
         </activity>
 
         <provider

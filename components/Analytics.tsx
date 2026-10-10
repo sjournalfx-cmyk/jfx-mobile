@@ -1,27 +1,12 @@
-import React, { useMemo, useState, useEffect } from 'react';
+import React, { useMemo, useState, useEffect, useRef } from 'react';
 import { Trade, UserProfile, EASession, CashTransaction } from '../types';
 import {
     Info, Activity,
-    Target, LineChart, Shield, X, Printer, Gauge, Zap, LayoutDashboard, LayoutGrid, Coins, AlertTriangle, Lightbulb, CircleCheck, RotateCcw, HelpCircle
+    Target, LineChart, Shield, X, Printer, Zap, LayoutDashboard, LayoutGrid, Coins, AlertTriangle, Lightbulb, CircleCheck, RotateCcw, HelpCircle
 } from 'lucide-react';
 import { Tooltip } from './ui/Tooltip';
 import { normalizePlan } from '../lib/constants';
 
-
-import {
-    BarChart,
-    Bar,
-    XAxis,
-    YAxis,
-    CartesianGrid,
-    ResponsiveContainer,
-    Cell,
-    RadarChart,
-    PolarGrid,
-    PolarAngleAxis,
-    PolarRadiusAxis,
-    Radar
-} from 'recharts';
 
 import { PLByMindsetWidget } from './analytics/PLByMindsetWidget';
 
@@ -34,14 +19,13 @@ import { MomentumStreakWidget } from './analytics/MomentumStreakWidget';
 import { SymbolPerformanceWidget } from './analytics/SymbolPerformanceWidget';
 import { DrawdownOverTimeWidget } from './analytics/DrawdownOverTimeWidget';
 import { StrategyPerformancePieChart } from './analytics/StrategyPerformancePieChart';
-import { TradingMistakesBarChartWidget } from './analytics/TradingMistakesBarChartWidget';
 import { ComparisonView } from './analytics/ComparisonView';
 import { TradeGradeDistributionWidget } from './analytics/TradeGradeDistributionWidget';
 import { PsychologyAnalyzeLoader, PsychologyAnalyzeEmptyState } from './analytics/PsychologyAnalyzeState';
 import { TimeAnalysisMatrixWidget } from './analytics/TimeAnalysisMatrixWidget';
 import { DetailedStatistics } from './analytics/DetailedStatistics';
-import { PLByPlanAdherenceWidget } from './analytics/PLByPlanAdherenceWidget';
 import { CashTransactionsView } from './analytics/CashTransactionsView';
+import { ComplianceView } from './analytics/compliance/ComplianceView';
 import { useLocalStorage } from '../hooks/useLocalStorage';
 import { WidgetHelpDrawer } from './ui/WidgetHelpDrawer';
 import { resolveBridgeBackedInitialBalance } from '../lib/bridgeBalance';
@@ -221,30 +205,6 @@ const sanitizePsychologyContent = (content: string): string => {
     return cleanedLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 };
 
-const renderRadarAngleTick = ({ x, y, payload }: any) => {
-    const label = payload?.value;
-    const offsets: Record<string, { dx: number; dy: number }> = {
-        Confident: { dx: 0, dy: -30 },
-        Neutral: { dx: 28, dy: 0 },
-        Hesitant: { dx: 12, dy: 24 },
-        Anxious: { dx: -12, dy: 24 },
-        FOMO: { dx: -28, dy: 0 },
-    };
-    const { dx = 0, dy = 0 } = offsets[label] || {};
-    return (
-        <text
-            x={x + dx}
-            y={y + dy}
-            fill="#64748b"
-            fontSize={13}
-            textAnchor="middle"
-            dominantBaseline="middle"
-        >
-            {label}
-        </text>
-    );
-};
-
 const safePnL = (value: unknown): number => {
     const n = typeof value === 'number' ? value : Number(value);
     return Number.isFinite(n) ? n : 0;
@@ -256,14 +216,6 @@ type BarChartPoint = {
 };
 
 const MINDSETS = ['Confident', 'Neutral', 'Hesitant', 'Anxious', 'FOMO'];
-const radarTooltipContent = (
-    <div className="space-y-0.5">
-        <div className="uppercase tracking-[0.18em] opacity-50 text-[8px]">Mindset</div>
-        <div>Average P/L</div>
-        <div>Trade count</div>
-        <div>Win rate</div>
-    </div>
-);
 
 function DonutChart({ value }: { value: number }) {
     const radius = 55;
@@ -328,7 +280,7 @@ interface AnalyticsProps {
   isRefreshingPsychologyInsights?: boolean;
   psychologyAnalyzeLimitReached?: boolean;
   isDemoMode?: boolean;
-  activeTabOverride?: 'overview' | 'trades' | 'psychology' | 'advanced' | 'comparison' | 'cash' | 'reports' | 'session';
+  activeTabOverride?: 'overview' | 'trades' | 'psychology' | 'comparison' | 'cash' | 'reports' | 'session' | 'compliance';
   hideTopChrome?: boolean;
 }
 
@@ -349,7 +301,6 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
         () => (sanitizedPsychologyContent ? parsePsychologyBrief(sanitizedPsychologyContent) : []),
         [sanitizedPsychologyContent]
     );
-    const [scoreToggled, setScoreToggled] = useState(false);
     const [expandedBriefItems, setExpandedBriefItems] = useState<Record<string, boolean>>({});
     const toggleBriefItem = (key: string) => {
         setExpandedBriefItems((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -485,26 +436,6 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
         }));
     }, [completedTrades]);
 
-    const radarData = useMemo(() => {
-        const avgPnLByMindset = MINDSETS.map((mindset) => {
-            const tradesWithMindset = completedTrades.filter((trade) => (trade.mindset || 'Neutral') === mindset);
-            const totalPnL = tradesWithMindset.reduce((sum, trade) => sum + safePnL(trade.pnl), 0);
-            const count = tradesWithMindset.length;
-            return count > 0 ? totalPnL / count : 0;
-        });
-
-        const max = Math.max(...avgPnLByMindset.map(Math.abs), 1);
-        const normalized = avgPnLByMindset.map((v) => Math.round((v / max) * 40));
-
-        const colors = ['#7ae2b1', '#c0c5cc', '#c0c5cc', '#c0c5cc', '#c0c5cc'];
-
-        return MINDSETS.map((name, i) => ({
-            name,
-            pl: normalized[i],
-            fill: colors[i],
-        }));
-    }, [completedTrades]);
-
     const planAdherenceChartPoints = useMemo<BarChartPoint[]>(() => {
         const buckets = [
             { label: 'Followed Plan', key: 'Followed Exactly' },
@@ -529,93 +460,30 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                 <section className="flex h-[380px] max-h-[380px] min-h-[380px] flex-col overflow-hidden rounded-[20px] border-0 bg-[#0a0a0a] text-white px-6 py-6">
                     <div className="flex items-center justify-between">
                         <div className="flex items-center gap-2">
-                            <h2 className="text-[15px] font-semibold tracking-tight text-left text-white">{scoreToggled ? 'Performance Radar' : 'Tilt Score'}</h2>
+                            <h2 className="text-[15px] font-semibold tracking-tight text-left text-white">Tilt Score</h2>
                             <Tooltip
-                                content={scoreToggled ? radarTooltipContent : 'Your discipline score based on plan adherence across all trades. Higher is better.'}
+                                content="Your discipline score based on plan adherence across all trades. Higher is better."
                                 isDarkMode={true}
-                                compact={scoreToggled}
                                 onInfoClick={() => handleOpenHelp('tiltScore')}
                             >
                                 <HelpCircle size={14} className="opacity-40 cursor-help hover:opacity-100 text-white" />
                             </Tooltip>
                         </div>
-                        <div
-                            className="inline-flex rounded-[7px] border border-[#2a2a2a] bg-[#000000] p-0.5 shadow-[0_1px_0_rgba(255,255,255,0.03)]"
-                            role="tablist"
-                            aria-label="Tilt score display mode"
-                        >
-                            <button
-                                type="button"
-                                onClick={() => setScoreToggled(false)}
-                                aria-pressed={!scoreToggled}
-                                className={`rounded-[5px] px-2.5 py-1 text-[9px] font-semibold uppercase tracking-[0.14em] transition-all ${
-                                    !scoreToggled
-                                        ? 'bg-[#FF4F00] text-white shadow-sm'
-                                        : 'text-[#94a3b8] hover:text-white'
-                                }`}
-                            >
-                                Score
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => setScoreToggled(true)}
-                                aria-pressed={scoreToggled}
-                                className={`rounded-[5px] px-2.5 py-1 text-[9px] font-semibold uppercase tracking-[0.14em] transition-all ${
-                                    scoreToggled
-                                        ? 'bg-[#FF4F00] text-white shadow-sm'
-                                        : 'text-[#94a3b8] hover:text-white'
-                                }`}
-                            >
-                                Radar
-                            </button>
-                        </div>
                     </div>
 
                     <div className="flex flex-1 flex-col items-center justify-center min-h-0 overflow-hidden">
-                        {scoreToggled ? (
-                            <Tooltip
-                                content={radarTooltipContent}
-                                isDarkMode={true}
-                                compact
-                            >
-                                <div className="mx-auto h-[280px] w-[280px] max-w-full cursor-help flex items-center justify-center">
-                                    <ResponsiveContainer width="100%" height="100%">
-                                        <RadarChart cx="50%" cy="50%" outerRadius="68%" data={radarData} margin={{ top: 22, right: 22, bottom: 22, left: 22 }}>
-                                            <PolarGrid stroke="#e2e8f0" />
-                                            <PolarAngleAxis dataKey="name" tick={renderRadarAngleTick} />
-                                            <PolarRadiusAxis
-                                                angle={90}
-                                                domain={[-20, 40]}
-                                                tick={false}
-                                                axisLine={false}
-                                            />
-                                            <Radar
-                                                name="Performance"
-                                                dataKey="pl"
-                                                stroke="#4f46e5"
-                                                strokeWidth={2}
-                                                fill="#4f46e5"
-                                                fillOpacity={0.15}
-                                                isAnimationActive={false}
-                                            />
-                                        </RadarChart>
-                                    </ResponsiveContainer>
-                                </div>
-                            </Tooltip>
-                        ) : (
-                            <div className="flex flex-col items-center justify-center gap-5">
-                                <DonutChart value={disciplineScore} />
-                                <p className="max-w-[280px] text-center text-[13px] leading-6 text-[#cbd5e1]">
-                                    {disciplineScore >= 90
-                                        ? 'Your rule-following is strong. Keep protecting that consistency.'
-                                        : disciplineScore >= 75
-                                            ? 'Your discipline is developing well. Focus on maintaining consistency in your trading approach.'
-                                            : disciplineScore >= 60
-                                                ? 'Your discipline is improving, but emotional execution is still leaking returns.'
-                                                : 'Your discipline is inconsistent. Tighten your process before adding size.'}
-                                </p>
-                            </div>
-                        )}
+                        <div className="flex flex-col items-center justify-center gap-5">
+                            <DonutChart value={disciplineScore} />
+                            <p className="max-w-[280px] text-center text-[13px] leading-6 text-[#cbd5e1]">
+                                {disciplineScore >= 90
+                                    ? 'Your rule-following is strong. Keep protecting that consistency.'
+                                    : disciplineScore >= 75
+                                        ? 'Your discipline is developing well. Focus on maintaining consistency in your trading approach.'
+                                        : disciplineScore >= 60
+                                            ? 'Your discipline is improving, but emotional execution is still leaking returns.'
+                                            : 'Your discipline is inconsistent. Tighten your process before adding size.'}
+                            </p>
+                        </div>
                     </div>
                 </section>
 
@@ -720,9 +588,8 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                 </section>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pb-6">
+            <div className="grid grid-cols-1 gap-6 pb-6">
                 <PLByMindsetWidget trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('plMindset')} />
-                <PLByPlanAdherenceWidget trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('plAdherence')} />
             </div>
         </div>
     );
@@ -773,13 +640,21 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
         }
     };
 
-    const [activeTab, setActiveTab] = useState<'overview' | 'trades' | 'psychology' | 'advanced' | 'comparison' | 'cash' | 'reports' | 'session'>(activeTabOverride ?? 'overview');
+    const [activeTab, setActiveTab] = useState<'overview' | 'trades' | 'psychology' | 'comparison' | 'cash' | 'reports' | 'session' | 'compliance'>(activeTabOverride ?? 'overview');
     // Sync when Home top bar drives the tab externally (e.g. Overview/Trades/… at Home level)
     useEffect(() => {
         if (activeTabOverride && activeTabOverride !== activeTab) {
             setActiveTab(activeTabOverride);
         }
     }, [activeTabOverride]);
+    // Tab content swaps inside a persistent scroll container (mobile <main>
+    // plus this view's own inner scroller) — reset both to top so a new
+    // tab never opens mid-page from the previous tab's scroll position.
+    const analyticsRootRef = useRef<HTMLDivElement>(null);
+    useEffect(() => {
+        analyticsRootRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+        analyticsRootRef.current?.closest('main')?.scrollTo({ top: 0, behavior: 'auto' });
+    }, [activeTab]);
     const [isHelpDrawerOpen, setIsHelpDrawerOpen] = useState(false);
     const [helpWidgetId, setHelpWidgetId] = useState<string | null>(null);
 
@@ -792,8 +667,8 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
         { id: 'overview', label: 'Overview', icon: LayoutDashboard },
         { id: 'trades', label: 'Trade Analysis', icon: LineChart },
         { id: 'psychology', label: 'Psychology', icon: Target },
+        { id: 'compliance', label: 'Rules Compliance', icon: Shield },
         { id: 'session', label: 'Session', icon: Zap },
-        { id: 'advanced', label: 'Advanced', icon: Gauge },
         { id: 'comparison', label: 'Reports', icon: Activity },
         { id: 'reports', label: 'Comparison', icon: Shield },
         { id: 'cash', label: 'Transactions', icon: Coins }
@@ -861,7 +736,7 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
             : 'bg-[#000000] text-zinc-200';
 
     return (
-        <div className={`w-full h-full overflow-y-auto custom-scrollbar p-4 sm:p-6 lg:p-10 pb-nav font-sans ${pageBackgroundClass}`}>
+        <div ref={analyticsRootRef} className={`w-full h-full overflow-y-auto custom-scrollbar p-4 sm:p-6 lg:p-10 pb-nav font-sans ${pageBackgroundClass}`}>
             {!hideTopChrome && (
             <header className="mb-4 flex flex-col gap-4">
                 <div className="flex items-center justify-between">
@@ -909,6 +784,9 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                         <SymbolPerformanceWidget trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('symbolPerformance')} />
                     </div>
                     <div className="grid grid-cols-1 gap-4">
+                        <StrategyPerformancePieChart trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('strategyPerformance')} />
+                    </div>
+                    <div className="grid grid-cols-1 gap-4">
                         <PairDistributionTreemapWidget trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('pairDistribution')} />
                     </div>
                 </div>
@@ -916,17 +794,14 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
 
             {activeTab === 'psychology' && renderPsychologyLayout()}
 
-            {activeTab === 'advanced' && (
-                <div className="space-y-6 pb-20">
-                    <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-                        <div className="min-h-[280px]">
-                            <StrategyPerformancePieChart trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('strategyPerformance')} />
-                        </div>
-                        <div className="min-h-[280px] xl:col-span-2">
-                            <TradingMistakesBarChartWidget trades={completedTrades} isDarkMode={isDarkMode} onInfoClick={() => handleOpenHelp('tradingMistakes')} />
-                        </div>
-                    </div>
-                </div>
+            {activeTab === 'compliance' && (
+                <ComplianceView
+                    trades={completedTrades}
+                    isDarkMode={isDarkMode}
+                    currencySymbol={currencySymbol}
+                    userProfile={userProfile}
+                    onInfoClick={(id) => handleOpenHelp(id)}
+                />
             )}
 
             {activeTab === 'comparison' && (

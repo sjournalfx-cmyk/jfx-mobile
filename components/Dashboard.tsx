@@ -31,7 +31,7 @@ import { getSASTDateTime } from '../lib/timeUtils';
 import { sortTradesChronologically } from '../lib/analyticsUtils';
 import { APP_CONSTANTS, normalizePlan } from '../lib/constants';
 import { haptic } from '../lib/haptics';
-import { fetchEconomicCalendar } from '../lib/economicCalendarClient';
+import { fetchEconomicCalendar, getCalendarWindow } from '../lib/economicCalendarClient';
 
 const safePnL = (value: unknown): number => {
     const n = typeof value === 'number' ? value : Number(value);
@@ -231,6 +231,10 @@ const EconomicCalendarWidget = ({ isDarkMode }: { isDarkMode: boolean }) => {
     const [lastUpdated, setLastUpdated] = useState<string | null>(null);
     const mountedRef = useRef(true);
     const hasEventsRef = useRef(false);
+    const scrollRef = useRef<HTMLDivElement>(null);
+    const todayAnchorRef = useRef<HTMLDivElement>(null);
+    // Window: [today-3, today+7] always visible via scroll; opens on today.
+    const { from: windowFrom, to: windowTo, today: todayStr } = getCalendarWindow();
 
     const loadCalendar = useCallback(async (options?: { silent?: boolean }) => {
         const silent = options?.silent ?? false;
@@ -247,13 +251,8 @@ const EconomicCalendarWidget = ({ isDarkMode }: { isDarkMode: boolean }) => {
         setError(null);
 
         try {
-            const now = new Date();
-            // Start from the beginning of the current ISO week (Monday) so we always
-            // capture the full week from the ForexFactory CDN, not just from yesterday.
-            const monday = new Date(now);
-            monday.setDate(now.getDate() - ((now.getDay() + 6) % 7));
-            const from = monday.toISOString().split('T')[0];
-            const to = new Date(now.getTime() + 14 * 86400000).toISOString().split('T')[0]; // 2 weeks ahead
+            // Today-first window: max 3 days back + 7 days ahead, all scrollable.
+            const { from, to } = getCalendarWindow(new Date());
             const userTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
             // Native-safe: tries hosted /api first, then falls back to the public
             // ForexFactory CDN directly so the APK works without a local backend.
@@ -315,15 +314,19 @@ const EconomicCalendarWidget = ({ isDarkMode }: { isDarkMode: boolean }) => {
         };
     }, []);
 
-    // Filter events by impact level
+    // Filter events by impact level. Window always [today-3, today+7]; list
+    // opens scrolled to today so no scrolling past old news is needed.
+    // Hard cap: never older than 3 days back, never beyond 7 days ahead.
     const filteredEvents = useMemo(() => {
         return events.filter((e) => {
+            if (!e?.date) return false;
+            if (e.date < windowFrom || e.date > windowTo) return false;
             const imp = (e.impact || e.Impact || '').toLowerCase();
             if (impactFilter === 'high') return imp === 'high';
             if (impactFilter === 'med-high') return imp === 'high' || imp === 'medium';
             return true;
         });
-    }, [events, impactFilter]);
+    }, [events, impactFilter, windowFrom, windowTo]);
 
     // Check for imminent High-Impact events within next 60 minutes
     const imminentHighImpactEvent = useMemo(() => {
@@ -340,6 +343,23 @@ const EconomicCalendarWidget = ({ isDarkMode }: { isDarkMode: boolean }) => {
     }, [events]);
 
     const visibleEvents = filteredEvents;
+
+    // First index with date >= today — the list auto-scrolls here on load
+    // so today's news is what you see first; last 3 days are above via scroll.
+    const todayAnchorIndex = useMemo(() => {
+        const i = visibleEvents.findIndex((e) => e?.date && e.date >= todayStr);
+        return i === -1 ? 0 : i;
+    }, [visibleEvents, todayStr]);
+
+    useEffect(() => {
+        if (isLoading) return;
+        const c = scrollRef.current;
+        const t = todayAnchorRef.current;
+        if (!c || !t) return;
+        const cRect = c.getBoundingClientRect();
+        const tRect = t.getBoundingClientRect();
+        c.scrollTop += (tRect.top - cRect.top) - 8;
+    }, [isLoading, impactFilter, filteredEvents.length]);
 
     return (
         <div className="h-[400px] p-4 sm:p-6 rounded-2xl border-0 flex flex-col bg-[#0a0a0a] text-white">
@@ -428,7 +448,7 @@ const EconomicCalendarWidget = ({ isDarkMode }: { isDarkMode: boolean }) => {
                     <button onClick={() => { try { haptic.light(); } catch {} void loadCalendar({ silent: false }); }} className="min-h-[44px] mt-1 px-4 py-2 rounded-xl text-xs font-black border border-zinc-800 hover:bg-zinc-900 transition-colors touch-manipulation">Try again</button>
                 </div>
             ) : (
-                <div className="space-y-3 flex-1 overflow-y-auto max-h-[290px] custom-scrollbar pr-1 sm:pr-2.5">
+                <div ref={scrollRef} className="space-y-3 flex-1 overflow-y-auto max-h-[290px] custom-scrollbar pr-1 sm:pr-2.5">
                     {visibleEvents.map((event, index) => {
                         const eventName = event.event || event.Event || 'Unnamed Event';
                         const currency = event.currency || event.Currency || 'USD';
@@ -442,9 +462,12 @@ const EconomicCalendarWidget = ({ isDarkMode }: { isDarkMode: boolean }) => {
                         const actualVal = event.actual || event.Actual || '--';
                         const forecastVal = event.forecast || event.Forecast || '--';
                         const previousVal = event.previous || event.Previous || '--';
+                        const isToday = event.date === todayStr;
 
                         return (
-                            <div key={`${currency}-${event.date}-${eventName}-${index}`} className="p-3 rounded-xl border-0 bg-white/[0.06]">
+                            <React.Fragment key={`${currency}-${event.date}-${eventName}-${index}`}>
+                            {index === todayAnchorIndex && <div ref={todayAnchorRef} />}
+                            <div className="p-3 rounded-xl border-0 bg-white/[0.06]">
                                 <div className="flex items-start justify-between gap-3 mb-2">
                                     <div className="min-w-0 flex-1">
                                         <div className="flex items-center gap-2 flex-wrap">
@@ -455,7 +478,7 @@ const EconomicCalendarWidget = ({ isDarkMode }: { isDarkMode: boolean }) => {
                                             <p className="text-sm font-bold truncate flex-1 min-w-0">{eventName}</p>
                                         </div>
                                         <p className={`text-[10px] font-bold uppercase tracking-widest mt-1 ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>
-                                            {formatDateLabel(event.date)} {event.time ? `| ${event.time}` : ''}
+                                            {isToday ? (<><span className="text-sky-300">Today</span>{event.time ? ` | ${event.time}` : ''}</>) : (<>{formatDateLabel(event.date)} {event.time ? `| ${event.time}` : ''}</>)}
                                         </p>
                                     </div>
                                     <div className="flex flex-col items-end gap-1 shrink-0">
@@ -479,6 +502,7 @@ const EconomicCalendarWidget = ({ isDarkMode }: { isDarkMode: boolean }) => {
                                     </div>
                                 </div>
                             </div>
+                            </React.Fragment>
                         );
                     })}
                 </div>
@@ -698,16 +722,17 @@ const Dashboard: React.FC<DashboardProps> = ({ isDarkMode, trades, dailyBias, on
         }
     };
 
-    // Calculate Stats
-  const totalPnL = trades.reduce((acc, t) => acc + (Number.isFinite(Number(t.pnl)) ? Number(t.pnl) : 0), 0);
+    // Calculate Stats (memoized: runs once per trade-list change, not per render)
+    const { totalPnL, profitFactor } = useMemo(() => {
+        const pnl = trades.reduce((acc, t) => acc + (Number.isFinite(Number(t.pnl)) ? Number(t.pnl) : 0), 0);
+        const w = trades.filter(t => t.result === 'Win');
+        const l = trades.filter(t => t.result === 'Loss');
+        const grossProfit = w.reduce((acc, t) => acc + safePnL(t.pnl), 0);
+        const grossLoss = Math.abs(l.reduce((acc, t) => acc + safePnL(t.pnl), 0));
+        const pf = grossLoss > 0 ? (grossProfit / grossLoss).toFixed(2) : (grossProfit > 0 ? "9.9" : "0.00");
+        return { totalPnL: pnl, profitFactor: pf };
+    }, [trades]);
     const isPro = currentPlan === APP_CONSTANTS.PLANS.HOBBY;
-    
-    const wins = trades.filter(t => t.result === 'Win');
-    const losses = trades.filter(t => t.result === 'Loss');
-
-    const grossProfit = wins.reduce((acc, t) => acc + safePnL(t.pnl), 0);
-    const grossLoss = Math.abs(losses.reduce((acc, t) => acc + safePnL(t.pnl), 0));
-    const profitFactor = grossLoss > 0 ? (grossProfit / grossLoss).toFixed(2) : (grossProfit > 0 ? "9.9" : "0.00");
 
     const hasNoTrades = trades.length === 0 && !isDemoMode;
 

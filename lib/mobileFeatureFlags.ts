@@ -17,6 +17,7 @@ export const MOBILE_ROUTES = new Set<string>([
   'notes',
   'ai-chat',
   'ea-setup',    // keep broker connect reachable; stub on mobile if desired later
+  'discipline',  // Strategy Rules & Checklists (Discipline Engine)
 ]);
 
 // Desktop-only: never render on APK / small screens — show DesktopOnlyStub instead.

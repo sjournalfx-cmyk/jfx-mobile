@@ -1,7 +1,6 @@
 import React from 'react';
 import {
-  X, User, Shield, Sparkles, LogOut, Settings, MessageCircle, ChevronRight, Plus, Layers,
-  ExternalLink, Wallet, Wifi, WifiOff, HelpCircle
+  X, LogOut, Settings, MessageCircle, ChevronRight, Plus
 } from 'lucide-react';
 import { UserProfile, EASession, Portfolio } from '../../types';
 import { haptic } from '../../lib/haptics';
@@ -88,7 +87,7 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
             </div>
             <div className="min-w-0">
               <p className="text-sm font-bold text-white truncate">{userProfile?.name || 'Trader'}</p>
-              <p className="text-[11px] text-zinc-400 truncate">{userEmail || 'trader@journalfx.io'}</p>
+              <p className="text-[11px] text-zinc-400 truncate">{userEmail || 'trader@jfx-journal.io'}</p>
             </div>
           </div>
           <button
@@ -103,25 +102,22 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
         </div>
 
         {/* Scrollable Content */}
-        <div className="flex-1 overflow-y-auto px-4 py-4 space-y-5">
+        <div className="flex-1 overflow-y-auto px-4 py-1.5 space-y-1.5">
           
           {/* Portfolio Section — cards live on the dedicated page; drawer keeps active + New */}
           <div>
-            <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 mb-2">Portfolios</p>
+            <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 mb-0.5">Portfolios</p>
             <button
               onClick={() => {
                 try { haptic.selection(); } catch {}
                 if (onOpenPortfolios) onOpenPortfolios();
                 else onClose();
               }}
-              className="w-full p-2.5 rounded-xl border border-[#FF4F01] bg-[#000000] text-white shadow-[0_2px_8px_rgba(255,79,1,0.2)] flex items-center justify-between text-left transition-all"
+              className="w-full p-2.5 rounded-xl border-0 bg-[#0a0a0a] text-white flex items-center justify-between text-left transition-all"
             >
-              <div className="min-w-0 flex items-center gap-2.5">
-                <Layers size={16} className="text-[#FF4F01] shrink-0" />
-                <div className="min-w-0">
-                  <p className="text-xs font-bold truncate">{drawerPortfolios.find(p => p.id === effectiveActiveId)?.name || portfolioName}</p>
-                  <p className="text-[10px] text-zinc-400 truncate">{drawerPortfolios.length} of 3 slots · tap to manage</p>
-                </div>
+              <div className="min-w-0">
+                <p className="text-xs font-bold truncate text-left">{drawerPortfolios.find(p => p.id === effectiveActiveId)?.name || portfolioName}</p>
+                <p className="text-[10px] text-zinc-400 truncate text-left">{drawerPortfolios.length} of 3 slots · tap to manage</p>
               </div>
               <ChevronRight size={16} className="text-zinc-500 shrink-0" />
             </button>
@@ -131,7 +127,7 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
                 if (onNewPortfolio) onNewPortfolio();
                 else onClose();
               }}
-              className="mt-1.5 w-full p-2.5 rounded-xl border border-dashed border-white/15 text-zinc-400 hover:text-white hover:border-[#FF4F01]/50 flex items-center justify-center gap-2 text-xs font-bold transition-all"
+              className="mt-1 w-full p-2 rounded-xl border border-dashed border-white/15 text-zinc-400 hover:text-white hover:border-[#FF4F01]/50 flex items-center justify-center gap-2 text-xs font-bold transition-all"
             >
               <Plus size={14} /> New portfolio
             </button>
@@ -139,33 +135,45 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
 
           {/* Connections (global broker/bridge settings; per-portfolio terminal lives on the portfolio card) */}
           <div>
-            <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 mb-2">Connections</p>
+            <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 mb-0.5">Connections</p>
             <button
               onClick={() => {
                 try { haptic.selection(); } catch {}
                 onNavigate('ea-setup');
                 onClose();
               }}
-              className="w-full p-3 rounded-xl bg-[#000000] border border-[#27272a] flex items-center justify-between text-left hover:bg-[#000000]"
+              className="w-full p-3 rounded-xl bg-[#0a0a0a] border-0 flex items-center justify-between text-left hover:bg-[#0a0a0a]"
             >
-              <div className="flex items-center gap-2.5">
-                {isBridgeOnline ? (
-                  <Wifi size={16} className="text-emerald-400" />
-                ) : (
-                  <WifiOff size={16} className="text-zinc-500" />
-                )}
-                <div>
-                  <p className="text-xs font-bold text-white">Bridge & broker settings</p>
-                  <p className="text-[10px] text-zinc-400">
-                    {isBridgeOnline ? 'Bridge Online · Syncing' : 'Logins & pairing · for a portfolio, tap its card instead'}
-                  </p>
-                </div>
+              <div className="text-left">
+                <p className="text-xs font-bold text-white text-left">Bridge & broker settings</p>
+                <p className="text-[10px] text-zinc-400 text-left">
+                  {isBridgeOnline ? 'Bridge Online · Syncing' : 'Logins & pairing · for a portfolio, tap its card instead'}
+                </p>
               </div>
-              <ExternalLink size={14} className="text-zinc-500" />
+              <ChevronRight size={14} className="text-zinc-500 shrink-0" />
             </button>
           </div>
 
-
+          {/* Strategy Rules & Checklists (Discipline Engine) */}
+          <div>
+            <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 mb-0.5">Discipline</p>
+            <button
+              onClick={() => {
+                try { haptic.selection(); } catch {}
+                onNavigate('discipline');
+                onClose();
+              }}
+              className="w-full p-3 rounded-xl bg-[#0a0a0a] border-0 flex items-center justify-between text-left hover:bg-[#0a0a0a]"
+            >
+              <div className="text-left">
+                <p className="text-xs font-bold text-white text-left">Strategy Rules & Checklists</p>
+                <p className="text-[10px] text-zinc-400 text-left">
+                  Pre-entry / In-trade / Review
+                </p>
+              </div>
+              <ChevronRight size={14} className="text-zinc-500 shrink-0" />
+            </button>
+          </div>
 
         </div>
 

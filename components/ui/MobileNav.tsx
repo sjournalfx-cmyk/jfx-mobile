@@ -20,16 +20,18 @@ interface MobileNavProps {
   showLogTrade?: boolean;
   /** Settings view only: when provided, the floating action button becomes Save. */
   onSaveSettings?: () => void;
+  /** When true, the floating action button above the island is hidden entirely. */
+  hideFab?: boolean;
 }
 
-export const MobileNav: React.FC<MobileNavProps> = ({ currentView, onViewChange, onOpenQuickLog, showLogTrade = false, onSaveSettings }) => {
+export const MobileNav: React.FC<MobileNavProps> = ({ currentView, onViewChange, onOpenQuickLog, showLogTrade = false, onSaveSettings, hideFab = false }) => {
   const baseItems: MobileNavItem[] = [
     { id: 'home', icon: Home, label: 'Home', mappedView: 'dashboard' },
     { id: 'history', icon: History, label: 'History', mappedView: 'history' },
     { id: 'backtest-lab', icon: IconFlask, label: 'Lab', mappedView: 'backtest-lab' },
     { id: 'journal', icon: BookOpen, label: 'Journal', mappedView: 'notes' },
   ];
-  // Log button only for manual + import portfolios — inserted between History and Lab so order stays Home | History | Log | Lab | Journal
+  // Log button for manual + cTrader portfolios — inserted between History and Lab so order stays Home | History | Log | Lab | Journal
   const navItems: MobileNavItem[] = showLogTrade
     ? [baseItems[0], baseItems[1], { id: 'log-trade', icon: Plus, label: 'Log', mappedView: 'log-trade' }, baseItems[2], baseItems[3]]
     : baseItems;
@@ -54,8 +56,9 @@ export const MobileNav: React.FC<MobileNavProps> = ({ currentView, onViewChange,
   };
 
   return (
-    <div className="fixed bottom-0 left-0 right-0 z-[100] pointer-events-none select-none safe-area-inset-bottom pb-10">
+    <div className="jfx-mobile-nav fixed bottom-0 left-0 right-0 z-[100] pointer-events-none select-none safe-area-inset-bottom pb-10">
       {/* Floating action button above the Island Bar — Save on Settings, AI Copilot elsewhere */}
+      {!hideFab && (
       <div className="flex justify-end px-5 mb-3 pointer-events-auto">
         {currentView === 'settings' && onSaveSettings ? (
           <button
@@ -81,6 +84,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({ currentView, onViewChange,
           </button>
         )}
       </div>
+      )}
 
       {/* Floating Liquid Glass Navigation Bar Island — hidden on Settings (focused screen, back chevron owns navigation) */}
       {currentView !== 'settings' && (

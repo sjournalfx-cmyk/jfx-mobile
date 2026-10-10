@@ -24,6 +24,7 @@ import {
   ExternalLink,
   Clock,
   Code2,
+  FileText,
 } from 'lucide-react';
 import { UserProfile, EASession, Portfolio } from '../types';
 import { APP_CONSTANTS, normalizePlan } from '../lib/constants';
@@ -31,6 +32,7 @@ import { Select } from './Select';
 import { normalizeThemePreference } from '../lib/theme';
 import { getDefaultTimezone } from '../lib/timeUtils';
 import { ApiKeysPanel } from './ApiKeysPanel';
+import { APP_BUILD_ID } from '../lib/buildInfo';
 
 const freeAvatars = [
   'https://api.dicebear.com/7.x/bottts/svg?seed=1&backgroundColor=f1f5f9',
@@ -80,6 +82,8 @@ interface SettingsProps {
   /** Mobile: notified whenever the effective settings tab changes (to hide the save FAB on tabs with nothing to save). */
   onSettingsTabChange?: (tab: SettingsTab) => void;
   migrationVersion?: string;
+  userId?: string | null;
+  offlineQueueCount?: number;
   eaSession?: EASession | null;
   portfolios?: Portfolio[];
   activePortfolioId?: string | null;
@@ -102,6 +106,7 @@ const tabs: Array<{ id: SettingsTab; label: string; shortLabel: string; icon: Re
 ];
 
 import { PortfolioSwitcher } from './PortfolioSwitcher';
+import { DiagnosticsPanel } from './DiagnosticsPanel';
 
 const profileOptions = {
   tradingStyle: ['Scalper', 'Day Trader', 'Swing Trader', 'Investor'],
@@ -112,6 +117,8 @@ const supportLinks = [
   { title: 'Documentation', icon: HelpCircle, desc: 'Setup guides, workflows, and feature notes.', href: '/DOCUMENTATION.md' },
   { title: 'Telegram Community', icon: MessageSquare, desc: 'Share feedback and get release updates.', href: 'https://t.me/+w_KvKM5HESYyMTdk' },
   { title: 'Video Tutorials', icon: Video, desc: 'Short walkthroughs for common setup tasks.', href: null },
+  { title: 'Privacy Policy', icon: Shield, desc: 'How we collect, use and protect your data.', href: 'https://jfxjournal.site/privacy' },
+  { title: 'Terms of Service', icon: FileText, desc: 'The rules that govern your use of JFX.', href: 'https://jfxjournal.site/terms' },
 ];
 
 const faqItems = [
@@ -146,10 +153,24 @@ const Settings: React.FC<SettingsProps> = ({
   onSelectPortfolioId,
   onAddPortfolio,
   onRemovePortfolio,
+  userId = null,
+  offlineQueueCount = 0,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const visibleTabs = tabs.filter((t) => !hiddenTabs.includes(t.id));
   const effectiveTab = hiddenTabs.includes(activeTab) ? (visibleTabs[0]?.id ?? 'profile') : activeTab;
+  // Mobile rail can scroll when squeezed: keep the active chip in view.
+  // We scroll ONLY the aside rail container directly so parent containers (main/window) NEVER shift horizontally.
+  const railRef = useRef<HTMLElement | null>(null);
+  const activeTabBtnRef = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    const rail = railRef.current;
+    const btn = activeTabBtnRef.current;
+    if (rail && btn) {
+      const left = btn.offsetLeft - rail.clientWidth / 2 + btn.clientWidth / 2;
+      rail.scrollTo({ left, behavior: 'smooth' });
+    }
+  }, [effectiveTab]);
   const [formData, setFormData] = useState<UserProfile>({ ...userProfile, plan: normalizePlan(userProfile.plan) });
 
   const currentPlan = normalizePlan(formData.plan);
@@ -213,12 +234,12 @@ const Settings: React.FC<SettingsProps> = ({
   };
 
   // Mobile floating save button: each saveSignal bump triggers a save
-  // (security tab owns its own actions, so it opts out).
+  // (security/developer-tools tabs own their own actions, so they opt out).
   const seenSaveSignal = useRef(saveSignal);
   useEffect(() => {
     if (seenSaveSignal.current === saveSignal) return;
     seenSaveSignal.current = saveSignal;
-    if (effectiveTab === 'security') return;
+    if (effectiveTab === 'security' || effectiveTab === 'developer-tools') return;
     void handleSave();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [saveSignal]);
@@ -344,7 +365,7 @@ const Settings: React.FC<SettingsProps> = ({
         </header>
 
         <div className="grid flex-1 min-h-0 gap-5 lg:grid-cols-[260px_minmax(0,1fr)]">
-          <aside className={`flex min-h-0 flex-col gap-2.5 rounded-[28px] border p-2.5 ${shellCard} lg:sticky lg:top-8`}>
+          <aside ref={railRef} className={`flex min-h-0 flex-col gap-2.5 rounded-[28px] border p-2.5 ${shellCard} lg:sticky lg:top-8`}>
             <div className="px-3 pb-2 pt-1">
               <p className="text-[10px] font-black uppercase tracking-[0.28em] opacity-40">Sections</p>
             </div>
@@ -356,6 +377,7 @@ const Settings: React.FC<SettingsProps> = ({
               return (
                 <button
                   key={tab.id}
+                  ref={active ? activeTabBtnRef : undefined}
                   onClick={() => setActiveTab(tab.id)}
                   className={`group flex items-center gap-3 rounded-2xl px-3.5 py-3.5 text-left transition-all ${
                     active
@@ -708,11 +730,13 @@ const Settings: React.FC<SettingsProps> = ({
                           </button>
                           <button
                             onClick={() => {
-                              const newKey = `JFX-${Math.floor(1000 + Math.random() * 9000)}-${Math.random()
-                                .toString(36)
-                                .substring(2, 6)
-                                .toUpperCase()}`;
-                              setFormData({ ...formData, syncKey: newKey });
+                              if (!window.confirm('Regenerate the sync key? Already-paired Bridge apps must be updated with the new key (and saved) before they sync again.')) return;
+                              const rand = () => {
+                                const bytes = new Uint8Array(4);
+                                crypto.getRandomValues(bytes);
+                                return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase().slice(0, 4);
+                              };
+                              setFormData({ ...formData, syncKey: `JFX-${rand()}-${rand()}` });
                             }}
                             className={`rounded-xl border px-2.5 py-2.5 transition-all ${
                               isDarkMode
@@ -1089,6 +1113,9 @@ const Settings: React.FC<SettingsProps> = ({
                         Database {migrationVersion}
                       </p>
                     )}
+                    <p className="text-[10px] font-black uppercase tracking-[0.18em] opacity-40">
+                      App {APP_BUILD_ID}
+                    </p>
                   </div>
                   <div className="space-y-1.5">
                     {faqItems.map((faq) => (
@@ -1110,7 +1137,7 @@ const Settings: React.FC<SettingsProps> = ({
                       </div>
                       <h4 className="text-lg font-black">Feedback received</h4>
                       <p className="mx-auto mt-1.5 max-w-md text-sm opacity-60">
-                        Your message has been logged. Thanks for helping shape the next version of JournalFX.
+                        Your message has been logged. Thanks for helping shape the next version of JFX-JOURNAL.
                       </p>
                     </div>
                   ) : (
@@ -1236,7 +1263,23 @@ const Settings: React.FC<SettingsProps> = ({
               </div>
             )}
 
-            {effectiveTab !== 'security' && (
+            {effectiveTab === 'security' && (
+            <div className="mt-5">
+              <DiagnosticsPanel
+                isDarkMode={isDarkMode}
+                userId={userId}
+                plan={formData.plan}
+                tradesThisMonth={tradesThisMonth}
+                tradesCount={tradesCount}
+                tradeCounts={tradeCounts}
+                portfolios={portfolios}
+                activePortfolioId={activePortfolioId}
+                offlineQueueCount={offlineQueueCount}
+              />
+            </div>
+            )}
+
+            {effectiveTab !== 'security' && effectiveTab !== 'developer-tools' && (
             <div className={`mt-6 flex flex-col gap-4 border-t pt-5 md:flex-row md:items-center md:justify-between ${isDarkMode ? 'border-white/[0.08]' : 'border-slate-200'}`}>
               <div className="min-h-[24px]">
                 {saveMessage && (

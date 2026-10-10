@@ -1,14 +1,15 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { X, Save, TrendingUp, TrendingDown, Target, Clock, Hash, Layout } from 'lucide-react';
 import { Trade, AssetType } from '../types';
 import { Select } from './Select';
 import { getSASTDateTime } from '../lib/timeUtils';
 import { normalizeTrade } from '../lib/trade-normalization';
+import { useToast } from './ui/Toast';
 
 interface QuickLogModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSave: (trade: Trade) => Promise<void>;
+  onSave: (trade: Trade) => Promise<void> | Promise<import('../lib/saveReceipt').AddTradeOutcome>;
   isDarkMode: boolean;
   currencySymbol: string;
 }
@@ -25,18 +26,41 @@ const QuickLogModal: React.FC<QuickLogModalProps> = ({ isOpen, onClose, onSave, 
     result: 'Pending' as 'Win' | 'Loss' | 'BE' | 'Pending',
   });
   const [isSaving, setIsSaving] = useState(false);
+  const saveInFlightRef = useRef(false);
+  const { addToast } = useToast();
+
+  // Client-side id that never throws, even where crypto.randomUUID is
+  // unavailable (non-secure WebViews / older Android system WebView).
+  const newClientId = (): string => {
+    try {
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return crypto.randomUUID();
+      }
+    } catch { /* fall through to fallback below */ }
+    return `trade-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  };
 
   if (!isOpen) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.pair || !formData.entryPrice) return;
+    if (!formData.pair || !formData.entryPrice) {
+      addToast({ type: 'warning', title: 'Missing details', message: 'Enter a pair and entry price to save a quick trade.', duration: 4000 });
+      return;
+    }
+    if (saveInFlightRef.current) {
+      addToast({ type: 'info', title: 'Already saving', message: 'Your quick trade is being saved — please wait a moment.', duration: 3000 });
+      return;
+    }
 
+    saveInFlightRef.current = true;
     setIsSaving(true);
     try {
       const sast = getSASTDateTime();
-      const newTrade = normalizeTrade({
-        id: Date.now().toString(),
+      let newTrade: Trade;
+      try {
+        newTrade = normalizeTrade({
+        id: newClientId(),
         pair: formData.pair.toUpperCase(),
         assetType: formData.assetType,
         date: sast.date,
@@ -57,11 +81,27 @@ const QuickLogModal: React.FC<QuickLogModalProps> = ({ isOpen, onClose, onSave, 
         tradingMistake: 'None',
         mindset: 'Neutral',
       }, {}, { preserveProvidedPnl: false });
-      await onSave(newTrade);
+      } catch (prepErr) {
+        console.error('Failed to prepare quick trade:', prepErr);
+        addToast({ type: 'error', title: 'Could not prepare trade', message: 'Something went wrong building your trade. Please try again.', duration: 6000 });
+        return;
+      }
+      try {
+        const outcome = await onSave(newTrade);
+        // A blocked or failed save keeps the form open so the trade is never
+        // silently abandoned behind a closed modal.
+        if (outcome === 'blocked-limit' || outcome === 'failed') return;
+      } catch (err) {
+        console.error('Quick log save failed:', err);
+        addToast({ type: 'error', title: 'Save failed', message: (err as any)?.message || 'Could not save your trade. Check your connection and try again.', duration: 7000 });
+        return;
+      }
       onClose();
     } catch (err) {
-      console.error(err);
+      console.error('Quick log unexpected error:', err);
+      addToast({ type: 'error', title: 'Save failed', message: 'Something went wrong. Please try again.', duration: 6000 });
     } finally {
+      saveInFlightRef.current = false;
       setIsSaving(false);
     }
   };

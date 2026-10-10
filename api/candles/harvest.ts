@@ -22,25 +22,18 @@ import {
 //   HARVEST_TIMEFRAMES (default "M15,H1,H4,D1")
 //   HARVEST_BATCH_SIZE (default 5)
 
-const MAX_BARS_PER_SERIES = 2000;
+const MAX_BARS_PER_SERIES = 10000;
 
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
-
-// Shared secret so only our cron (or the owner) can trigger harvesting.
+// Vercel invokes cron routes with this standard header when CRON_SECRET is
+// configured. Fail closed so the expensive cTrader harvester is never public.
 function authorized(req: VercelRequest): boolean {
-  const secret = process.env.HARVEST_SECRET;
-  if (!secret) return true; // not configured — allow (cron URL is unguessable enough for v1)
-  const provided = req.headers['x-harvest-secret'] || req.query.secret;
-  return String(provided) === secret;
+  const secret = process.env.CRON_SECRET;
+  const provided = req.headers.authorization || '';
+  return Boolean(secret) && provided === `Bearer ${secret}`;
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  Object.entries(CORS_HEADERS).forEach(([k, v]) => res.setHeader(k, v));
-  if (req.method === 'OPTIONS') { res.status(204).end(); return; }
-  if (req.method !== 'POST') { res.status(405).json({ error: 'Method not allowed' }); return; }
+  if (req.method !== 'GET') { res.status(405).json({ error: 'Method not allowed' }); return; }
   if (!authorized(req)) { res.status(401).json({ error: 'Unauthorized' }); return; }
 
   const supabaseUrl = process.env.SUPABASE_URL || '';
@@ -56,7 +49,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // 1. Seed queue when empty (first tick after deploy or after full drain
     //    with a new timeframe set — done rows are re-seeded on demand below).
     const timeframes = (process.env.HARVEST_TIMEFRAMES || 'M15,H1,H4,D1').split(',').map(t => t.trim().toUpperCase()).filter(Boolean);
-    const batchSize = Math.max(1, Number(process.env.HARVEST_BATCH_SIZE || 15));
+    const batchSize = Math.min(50, Math.max(1, Number(process.env.HARVEST_BATCH_SIZE || 15)));
 
     session = await createServiceSession({
       loadRotatedToken: async () => {
@@ -68,15 +61,24 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       },
     });
 
-    let { data: queue } = await supabase
-      .from('harvest_queue')
-      .select('id, symbol, symbol_id, digits, timeframe')
-      .eq('status', 'pending')
-      .order('id', { ascending: true })
-      .limit(batchSize);
+    let { data: queue, error: claimError } = await supabase
+      .rpc('claim_harvest_jobs', { p_limit: batchSize });
+    if (claimError) throw claimError;
 
     if (!queue || queue.length === 0) {
-      // Queue empty → seed it from the service account's full symbol list.
+      // A completed queue is a refresh cycle, not a terminal state. Requeue
+      // completed rows before claiming the next bounded batch; otherwise the
+      // unique(symbol_id,timeframe) insert below would leave every existing
+      // row "done" forever and candles would never refresh again.
+      const { error: requeueError } = await supabase
+        .from('harvest_queue')
+        .update({ status: 'pending', claimed_at: null, attempts: 0, updated_at: new Date().toISOString() })
+        .eq('status', 'done');
+      if (requeueError) throw requeueError;
+
+      // Seed missing symbol/timeframe pairs from the service account's full
+      // symbol list. Existing pairs remain eligible because they were just
+      // requeued above.
       const targets = await listSymbols(session);
       const rows = targets.flatMap(t => timeframes.map(tf => ({
         symbol: t.symbolName,
@@ -88,12 +90,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         // upsert ignores duplicates thanks to unique(symbol_id, timeframe)
         await supabase.from('harvest_queue').upsert(rows, { onConflict: 'symbol_id,timeframe', ignoreDuplicates: true });
       }
-      ({ data: queue } = await supabase
-        .from('harvest_queue')
-        .select('id, symbol, symbol_id, digits, timeframe')
-        .eq('status', 'pending')
-        .order('id', { ascending: true })
-        .limit(batchSize));
+      ({ data: queue, error: claimError } = await supabase
+        .rpc('claim_harvest_jobs', { p_limit: batchSize }));
+      if (claimError) throw claimError;
     }
 
     if (!queue || queue.length === 0) {
@@ -132,12 +131,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         }, { onConflict: 'symbol,timeframe' });
         if (upsertErr) throw upsertErr;
 
-        await supabase.from('harvest_queue').update({ status: 'done', attempts: 0, updated_at: new Date().toISOString() }).eq('id', job.id);
+        await supabase.from('harvest_queue').update({
+          status: 'done',
+          claimed_at: null,
+          attempts: 0,
+          updated_at: new Date().toISOString(),
+        }).eq('id', job.id);
         processed++;
       } catch (err: any) {
         errors.push(`${job.symbol}/${job.timeframe}: ${String(err?.message || err)}`);
         await supabase.from('harvest_queue').update({
-          status: 'error',
+          status: Number(job.attempts || 0) >= 5 ? 'error' : 'pending',
+          claimed_at: null,
           updated_at: new Date().toISOString(),
         }).eq('id', job.id);
         break; // stop batch on first failure — likely auth/rate-limit related

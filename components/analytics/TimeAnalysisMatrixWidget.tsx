@@ -1,10 +1,12 @@
 
 import React, { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Trade } from '../../types';
-import { TrendingUp, TrendingDown, AlertCircle, HelpCircle } from 'lucide-react';
+import { TrendingUp, TrendingDown, AlertCircle, Expand, HelpCircle, RotateCw, X } from 'lucide-react';
 import { clsx } from 'clsx';
 import { getTimezoneLabel, getSastHourFromTrade, getSastWeekdayFromDate } from '../../lib/timeUtils';
 import { Tooltip } from '../ui/Tooltip';
+import { useFullscreenLandscape } from '../../hooks/useFullscreenLandscape';
 
 interface TimeAnalysisMatrixProps {
   trades: Trade[];
@@ -17,6 +19,9 @@ export const TimeAnalysisMatrixWidget: React.FC<TimeAnalysisMatrixProps> = ({ tr
   const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
   const hours = Array.from({ length: 24 }, (_, i) => i);
   const [hoveredCell, setHoveredCell] = useState<{ day: string; hour: number; x: number; y: number } | null>(null);
+  const { isFullscreen, showRotateHint, isPortrait, openFullscreen, closeFullscreen } = useFullscreenLandscape({
+    unavailableMessage: 'Rotate your device to see every hour of the week.',
+  });
 
   const matrixData = useMemo(() => {
     const data: Record<string, Record<number, { pnl: number, count: number, wins: number }>> = {};
@@ -118,8 +123,99 @@ export const TimeAnalysisMatrixWidget: React.FC<TimeAnalysisMatrixProps> = ({ tr
     });
   };
 
+  const fullscreenButton = (
+    <button
+      type="button"
+      onClick={openFullscreen}
+      aria-label="Fullscreen preview"
+      title="Fullscreen preview"
+      className="ml-auto -mr-1 shrink-0 p-1 text-white/50 hover:text-white transition-colors"
+    >
+      <Expand size={14} />
+    </button>
+  );
+
+  const renderHeatmap = (fs: boolean) => (
+    <div className={fs ? "flex-1 w-full h-full min-h-0 flex flex-col overflow-hidden" : "flex-1 overflow-x-auto custom-scrollbar pb-2 touch-pan-x overscroll-x-contain"} style={{ touchAction: 'pan-x pan-y' }}>
+      <div className={fs ? "w-full flex-1 min-h-0 flex flex-col" : "min-w-[900px]"}>
+        <div className={fs ? "flex mb-2 ml-12" : "flex mb-3 ml-14"}>
+          {hours.map(h => (
+            <div key={h} className={fs ? "flex-1 text-center text-[10px] font-bold opacity-50 uppercase tracking-wider" : "flex-1 text-center text-[7px] font-bold opacity-35 uppercase tracking-wider"}>
+              {h % 3 === 0 ? h.toString().padStart(2, '0') : ''}
+            </div>
+          ))}
+        </div>
+
+        <div className={fs ? "flex-1 min-h-0 flex flex-col gap-1" : "space-y-1.5"}>
+          {days.map(day => (
+            <div key={day} className={fs ? "flex-1 min-h-0 flex items-stretch" : "flex items-center"}>
+              <div className={fs ? "w-12 text-xs font-bold uppercase opacity-60 text-right pr-3 shrink-0 self-center" : "w-14 text-[11px] font-bold uppercase opacity-50 text-right pr-3"}>{day}</div>
+              <div className={fs ? "flex-1 flex gap-1 h-full min-h-[24px]" : "flex-1 flex gap-[2px] h-10"}>
+                {hours.map(hour => {
+                  const cell = matrixData[day][hour];
+                  return (
+                    <div
+                      key={hour}
+                      className={`flex-1 rounded-sm hover:ring-2 hover:ring-white/30 cursor-pointer relative z-10`}
+                      style={{
+                        backgroundColor: getBgColor(cell.pnl, cell.count, day, hour),
+                        minWidth: fs ? undefined : '18px'
+                      }}
+                      onMouseEnter={(e) => handleMouseMove(e, day, hour)}
+                      onMouseMove={(e) => handleMouseMove(e, day, hour)}
+                      onMouseLeave={() => setHoveredCell(null)}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className={fs ? "flex mt-2 ml-12" : "flex mt-3 ml-14"}>
+          {hours.map(h => (
+            <div key={h} className="flex-1 text-center">
+              <span className={fs ? `text-[8px] font-bold uppercase px-1 py-0.5 rounded ${sessionColors[getSessionLabel(h)]}` : `text-[6px] font-bold uppercase px-1 py-0.5 rounded ${sessionColors[getSessionLabel(h)]}`}>
+                {getSessionLabel(h)}
+              </span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+
+  const fullscreenOverlayContent = (
+    <div className="fixed inset-0 z-[600] bg-black flex flex-col p-4 pb-[max(1.5rem,env(safe-area-inset-bottom))] pt-[max(1rem,env(safe-area-inset-top))] sm:p-6" role="dialog" aria-modal="true" aria-label="Time-of-Day Performance fullscreen preview">
+      <button
+        type="button"
+        onClick={closeFullscreen}
+        aria-label="Close fullscreen preview"
+        title="Close fullscreen preview"
+        className="absolute top-4 right-4 z-10 p-1 text-white/70 hover:text-white transition-colors"
+      >
+        <X size={24} />
+      </button>
+      {showRotateHint && isPortrait && (
+        <div className="absolute top-4 left-1/2 -translate-x-1/2 z-10 flex items-center gap-2 px-3 py-2 rounded-full bg-white/10 text-white text-xs backdrop-blur-md pointer-events-none whitespace-nowrap">
+          <RotateCw size={14} />
+          <span>Rotate your device for landscape view</span>
+        </div>
+      )}
+      {renderHeatmap(true)}
+    </div>
+  );
+
+  // Portal to document.body so card/scroll ancestors (overflow, backdrop-blur,
+  // transform, zoom) can't trap `position:fixed` or cap the z-index below MobileNav.
+  const fullscreenOverlay = isFullscreen && typeof document !== 'undefined'
+    ? createPortal(fullscreenOverlayContent, document.body)
+    : null;
+
   return (
-    <div className="p-4 sm:p-6 rounded-3xl border-0 flex flex-col h-full overflow-hidden relative min-w-0 w-full max-w-full bg-[#0a0a0a] text-white">
+    <>
+      {fullscreenOverlay}
+      <div className="p-4 sm:p-6 rounded-3xl border-0 flex flex-col h-full overflow-hidden relative min-w-0 w-full max-w-full bg-[#0a0a0a] text-white">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between mb-4 sm:mb-6 min-w-0">
         <div className="flex items-center gap-3">
           <div>
@@ -130,6 +226,8 @@ export const TimeAnalysisMatrixWidget: React.FC<TimeAnalysisMatrixProps> = ({ tr
               </Tooltip>
             </div>
             <p className="text-[10px] uppercase font-black tracking-widest opacity-40">Day vs Hour Heatmap</p>
+            </div>
+            {fullscreenButton}
           </div>
         </div>
         <div className="flex items-center gap-3">
@@ -151,53 +249,7 @@ export const TimeAnalysisMatrixWidget: React.FC<TimeAnalysisMatrixProps> = ({ tr
         </div>
       </div>
 
-      <div className="flex-1 overflow-x-auto custom-scrollbar pb-2 touch-pan-x overscroll-x-contain" style={{ touchAction: 'pan-x pan-y' }}>
-        <div className="min-w-[900px]">
-          <div className="flex mb-3 ml-14">
-            {hours.map(h => (
-              <div key={h} className="flex-1 text-center text-[7px] font-bold opacity-35 uppercase tracking-wider">
-                {h % 3 === 0 ? h.toString().padStart(2, '0') : ''}
-              </div>
-            ))}
-          </div>
-
-          <div className="space-y-1.5">
-            {days.map(day => (
-              <div key={day} className="flex items-center">
-                <div className="w-14 text-[11px] font-bold uppercase opacity-50 text-right pr-3">{day}</div>
-                <div className="flex-1 flex gap-[2px] h-10">
-                  {hours.map(hour => {
-                    const cell = matrixData[day][hour];
-                    return (
-                      <div
-                        key={hour}
-                        className={`flex-1 rounded-sm hover:ring-2 hover:ring-white/30 cursor-pointer relative z-10`}
-                        style={{ 
-                          backgroundColor: getBgColor(cell.pnl, cell.count, day, hour),
-                          minWidth: '18px'
-                        }}
-                        onMouseEnter={(e) => handleMouseMove(e, day, hour)}
-                        onMouseMove={(e) => handleMouseMove(e, day, hour)}
-                        onMouseLeave={() => setHoveredCell(null)}
-                      />
-                    );
-                  })}
-                </div>
-              </div>
-            ))}
-          </div>
-
-          <div className="flex mt-3 ml-14">
-            {hours.map(h => (
-              <div key={h} className="flex-1 text-center">
-                <span className={`text-[6px] font-bold uppercase px-1 py-0.5 rounded ${sessionColors[getSessionLabel(h)]}`}>
-                  {getSessionLabel(h)}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
+      {renderHeatmap(false)}
 
       {hoveredCell && matrixData[hoveredCell.day][hoveredCell.hour].count > 0 && (() => {
           const cell = matrixData[hoveredCell.day][hoveredCell.hour];
@@ -273,6 +325,6 @@ export const TimeAnalysisMatrixWidget: React.FC<TimeAnalysisMatrixProps> = ({ tr
           <span>Timezone: {getTimezoneLabel()}</span>
         </div>
       </div>
-    </div>
+    </>
   );
 };

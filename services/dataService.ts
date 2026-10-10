@@ -1,5 +1,6 @@
 import { supabase } from '../lib/supabase';
-import { Trade, Note, DailyBias, UserProfile, Goal, StrategyDiagram, DBTrade, DBGoal, BacktestSession, CashTransaction, DBCashTransaction, Portfolio } from '../types';
+import { persistentGetSync, persistentSet, persistentRemove } from '../lib/persistentStore';
+import { Trade, Note, DailyBias, UserProfile, Goal, StrategyDiagram, DBTrade, DBGoal, BacktestSession, CashTransaction, DBCashTransaction, Portfolio, PortfolioAccount } from '../types';
 import { APP_CONSTANTS, PLAN_FEATURES, normalizePlan } from '../lib/constants';
 import { normalizeTrade } from '../lib/trade-normalization';
 
@@ -25,6 +26,30 @@ const sanitizeTimestamp = (value: unknown): string | null => {
   return new Date(timestamp).toISOString();
 };
 
+/**
+ * Foreign-key rejection on portfolio_id (e.g. a stray
+ * trades_portfolio_id_fkey pointing at a portfolios table that doesn't
+ * hold client-generated ids like 'default' or local UUIDs).
+ * portfolio_id is plain text by design — no FK must exist — so the fix is
+ * to strip it and retry, keeping the localStorage overlay as the assignment.
+ */
+export const isPortfolioFkViolation = (error: any): boolean => {
+  if (!error) return false;
+  const code = String((error as any).code || '');
+  const msg = String(
+    (error as any).message || (error as any).details || (error as any).hint || ''
+  ).toLowerCase();
+  return code === '23503' && msg.includes('portfolio');
+};
+
+const stripPortfolioId = <T extends Record<string, any>>(data: T): T => {
+  if (data && typeof data === 'object' && 'portfolio_id' in data) {
+    const { portfolio_id: _drop, ...rest } = data;
+    return rest as T;
+  }
+  return data;
+};
+
 export const extractMissingColumnName = (error: any): string | null => {
   if (!error) return null;
   const message = String(error.message || error.details || error.hint || '');
@@ -42,6 +67,10 @@ export const extractMissingColumnName = (error: any): string | null => {
   if (!isColumnError) return null;
 
   const patterns = [
+    // Postgres 42703 passthrough: `column trades.commissions does not exist`
+    // (optionally quoted, optionally table-prefixed) — must come before the
+    // generic catch-alls below so we get the column, not the table name.
+    /column\s+(.+?)\s+does not exist/i,
     /Could not find the '([^']+)' column/i,
     /column "([^"]+)" of relation/i,
     /column "([^"]+)" does not exist/i,
@@ -54,19 +83,52 @@ export const extractMissingColumnName = (error: any): string | null => {
   for (const pattern of patterns) {
     const match = message.match(pattern);
     if (match && match[1]) {
-      return match[1].replace(/["']/g, '').trim();
+      // Normalize `"trades"."commissions"` / `trades.commissions` → `commissions`
+      // so callers can compare against bare snake_case column keys.
+      return match[1].replace(/["']/g, '').trim().split('.').pop() || null;
     }
   }
 
   return null;
 };
 
+// Journal list queries omit the heavy chart_candles payload; chart data is
+// loaded lazily per trade via getTradeChartCandles when a chart is opened.
+const TRADE_LIST_COLUMNS = [
+  'id', 'ticket_id', 'pair', 'asset_type', 'date', 'time', 'session', 'direction',
+  'entry_price', 'exit_price', 'stop_loss', 'take_profit', 'lots', 'result', 'pnl',
+  'commissions', 'fees', 'swap', 'rr', 'rating', 'tags', 'notes', 'emotions',
+  'plan_adherence', 'trading_mistake', 'mindset', 'exit_comment', 'voice_note',
+  'open_time', 'close_time', 'before_screenshot', 'after_screenshot', 'setup_id',
+  'setup_name', 'deleted_at', 'chart_timeframe', 'updated_at', 'portfolio_id',
+].join(',');
+// Fallback column list for bulletproof reads (see getTrades).
+const TRADE_LIST_COLUMNS_WITHOUT_PORTFOLIO = TRADE_LIST_COLUMNS.split(',').filter(c => c !== 'portfolio_id').join(',');
+// Discipline engine columns (migration 20260921). Appended last so the
+// pre-migration fallback below can strip exactly these.
+const DISCIPLINE_COLUMNS = [
+  'checklist_template_id', 'checklist_checks', 'adherence_rate', 'execution_grade', 'behavior_tags',
+];
+const TRADE_LIST_COLUMNS_WITH_DISCIPLINE = [...TRADE_LIST_COLUMNS.split(','), ...DISCIPLINE_COLUMNS].join(',');
+
+// Last getTrades failure (null on success). Surfaced in Diagnostics so a
+// silently-empty History is always explainable. Module-level by design:
+// dataService is a singleton.
+let lastTradesLoadError: string | null = null;
+const setLastTradesLoadError = (msg: string | null) => { lastTradesLoadError = msg; };
+export const getLastTradesLoadError = (): string | null => lastTradesLoadError;
+
 const tradePortfolioKey = (userId: string) => `jfx_trade_portfolios_${userId}`;
+
+export const getTradePortfolioKey = tradePortfolioKey;
 
 export const readTradePortfolioOverlay = (userId: string): Record<string, string> => {
   try {
     if (typeof window === 'undefined') return {};
-    const raw = window.localStorage.getItem(tradePortfolioKey(userId));
+    // Sync mirror (localStorage + in-memory) — hydrated from native
+    // Preferences at boot via hydrateUserKeysFromNative. Never async here:
+    // this runs per-row during getTrades mapping.
+    const raw = persistentGetSync(tradePortfolioKey(userId));
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : {};
@@ -74,14 +136,44 @@ export const readTradePortfolioOverlay = (userId: string): Record<string, string
 };
 
 export const writeTradePortfolioOverlay = (userId: string, tradeId: string, portfolioId: string) => {
+  writeTradePortfolioOverlays(userId, { [tradeId]: portfolioId });
+};
+
+/** Bulk version: one localStorage read-modify-write for many assignments. */
+export const writeTradePortfolioOverlays = (userId: string, entries: Record<string, string>) => {
   try {
-    if (typeof window === 'undefined' || !tradeId || !portfolioId) return;
+    if (typeof window === 'undefined' || !userId) return;
     const overlay = readTradePortfolioOverlay(userId);
-    overlay[tradeId] = portfolioId;
+    let touched = false;
+    for (const [tradeId, portfolioId] of Object.entries(entries)) {
+      if (tradeId && portfolioId) {
+        overlay[tradeId] = portfolioId;
+        touched = true;
+      }
+    }
+    if (!touched) return;
     const keys = Object.keys(overlay).slice(-2000);
     const capped: Record<string, string> = {};
     for (const k of keys) capped[k] = overlay[k];
-    window.localStorage.setItem(tradePortfolioKey(userId), JSON.stringify(capped));
+    // Dual-write: sync mirror + durable native copy (survives APK restarts).
+    persistentSet(tradePortfolioKey(userId), JSON.stringify(capped));
+  } catch { /* storage blocked — non-fatal */ }
+};
+
+/** Remove overlay assignments (e.g. after bulk delete) in one write. */
+export const removeTradePortfolioOverlays = (userId: string, tradeIds: string[]) => {
+  try {
+    if (typeof window === 'undefined' || !userId || tradeIds.length === 0) return;
+    const overlay = readTradePortfolioOverlay(userId);
+    let touched = false;
+    for (const id of tradeIds) {
+      if (id in overlay) {
+        delete overlay[id];
+        touched = true;
+      }
+    }
+    if (!touched) return;
+    persistentSet(tradePortfolioKey(userId), JSON.stringify(overlay));
   } catch { /* storage blocked — non-fatal */ }
 };
 
@@ -97,7 +189,7 @@ export const reassignTradePortfolioOverlay = (userId: string, fromPortfolioId: s
       }
     }
     if (modified) {
-      window.localStorage.setItem(tradePortfolioKey(userId), JSON.stringify(overlay));
+      persistentSet(tradePortfolioKey(userId), JSON.stringify(overlay));
     }
   } catch { /* ignore */ }
 };
@@ -114,7 +206,7 @@ export const clearTradePortfolioOverlayForPortfolio = (userId: string, portfolio
       }
     }
     if (modified) {
-      window.localStorage.setItem(tradePortfolioKey(userId), JSON.stringify(overlay));
+      persistentSet(tradePortfolioKey(userId), JSON.stringify(overlay));
     }
   } catch { /* ignore */ }
 };
@@ -124,9 +216,225 @@ const withClientPortfolio = <T extends Trade>(trade: T, portfolioId?: string): T
   return trade;
 };
 
+/**
+ * Canonical test to determine if a trade belongs to a given portfolio.
+ * - 'all': matches every trade.
+ * - Default portfolio ('default' or defaultPortfolioId UUID): matches trades with
+ *   no portfolio_id, 'default', or defaultPortfolioId.
+ * - Custom portfolio: matches trades whose portfolio_id strictly matches targetPortfolioId.
+ */
+export const isTradeInPortfolio = (
+  tradePortfolioId: string | null | undefined,
+  targetPortfolioId: string | null | undefined,
+  defaultPortfolioId: string | null | undefined
+): boolean => {
+  if (!targetPortfolioId || targetPortfolioId === 'all') return true;
+
+  const defId = defaultPortfolioId || 'default';
+  const isTargetDefault = targetPortfolioId === 'default' || targetPortfolioId === defId;
+  const isTradeDefault = !tradePortfolioId || tradePortfolioId === 'default' || tradePortfolioId === defId;
+
+  if (isTargetDefault) {
+    return isTradeDefault;
+  }
+  return tradePortfolioId === targetPortfolioId;
+};
+
+/** Honest per-row outcome for bulk imports (no shortfall inference). */
+export interface BatchAddResult {
+  /** Server-mapped rows. `__duplicate` marks already-in-journal hits. */
+  saved: Array<Trade & { __duplicate?: boolean }>;
+  /** Rows that failed for a real reason (offline, RLS…). */
+  failedCount: number;
+  /** First failure message, if any. */
+  firstError: string | null;
+}
+
+/**
+ * Single-row durable insert shared by addTrade AND batchAddTrades, so bulk
+ * imports behave EXACTLY like History's per-deal adds: ticket pre-check,
+ * FK/missing-column strip retries, and unique-race recovery to the existing
+ * row flagged __duplicate.
+ */
+const withInsertTimeout = <T>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
+  Promise.race([
+    promise,
+    new Promise<T>((_, reject) =>
+      setTimeout(() => reject(new Error(`${label} timed out — please check your connection and try again.`)), ms)
+    ),
+  ]);
+
+const insertSingleTrade = async (userId: string, trade: Trade): Promise<Trade & { __duplicate?: boolean }> => {
+  const normalizedInput = normalizeTrade(trade, {}, { preserveProvidedPnl: trade.ticketId !== undefined });
+
+  const [beforeUrl, afterUrl, voiceUrl] = await withInsertTimeout(Promise.all([
+    uploadImage(userId, normalizedInput.beforeScreenshot, 'before'),
+    uploadImage(userId, normalizedInput.afterScreenshot, 'after'),
+    uploadVoiceNote(userId, normalizedInput.voiceNote),
+  ]), 30000, 'Media upload');
+
+  const tradeToSave = {
+    ...normalizedInput,
+    beforeScreenshot: beforeUrl,
+    afterScreenshot: afterUrl,
+    voiceNote: voiceUrl,
+  };
+
+  const dbTrade = buildTradeDbPayload(tradeToSave, userId);
+
+  if (dbTrade.ticket_id) {
+    const { data: existing } = await supabase
+      .from('trades')
+      .select('id')
+      .eq('user_id', userId)
+      .eq('ticket_id', dbTrade.ticket_id)
+      .maybeSingle();
+
+    if (existing) {
+      const { data } = await supabase
+        .from('trades')
+        .select('*')
+        .eq('id', existing.id)
+        .maybeSingle();
+      if (!data) throw new Error('Duplicate trade row could not be loaded.');
+      await cleanupNewTradeMedia(data as Partial<DBTrade> | undefined, [beforeUrl, afterUrl, voiceUrl]);
+      const mapped = mapTradeFromDB(data as DBTrade);
+      const targetPid = normalizedInput.portfolio_id;
+      const overlay = readTradePortfolioOverlay(userId);
+      const existingPid = (data as DBTrade).portfolio_id || overlay[existing.id];
+      const isSamePortfolio = isTradeInPortfolio(existingPid, targetPid, undefined);
+
+      if (!isSamePortfolio && targetPid) {
+        // Trade is being imported into a new portfolio — re-assign it!
+        try {
+          await supabase
+            .from('trades')
+            .update({ portfolio_id: targetPid })
+            .eq('id', existing.id)
+            .eq('user_id', userId);
+        } catch { /* best effort */ }
+        writeTradePortfolioOverlay(userId, mapped.id, targetPid);
+        mapped.portfolio_id = targetPid;
+        // NOT a duplicate for this portfolio!
+        return mapped;
+      }
+
+      withClientPortfolio(mapped, targetPid || existingPid);
+      (mapped as Trade & { __duplicate?: boolean }).__duplicate = true;
+      if (mapped.id && targetPid) {
+        writeTradePortfolioOverlay(userId, mapped.id, targetPid);
+      }
+      return mapped;
+    }
+  }
+
+  const performInsert = async (data: Partial<DBTrade>): Promise<DBTrade> => {
+    const { data: insertedRow, error } = await supabase
+      .from('trades')
+      .insert(data)
+      .select()
+      .single();
+
+    if (error) {
+      if (isPortfolioFkViolation(error) && data && 'portfolio_id' in data) {
+        console.warn('portfolio_id FK rejected the insert. Retrying without it (overlay keeps assignment).');
+        return performInsert(stripPortfolioId(data));
+      }
+      const missingField = extractMissingColumnName(error) as keyof DBTrade | null;
+      if (missingField && missingField in data) {
+        console.warn(`Column ${missingField} missing in trades table. Retrying insert without it.`);
+        const { [missingField]: _, ...safeData } = data;
+        return performInsert(safeData);
+      }
+      throw error;
+    }
+    return insertedRow as DBTrade;
+  };
+
+  let data: DBTrade;
+  try {
+    data = await withInsertTimeout(performInsert(dbTrade), 30000, 'Trade save');
+  } catch (err: any) {
+    // Race: two tabs/imports inserting the same ticket at once (unique
+    // user_id+ticket_id). Resolve to the existing row instead of failing.
+    const msg = String(err?.message || err?.details || '');
+    const isUnique = err?.code === '23505' || /duplicate|unique|already exists/i.test(msg);
+    if (dbTrade.ticket_id && isUnique) {
+      const { data: existingRow } = await supabase
+        .from('trades')
+        .select('*')
+        .eq('user_id', userId)
+        .eq('ticket_id', dbTrade.ticket_id)
+        .maybeSingle();
+      if (existingRow) {
+        await cleanupNewTradeMedia(existingRow as Partial<DBTrade>, [beforeUrl, afterUrl, voiceUrl]);
+        const mapped = mapTradeFromDB(existingRow as DBTrade);
+        const targetPid = normalizedInput.portfolio_id;
+        const overlay = readTradePortfolioOverlay(userId);
+        const existingPid = (existingRow as DBTrade).portfolio_id || overlay[existingRow.id];
+        const isSamePortfolio = isTradeInPortfolio(existingPid, targetPid, undefined);
+
+        if (!isSamePortfolio && targetPid) {
+          try {
+            await supabase
+              .from('trades')
+              .update({ portfolio_id: targetPid })
+              .eq('id', existingRow.id)
+              .eq('user_id', userId);
+          } catch { /* best effort */ }
+          writeTradePortfolioOverlay(userId, mapped.id, targetPid);
+          mapped.portfolio_id = targetPid;
+          return mapped;
+        }
+
+        withClientPortfolio(mapped, targetPid || existingPid);
+        (mapped as Trade & { __duplicate?: boolean }).__duplicate = true;
+        if (mapped.id && targetPid) {
+          writeTradePortfolioOverlay(userId, mapped.id, targetPid);
+        }
+        return mapped;
+      }
+    }
+    await cleanupNewTradeMedia(undefined, [beforeUrl, afterUrl, voiceUrl]);
+    throw err;
+  }
+  const mapped = mapTradeFromDB(data);
+  withClientPortfolio(mapped, normalizedInput.portfolio_id);
+  if (mapped.id && normalizedInput.portfolio_id) {
+    writeTradePortfolioOverlay(userId, mapped.id, normalizedInput.portfolio_id);
+  }
+  return mapped;
+};
+
+/** Bounded-concurrency pool: `limit` workers drain `items` in order. */
+const runPooled = async <T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+  onSettled?: (index: number) => void,
+): Promise<Array<{ ok: true; value: R } | { ok: false; error: unknown }>> => {
+  const out: Array<{ ok: true; value: R } | { ok: false; error: unknown }> = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      try {
+        out[idx] = { ok: true, value: await fn(items[idx], idx) };
+      } catch (error) {
+        out[idx] = { ok: false, error };
+      } finally {
+        onSettled?.(idx);
+      }
+    }
+  });
+  await Promise.all(workers);
+  return out;
+};
+
 // Helper to map DB Trade to App Trade
 export const mapTradeFromDB = (dbTrade: DBTrade): Trade => normalizeTrade({
   id: dbTrade.id,
+  updatedAt: dbTrade.updated_at,
   ticketId: dbTrade.ticket_id || undefined,
   pair: dbTrade.pair || '',
   assetType: dbTrade.asset_type || 'Forex',
@@ -163,6 +471,20 @@ export const mapTradeFromDB = (dbTrade: DBTrade): Trade => normalizeTrade({
   deletedAt: dbTrade.deleted_at,
   chartCandles: dbTrade.chart_candles || undefined,
   chartTimeframe: dbTrade.chart_timeframe || undefined,
+  portfolio_id: (dbTrade as DBTrade).portfolio_id || undefined,
+  checklistTemplateId: dbTrade.checklist_template_id || undefined,
+  checklistChecks: (dbTrade.checklist_checks && typeof dbTrade.checklist_checks === 'object'
+    ? dbTrade.checklist_checks as Record<string, boolean>
+    : undefined),
+  adherenceRate: typeof dbTrade.adherence_rate === 'number' && Number.isFinite(dbTrade.adherence_rate)
+    ? dbTrade.adherence_rate
+    : undefined,
+  executionGrade: ['A', 'B', 'C', 'D', 'F'].includes(dbTrade.execution_grade as string)
+    ? dbTrade.execution_grade as Trade['executionGrade']
+    : undefined,
+  behaviorTags: Array.isArray(dbTrade.behavior_tags)
+    ? (dbTrade.behavior_tags as unknown[]).map(t => String(t)).filter(Boolean)
+    : undefined,
 });
 
 // Helper to map App Trade to DB Trade
@@ -214,6 +536,22 @@ const buildTradeDbPayload = (trade: Partial<Trade>, userId: string, fallback: Pa
     deleted_at: merged.deletedAt,
     chart_candles: merged.chartCandles || null,
     chart_timeframe: merged.chartTimeframe || null,
+    // Discipline engine snapshot. If the migration hasn't landed yet,
+    // performInsert/performUpdate strip these via extractMissingColumnName
+    // and local state remains the source of truth (same pattern as portfolio_id).
+    checklist_template_id: merged.checklistTemplateId || null,
+    checklist_checks: merged.checklistChecks && Object.keys(merged.checklistChecks).length
+      ? merged.checklistChecks
+      : null,
+    adherence_rate: typeof merged.adherenceRate === 'number' && Number.isFinite(merged.adherenceRate)
+      ? merged.adherenceRate
+      : null,
+    execution_grade: merged.executionGrade || null,
+    behavior_tags: merged.behaviorTags && merged.behaviorTags.length ? merged.behaviorTags : null,
+    // Durable server-side portfolio assignment (migration 20260920). If the
+    // column does not exist yet, performInsert/performUpdate strips it via
+    // extractMissingColumnName and the localStorage overlay covers the row.
+    portfolio_id: (merged as Trade).portfolio_id || null,
   };
 };
 
@@ -751,42 +1089,219 @@ const deleteVoiceNoteFile = async (voiceUrl: string | undefined) => {
   }
 };
 
-// ─── Portfolios: server sync stubs (localStorage mode until a portfolios
-// table + RLS lands in Supabase; every caller already try/catches) ───────────
-const portfolioOffline = () => {
-  const err = new Error('Portfolio server sync not configured (PORTFOLIO_OFFLINE)');
-  (err as any).code = 'PORTFOLIO_OFFLINE';
+// Remove newly uploaded replacement media after a failed DB write. The row
+// was not changed, so only uploads that are not referenced by the previous
+// row are deleted; existing media is left untouched.
+const cleanupNewTradeMedia = async (current: Partial<DBTrade> | undefined, urls: Array<string | undefined>) => {
+  const previous = new Set([
+    current?.before_screenshot,
+    current?.after_screenshot,
+    current?.voice_note,
+  ].filter((url): url is string => Boolean(url)));
+  await Promise.allSettled(urls
+    .filter((url): url is string => Boolean(url && url.includes('trade-images') && !previous.has(url)))
+    .map((url) => deleteImageFile(url)));
+};
+
+// ─── Portfolios: server sync (migration 20260921) with overlay fallback ───
+// Every function degrades gracefully when offline or when the table hasn't
+// been created yet (callers already try/catch): overlay + local cache keep
+// the UI working, and ids are client-generated UUIDs preserved server-side
+// so trades.portfolio_id stays valid across uninstall/reinstall.
+const PORTFOLIO_OFFLINE_CODE = 'PORTFOLIO_OFFLINE';
+
+const portfolioOffline = (detail?: string) => {
+  const err = new Error(detail || 'Portfolio server sync unavailable (PORTFOLIO_OFFLINE)');
+  (err as any).code = PORTFOLIO_OFFLINE_CODE;
   throw err;
 };
 
-export const fetchPortfolios = async (_userId: string): Promise<Portfolio[]> => {
-  return portfolioOffline();
+/** True when the portfolios table isn't reachable (vs a real failure). */
+const isPortfolioSyncUnavailable = (error: any): boolean => {
+  if (!error) return false;
+  const code = String((error as any).code || '');
+  if (code === PORTFOLIO_OFFLINE_CODE || code === 'PGRST205' || code === '42P01') return true;
+  const msg = String((error as any).message || (error as any).details || (error as any).hint || '').toLowerCase();
+  return (
+    msg.includes('does not exist') ||
+    (msg.includes('portfolios') && (msg.includes('schema cache') || msg.includes('relation')))
+  );
 };
 
-export const insertPortfolio = async (_userId: string, draft: Portfolio): Promise<Portfolio> => {
-  return portfolioOffline();
+interface DBPortfolio {
+  id: string;
+  user_id: string;
+  name: string;
+  description?: string | null;
+  purpose?: string | null;
+  source?: string | null;
+  starting_balance?: number | null;
+  currency?: string | null;
+  is_default?: boolean | null;
+  is_archived?: boolean | null;
+  accounts?: PortfolioAccount[] | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+const mapPortfolioFromDB = (row: DBPortfolio): Portfolio => ({
+  id: row.id,
+  name: row.name || 'Portfolio',
+  description: row.description || undefined,
+  purpose: (row.purpose as Portfolio['purpose']) || undefined,
+  source: (row.source as Portfolio['source']) || 'manual',
+  startingBalance: row.starting_balance !== null && row.starting_balance !== undefined ? Number(row.starting_balance) : undefined,
+  currency: row.currency || undefined,
+  isDefault: Boolean(row.is_default),
+  isArchived: Boolean(row.is_archived),
+  accounts: Array.isArray(row.accounts) ? row.accounts : [],
+  createdAt: row.created_at || new Date().toISOString(),
+  updatedAt: row.updated_at || undefined,
+});
+
+const buildPortfolioDbPayload = (userId: string, p: Portfolio): Record<string, unknown> => ({
+  // Preserve the client-generated UUID so existing trades.portfolio_id
+  // values keep matching after reinstalls. The seed 'default' is NOT a
+  // UUID — callers translate it before insert (see insertPortfolio).
+  id: p.id,
+  user_id: userId,
+  name: p.name,
+  description: p.description || null,
+  purpose: p.purpose || null,
+  source: p.source || 'manual',
+  starting_balance: p.startingBalance ?? null,
+  currency: p.currency || null,
+  is_default: Boolean(p.isDefault),
+  is_archived: Boolean(p.isArchived),
+  accounts: p.accounts || [],
+});
+
+export const fetchPortfolios = async (userId: string): Promise<Portfolio[]> => {
+  const { data, error } = await supabase
+    .from('portfolios')
+    .select('*')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: true });
+  if (error) return portfolioOffline(`fetchPortfolios: ${error.message || error.code}`);
+  return (data || []).map((row: any) => mapPortfolioFromDB(row as DBPortfolio));
 };
 
-export const patchPortfolio = async (_id: string, _patch: Partial<Portfolio>): Promise<void> => {
-  return portfolioOffline();
+export const insertPortfolio = async (userId: string, draft: Portfolio): Promise<Portfolio> => {
+  // The local seed id 'default' is not a UUID and can never be a PK.
+  // Server rows always get real UUIDs; callers remap draft→saved ids.
+  const payload = buildPortfolioDbPayload(userId, draft);
+  if (draft.id === 'default' || !/^[0-9a-f-]{36}$/i.test(String(draft.id))) {
+    delete (payload as Record<string, unknown>).id;
+  }
+  const { data, error } = await supabase
+    .from('portfolios')
+    .insert(payload)
+    .select()
+    .single();
+  if (error) return portfolioOffline(`insertPortfolio: ${error.message || error.code}`);
+  return mapPortfolioFromDB(data as DBPortfolio);
 };
 
-export const deletePortfolioRow = async (_id: string): Promise<void> => {
-  return portfolioOffline();
+export const patchPortfolio = async (id: string, patch: Partial<Portfolio>): Promise<void> => {
+  if (id === 'default') return; // seed has no server row
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return portfolioOffline('patchPortfolio: not authenticated');
+  const payload: Record<string, unknown> = {};
+  if (patch.name !== undefined) payload.name = patch.name;
+  if (patch.description !== undefined) payload.description = patch.description || null;
+  if (patch.purpose !== undefined) payload.purpose = patch.purpose || null;
+  if (patch.source !== undefined) payload.source = patch.source || 'manual';
+  if (patch.startingBalance !== undefined) payload.starting_balance = patch.startingBalance ?? null;
+  if (patch.currency !== undefined) payload.currency = patch.currency || null;
+  if (patch.isDefault !== undefined) payload.is_default = Boolean(patch.isDefault);
+  if (patch.isArchived !== undefined) payload.is_archived = Boolean(patch.isArchived);
+  if (patch.accounts !== undefined) payload.accounts = patch.accounts || [];
+  if (Object.keys(payload).length === 0) return;
+  const { error } = await supabase
+    .from('portfolios')
+    .update(payload)
+    .eq('id', id)
+    .eq('user_id', user.id);
+  if (error) return portfolioOffline(`patchPortfolio: ${error.message || error.code}`);
+};
+
+export const deletePortfolioRow = async (id: string): Promise<void> => {
+  if (id === 'default') return; // seed has no server row
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return portfolioOffline('deletePortfolioRow: not authenticated');
+  // Soft-archive, never hard-delete: trades referencing this id (e.g. from
+  // an offline window) keep resolving instead of orphaning.
+  const { error } = await supabase
+    .from('portfolios')
+    .update({ is_archived: true })
+    .eq('id', id)
+    .eq('user_id', user.id);
+  if (error) return portfolioOffline(`deletePortfolioRow: ${error.message || error.code}`);
 };
 
 export const reassignTradesPortfolio = async (userId: string, fromId: string, toId: string): Promise<void> => {
+  // Overlay first (instant local consistency), server second (durability).
   if (userId && fromId && toId) {
     reassignTradePortfolioOverlay(userId, fromId, toId);
   }
-  return portfolioOffline();
+  const { error: moveError } = await supabase
+    .from('trades')
+    .update({ portfolio_id: toId })
+    .eq('user_id', userId)
+    .eq('portfolio_id', fromId);
+  if (moveError) {
+    if (isPortfolioFkViolation(moveError)) {
+      // Stray FK on trades.portfolio_id must not block deletes of
+      // portfolios; the overlay already reassigned locally.
+      console.warn('reassignTradesPortfolio: portfolio_id FK blocked server move; overlay kept.');
+      return;
+    }
+    if (isPortfolioSyncUnavailable(moveError) || extractMissingColumnName(moveError)) {
+      return portfolioOffline(`reassignTradesPortfolio: ${moveError.message || moveError.code}`);
+    }
+    throw moveError;
+  }
 };
 
-export const backfillNullTradesToPortfolio = async (_userId: string, _portfolioId: string): Promise<void> => {
-  return portfolioOffline();
+export const backfillNullTradesToPortfolio = async (userId: string, portfolioId: string): Promise<void> => {
+  // Reconcile local overlay entries from 'default' to portfolioId as well
+  if (userId && portfolioId && portfolioId !== 'default') {
+    reassignTradePortfolioOverlay(userId, 'default', portfolioId);
+  }
+  // Covers both never-assigned rows (NULL) and rows stamped with the legacy
+  // local seed id 'default' from before server sync existed — both belong to
+  // the resolved Default once the server Default has a real UUID.
+  const { error } = await supabase
+    .from('trades')
+    .update({ portfolio_id: portfolioId })
+    .eq('user_id', userId)
+    .or('portfolio_id.is.null,portfolio_id.eq.default');
+  if (error) {
+    if (isPortfolioSyncUnavailable(error) || isPortfolioFkViolation(error)) return; // best-effort
+    const missing = extractMissingColumnName(error);
+    if (missing) return; // column/table not migrated yet — overlay covers
+    throw error;
+  }
 };
 
 export const dataService = {
+  // --- Trading locks cloud mirror (server enforcement reads this table) ---
+  // Best-effort: localStorage remains the source of truth on-device; a
+  // missing table/policy (migration not applied) only logs and continues.
+  async savePortfolioLocks(portfolioId: string, locks: unknown) {
+    try {
+      if (!portfolioId || portfolioId === 'default') return;
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!user) return;
+      const { error } = await supabase.from('portfolio_locks').upsert(
+        { user_id: user.id, portfolio_id: portfolioId, locks: locks ?? {}, updated_at: new Date().toISOString() },
+        { onConflict: 'user_id,portfolio_id' }
+      );
+      if (error) console.warn('savePortfolioLocks skipped:', error.message || error.code);
+    } catch (err) {
+      console.warn('savePortfolioLocks skipped:', (err as Error)?.message);
+    }
+  },
   // --- Audit Logs ---
   async logActivity(action: string, details: Record<string, any>) {
     try {
@@ -807,21 +1322,81 @@ export const dataService = {
 
   // --- Trades ---
   async getTrades(userId: string) {
-    const { data, error } = await supabase
+    const runList = async (columns: string) => supabase
       .from('trades')
-      .select('*')
+      .select(columns)
       .eq('user_id', userId)
       .is('deleted_at', null)
       .order('date', { ascending: false });
 
-    if (error) throw error;
+    // Schema-drift armor: the live table may lack columns this client
+    // selects (migrations not yet applied). Strip each missing column the
+    // server names and retry — History can never go empty over schema drift.
+    // Missing fields read back as undefined and normalizeTrade defaults
+    // cover them, so older schemas simply show less detail.
+    let columns = TRADE_LIST_COLUMNS_WITH_DISCIPLINE;
+    let data: any = null;
+    let error: any = null;
+    // Cap is generous on purpose: one request per missing column, worst case.
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const res = await runList(columns);
+      data = res.data;
+      error = res.error;
+      if (!error) break;
+      const missing = extractMissingColumnName(error);
+      const list = columns.split(',');
+      if (!missing || !list.includes(missing)) break;
+      console.warn(`getTrades: column ${missing} missing, retrying without it`);
+      columns = list.filter((c) => c !== missing).join(',');
+    }
+
+    // Bulletproof reads: if the select fails on the new portfolio_id column
+    // (stale PostgREST schema cache, RLS/select regression), retry without
+    // it. The overlay covers assignments, so History can never go fully
+    // empty because of one column. The fallback + original error are
+    // recorded for the Diagnostics panel.
+    if (error) {
+      const msg = String((error as any)?.message || (error as any)?.details || (error as any)?.hint || '');
+      const looksColumnish = /portfolio_id|column|schema cache|PGRST2/i.test(msg);
+      setLastTradesLoadError(`${(error as any)?.code || 'ERR'}: ${msg}`.slice(0, 300));
+      if (looksColumnish) {
+        console.warn('getTrades full-column select failed, retrying without portfolio_id:', msg);
+        const fallback = await runList(TRADE_LIST_COLUMNS_WITHOUT_PORTFOLIO);
+        if (!fallback.error) {
+          setLastTradesLoadError(`fallback-ok (full select failed: ${msg})`.slice(0, 300));
+          data = fallback.data;
+          error = null;
+        } else {
+          setLastTradesLoadError(`${(fallback.error as any)?.code || 'ERR'}: ${String((fallback.error as any)?.message || '')}`.slice(0, 300));
+          throw fallback.error;
+        }
+      } else {
+        throw error;
+      }
+    } else {
+      setLastTradesLoadError(null);
+    }
     const overlay = readTradePortfolioOverlay(userId);
-    return (data || []).map(row => {
+    // Rows are typed loosely because the column list is a runtime string;
+    // mapTradeFromDB validates/coerces every field it reads.
+    // Server portfolio_id wins; overlay covers rows written before migration.
+    const out = (data || []).map((row: any) => {
       const mapped = mapTradeFromDB(row);
-      const pid = overlay[(row as DBTrade).id];
+      const pid = (row as DBTrade).portfolio_id || overlay[(row as DBTrade).id] || undefined;
       if (pid) (mapped as Trade).portfolio_id = pid;
       return mapped;
     });
+    // Fire-and-forget: persist overlay for server-assigned rows so a future
+    // offline cold start still resolves them when Supabase is unreachable.
+    try {
+      const fresh = out.filter(t => (t as Trade).portfolio_id && !overlay[t.id]);
+      if (fresh.length > 0) {
+        const entries: Record<string, string> = {};
+        for (const t of fresh) entries[t.id] = (t as Trade).portfolio_id as string;
+        writeTradePortfolioOverlays(userId, entries);
+      }
+    } catch { /* non-fatal */ }
+    return out;
   },
 
   async getMonthlyTradeCount(userId: string, year: number, month: number) {
@@ -841,195 +1416,266 @@ export const dataService = {
     return count || 0;
   },
 
-  async addTrade(trade: Trade) {
+  async getTradeChartCandles(tradeId: string) {
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) throw new Error('User not authenticated');
 
-    const normalizedInput = normalizeTrade(trade, {}, { preserveProvidedPnl: trade.ticketId !== undefined });
-
-    const [beforeUrl, afterUrl, voiceUrl] = await Promise.all([
-      uploadImage(user.id, normalizedInput.beforeScreenshot, 'before'),
-      uploadImage(user.id, normalizedInput.afterScreenshot, 'after'),
-      uploadVoiceNote(user.id, normalizedInput.voiceNote),
-    ]);
-
-    const tradeToSave = {
-      ...normalizedInput,
-      beforeScreenshot: beforeUrl,
-      afterScreenshot: afterUrl,
-      voiceNote: voiceUrl,
-    };
-
-    const dbTrade = buildTradeDbPayload(tradeToSave, user.id);
-
-    if (dbTrade.ticket_id) {
-      const { data: existing } = await supabase
-        .from('trades')
-        .select('id')
-        .eq('user_id', user.id)
-        .eq('ticket_id', dbTrade.ticket_id)
-        .maybeSingle();
-
-      if (existing) {
-        console.warn(`Trade with ticket ${dbTrade.ticket_id} already exists for this user. Returning existing row instead of duplicating.`);
-        const { data } = await supabase
-          .from('trades')
-          .select('*')
-          .eq('id', existing.id)
-          .single();
-        const mapped = mapTradeFromDB(data);
-        // Preserve the caller's portfolio assignment (server has no portfolio
-        // column) and flag the hit so import UI can report "already in journal"
-        // instead of looking like a silent skip.
-        withClientPortfolio(mapped, normalizedInput.portfolio_id);
-        (mapped as Trade & { __duplicate?: boolean }).__duplicate = true;
-        // Recovery: a retry after the portfolio-scoping bug must also reveal
-        // the hidden row after reload, so persist the overlay on dupe hits.
-        if (mapped.id && normalizedInput.portfolio_id) {
-          writeTradePortfolioOverlay(user.id, mapped.id, normalizedInput.portfolio_id);
-        }
-        return mapped;
-      }
+    const { data, error } = await supabase
+      .from('trades')
+      .select('chart_candles,chart_timeframe')
+      .eq('id', tradeId)
+      .eq('user_id', user.id)
+      .is('deleted_at', null)
+      .maybeSingle();
+    if (error) {
+      // Schema drift: chart columns may not exist yet — the chart tab shows
+      // its empty state instead of breaking the whole trade view.
+      if (extractMissingColumnName(error)) return null;
+      throw error;
     }
-
-    const performInsert = async (data: Partial<DBTrade>): Promise<DBTrade> => {
-      const { data: insertedRow, error } = await supabase
-        .from('trades')
-        .insert(data)
-        .select()
-        .single();
-
-      if (error) {
-        const missingField = extractMissingColumnName(error) as keyof DBTrade | null;
-        if (missingField && missingField in data) {
-          console.warn(`Column ${missingField} missing in trades table. Retrying insert without it.`);
-          const { [missingField]: _, ...safeData } = data;
-          return performInsert(safeData);
-        }
-        throw error;
-      }
-      return insertedRow as DBTrade;
-    };
-
-    let data: DBTrade;
-    try {
-      data = await performInsert(dbTrade);
-    } catch (err: any) {
-      // Race: two tabs/imports inserting the same ticket at once (unique
-      // user_id+ticket_id). Resolve to the existing row instead of failing.
-      const msg = String(err?.message || err?.details || '');
-      const isUnique = err?.code === '23505' || /duplicate|unique|already exists/i.test(msg);
-      if (dbTrade.ticket_id && isUnique) {
-        const { data: existingRow } = await supabase
-          .from('trades')
-          .select('*')
-          .eq('user_id', user.id)
-          .eq('ticket_id', dbTrade.ticket_id)
-          .maybeSingle();
-        if (existingRow) {
-          const mapped = mapTradeFromDB(existingRow as DBTrade);
-          withClientPortfolio(mapped, normalizedInput.portfolio_id);
-          (mapped as Trade & { __duplicate?: boolean }).__duplicate = true;
-          if (mapped.id && normalizedInput.portfolio_id) {
-            writeTradePortfolioOverlay(user.id, mapped.id, normalizedInput.portfolio_id);
-          }
-          return mapped;
-        }
-      }
-      throw err;
-    }
-    const mapped = mapTradeFromDB(data);
-    withClientPortfolio(mapped, normalizedInput.portfolio_id);
-    if (mapped.id && normalizedInput.portfolio_id) {
-      writeTradePortfolioOverlay(user.id, mapped.id, normalizedInput.portfolio_id);
-    }
-    return mapped;
+    return data && Array.isArray(data.chart_candles)
+      ? { candles: data.chart_candles as Trade['chartCandles'], timeframe: data.chart_timeframe || undefined }
+      : null;
   },
 
-  async batchAddTrades(trades: Trade[]) {
+  async addTrade(trade: Trade) {
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) throw new Error('User not authenticated');
+    return insertSingleTrade(user.id, trade);
+  },
+
+  /**
+   * Bulk import with History-single honesty. Fast path stays a single bulk
+   * INSERT; but ANY bulk failure (unique race, RLS, FK…) falls back to the
+   * exact per-row engine singles use (insertSingleTrade, pool of 8), so one
+   * bad row can never kill good ones and dupes are flagged, never inferred.
+   */
+  async batchAddTrades(trades: Trade[]): Promise<BatchAddResult> {
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) throw new Error('User not authenticated');
 
     const normalizedTrades = trades.map(trade =>
       normalizeTrade(trade, {}, { preserveProvidedPnl: trade.ticketId !== undefined })
     );
+    if (normalizedTrades.length === 0) return { saved: [], failedCount: 0, firstError: null };
+
+    const pidByTicket = new Map<string, string>();
+    for (const t of normalizedTrades) {
+      if (t.ticketId && t.portfolio_id) pidByTicket.set(t.ticketId, t.portfolio_id);
+    }
 
     const ticketIds = normalizedTrades.map(t => t.ticketId).filter(Boolean) as string[];
-    
-    let existingTicketIds = new Set<string>();
+    const knownTickets = new Set<string>();
     if (ticketIds.length > 0) {
-      const { data: existing } = await supabase
-        .from('trades')
-        .select('ticket_id')
-        .eq('user_id', user.id)
-        .in('ticket_id', ticketIds);
-      
-      existingTicketIds = new Set(existing?.map(t => t.ticket_id) || []);
+      // Chunked: a 500-row import would otherwise blow the URL length limit.
+      const TICKET_CHUNK = 200;
+      for (let i = 0; i < ticketIds.length; i += TICKET_CHUNK) {
+        const { data: existing } = await supabase
+          .from('trades')
+          .select('ticket_id')
+          .eq('user_id', user.id)
+          .in('ticket_id', ticketIds.slice(i, i + TICKET_CHUNK));
+
+        for (const t of existing || []) {
+          const tid = (t as { ticket_id?: string }).ticket_id;
+          if (tid) knownTickets.add(tid);
+        }
+      }
     }
 
-    // Drop intra-batch duplicates too (same ticket twice in one import).
-    const seenTickets = new Set<string>();
-    const freshTrades = normalizedTrades.filter(t => {
-      if (!t.ticketId || !existingTicketIds.has(t.ticketId)) {
-        if (t.ticketId) {
-          if (seenTickets.has(t.ticketId)) return false;
-          seenTickets.add(t.ticketId);
-        }
-        return true;
-      }
-      return false;
-    });
-    if (freshTrades.length < normalizedTrades.length) {
-      console.warn(`batchAddTrades: skipping ${normalizedTrades.length - freshTrades.length} duplicate ticket(s) for this user.`);
-    }
-    const tradesToSave = freshTrades.map(t => buildTradeDbPayload(t, user.id));
+    const dupeInputs = normalizedTrades.filter(t => t.ticketId && knownTickets.has(t.ticketId));
+    const freshInputs = normalizedTrades.filter(t => !t.ticketId || !knownTickets.has(t.ticketId));
 
-    if (tradesToSave.length === 0) return [];
-
-    const performBatchInsert = async (records: Partial<DBTrade>[]): Promise<DBTrade[]> => {
-      const { data, error } = await supabase
-        .from('trades')
-        .insert(records)
-        .select();
-
-      if (error) {
-        const missingField = extractMissingColumnName(error) as keyof DBTrade | null;
-        if (missingField) {
-          console.warn(`Column ${missingField} missing in trades table. Retrying batch insert without it.`);
-          const safeRecords = records.map(r => {
-            const { [missingField]: _, ...rest } = r;
-            return rest;
-          });
-          return performBatchInsert(safeRecords);
-        }
-        throw error;
-      }
-      return (data || []) as DBTrade[];
+    const saved: Array<Trade & { __duplicate?: boolean }> = [];
+    let failedCount = 0;
+    let firstError: string | null = null;
+    const noteFailure = (e: unknown) => {
+      failedCount++;
+      if (!firstError) firstError = String((e as any)?.message || e || 'unknown error').slice(0, 220);
     };
 
-    const data = await performBatchInsert(tradesToSave);
-    const portfolioByTicket = new Map<string, string>();
-    for (const t of freshTrades) {
-      if (t.ticketId && t.portfolio_id) portfolioByTicket.set(t.ticketId, t.portfolio_id);
+    // Already-in-journal hits: fetch the REAL rows (chunked) so callers get
+    // server-mapped, __duplicate-flagged entries — never inferred, never stubs.
+    const dupeTickets = [...new Set(dupeInputs.map(t => t.ticketId as string))];
+    if (dupeTickets.length > 0) {
+      const TICKET_CHUNK = 200;
+      for (let i = 0; i < dupeTickets.length; i += TICKET_CHUNK) {
+        try {
+          const { data: rows, error } = await supabase
+            .from('trades')
+            .select('*')
+            .eq('user_id', user.id)
+            .in('ticket_id', dupeTickets.slice(i, i + TICKET_CHUNK));
+          if (error) throw error;
+          for (const row of rows || []) {
+            const m = mapTradeFromDB(row as DBTrade);
+            const targetPid = pidByTicket.get((row as DBTrade).ticket_id as string);
+            const overlay = readTradePortfolioOverlay(user.id);
+            const existingPid = (row as DBTrade).portfolio_id || overlay[(row as DBTrade).id];
+            const isSamePortfolio = isTradeInPortfolio(existingPid, targetPid, undefined);
+
+            if (!isSamePortfolio && targetPid) {
+              // Re-assign row to target portfolio on server + overlay!
+              try {
+                await supabase
+                  .from('trades')
+                  .update({ portfolio_id: targetPid })
+                  .eq('id', (row as DBTrade).id)
+                  .eq('user_id', user.id);
+              } catch { /* best-effort */ }
+              writeTradePortfolioOverlay(user.id, m.id, targetPid);
+              m.portfolio_id = targetPid;
+              saved.push(m);
+            } else {
+              withClientPortfolio(m, targetPid || existingPid);
+              (m as Trade & { __duplicate?: boolean }).__duplicate = true;
+              saved.push(m);
+            }
+          }
+        } catch (e) {
+          // Dupe-row fetch is best-effort; the rows exist server-side, so
+          // count them as already-in-journal without row bodies.
+          const slice = dupeTickets.slice(i, i + TICKET_CHUNK);
+          for (const tid of slice) {
+            const input = dupeInputs.find(t => t.ticketId === tid);
+            if (input) {
+              const stub = { ...input, id: `dupe-${tid}` } as Trade & { __duplicate?: boolean };
+              stub.__duplicate = true;
+              saved.push(stub);
+            }
+          }
+          console.warn('batchAddTrades: dupe-row fetch failed, counted as already-in-journal:', e);
+        }
+      }
     }
-    return (data || []).map((row, index) => {
-      const mapped = mapTradeFromDB(row);
-      const pid = (row.ticket_id && portfolioByTicket.get(row.ticket_id)) || freshTrades[index]?.portfolio_id || undefined;
-      withClientPortfolio(mapped, pid);
-      if (mapped.id && pid) writeTradePortfolioOverlay(user.id, mapped.id, pid);
-      return mapped;
-    });
+
+    // Pre-populate overlay entries so any concurrent Realtime echo immediately finds the assigned portfolio_id
+    try {
+      const preEntries: Record<string, string> = {};
+      for (const t of freshInputs) {
+        if (t.id && t.portfolio_id) preEntries[t.id] = t.portfolio_id;
+      }
+      if (Object.keys(preEntries).length > 0) writeTradePortfolioOverlays(user.id, preEntries);
+    } catch { /* non-fatal */ }
+
+    // Fast path: one bulk INSERT for the fresh rows.
+    const bulkInsertFresh = async (inputs: Trade[]): Promise<DBTrade[]> => {
+      const records = inputs.map(t => buildTradeDbPayload(t, user.id));
+      const attempt = async (recs: Partial<DBTrade>[]): Promise<DBTrade[]> => {
+        const { data, error } = await supabase.from('trades').insert(recs).select();
+        if (error) {
+          if (isPortfolioFkViolation(error) && recs.some(r => r && 'portfolio_id' in r)) {
+            console.warn('portfolio_id FK rejected the batch insert. Retrying without it (overlay keeps assignments).');
+            return attempt(recs.map(r => stripPortfolioId(r)));
+          }
+          const missingField = extractMissingColumnName(error) as keyof DBTrade | null;
+          if (missingField) {
+            console.warn(`Column ${missingField} missing in trades table. Retrying batch insert without it.`);
+            return attempt(recs.map(r => {
+              const { [missingField]: _, ...rest } = r;
+              return rest;
+            }));
+          }
+          throw error;
+        }
+        return (data || []) as DBTrade[];
+      };
+      return attempt(records);
+    };
+
+    if (freshInputs.length > 0) {
+      try {
+        const rows = await bulkInsertFresh(freshInputs);
+        // Match rows back to inputs: by ticket first (bulk order isn't
+        // guaranteed), leftovers in order for ticket-less rows.
+        const rowByTicket = new Map<string, DBTrade>();
+        for (const r of rows) {
+          const tid = (r as DBTrade).ticket_id;
+          if (tid && !rowByTicket.has(tid as string)) rowByTicket.set(tid as string, r as DBTrade);
+        }
+        const remaining = rows.filter(r => {
+          const tid = (r as DBTrade).ticket_id;
+          return !tid || !freshInputs.some(t => t.ticketId === tid);
+        });
+        const assigned = new Map<number, DBTrade>();
+        freshInputs.forEach((input, idx) => {
+          if (input.ticketId && rowByTicket.has(input.ticketId)) {
+            const r = rowByTicket.get(input.ticketId)!;
+            assigned.set(idx, r);
+            const ri = remaining.indexOf(r);
+            if (ri >= 0) remaining.splice(ri, 1);
+          }
+        });
+        freshInputs.forEach((input, idx) => {
+          if (!assigned.has(idx)) {
+            const r = remaining.shift();
+            if (r) assigned.set(idx, r);
+          }
+        });
+        for (let idx = 0; idx < freshInputs.length; idx++) {
+          const input = freshInputs[idx];
+          const row = assigned.get(idx);
+          if (!row) { noteFailure(new Error(`Server did not return a row for ${input.pair || 'trade'}`)); continue; }
+          const m = mapTradeFromDB(row);
+          withClientPortfolio(m, pidByTicket.get((row as DBTrade).ticket_id as string) || input.portfolio_id);
+          saved.push(m);
+        }
+      } catch (bulkError) {
+        // Slow path, same engine as History singles: per-row insert with
+        // bounded concurrency. One bad row can no longer kill the batch.
+        console.warn('batchAddTrades: bulk insert failed, retrying per-row:', bulkError);
+        const settled = await runPooled(freshInputs, 8, (input) => insertSingleTrade(user.id, input));
+        for (const s of settled) {
+          if (s.ok === true) saved.push(s.value);
+          else if ('error' in s) noteFailure(s.error);
+        }
+      }
+    }
+
+    // One overlay write for the whole batch instead of one per row
+    // (insertSingleTrade already wrote per-row; this covers bulk rows).
+    try {
+      const entries: Record<string, string> = {};
+      for (const m of saved) {
+        if (m.id && !String(m.id).startsWith('dupe-') && (m as Trade).portfolio_id) {
+          entries[m.id] = (m as Trade).portfolio_id as string;
+        }
+      }
+      if (Object.keys(entries).length > 0) writeTradePortfolioOverlays(user.id, entries);
+    } catch { /* non-fatal */ }
+
+    return { saved, failedCount, firstError };
   },
 
   async updateTrade(trade: Trade): Promise<Trade> {
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) throw new Error('User not authenticated');
 
-    const { data: currentTradeRow } = await supabase
+    // Light pre-read: only the columns the concurrency guard, bridge
+    // freeze and media cleanup actually need — NOT the full row with
+    // chart_candles JSONB. Retries without voice_note on schema drift so the
+    // guard keeps working on older schemas.
+    const preread = async (columns: string) => supabase
       .from('trades')
-      .select('*')
+      .select(columns)
       .eq('id', trade.id)
+      .eq('user_id', user.id)
       .single();
+    let currentTradeRow: any = null;
+    {
+      const first = await preread('id,updated_at,ticket_id,tags,date,time,entry_price,exit_price,result,before_screenshot,after_screenshot,voice_note,portfolio_id');
+      if (first.error && extractMissingColumnName(first.error)) {
+        console.warn('updateTrade pre-read: column missing, retrying without voice_note');
+        const second = await preread('id,updated_at,ticket_id,tags,date,time,entry_price,exit_price,result,before_screenshot,after_screenshot,portfolio_id');
+        currentTradeRow = second.data;
+      } else {
+        currentTradeRow = first.data;
+      }
+    }
+
+    if (trade.updatedAt && currentTradeRow?.updated_at && trade.updatedAt !== currentTradeRow.updated_at) {
+      throw new Error('This trade was updated on another device. Reload it before saving your changes.');
+    }
 
     const currentTrade = currentTradeRow ? mapTradeFromDB(currentTradeRow as DBTrade) : undefined;
     const isBridgeManagedTrade = Boolean(
@@ -1059,24 +1705,12 @@ export const dataService = {
       { preserveProvidedPnl: true }
     );
 
-    const deletePromises: Promise<void>[] = [];
-    if (currentTradeRow) {
-      if (currentTradeRow.before_screenshot && (!normalizedInput.beforeScreenshot || normalizedInput.beforeScreenshot.startsWith('data:'))) {
-        deletePromises.push(deleteImageFile(currentTradeRow.before_screenshot));
-      }
-      if (currentTradeRow.after_screenshot && (!normalizedInput.afterScreenshot || normalizedInput.afterScreenshot.startsWith('data:'))) {
-        deletePromises.push(deleteImageFile(currentTradeRow.after_screenshot));
-      }
-      if (currentTradeRow.voice_note && (!normalizedInput.voiceNote || normalizedInput.voiceNote.startsWith('data:') || normalizedInput.voiceNote !== currentTradeRow.voice_note)) {
-        deletePromises.push(deleteVoiceNoteFile(currentTradeRow.voice_note));
-      }
-    }
-
+    // Upload first. The old object remains reachable until the database row
+    // points at the replacement, so a failed update cannot leave a broken UI.
     const [beforeUrl, afterUrl, voiceUrl] = await Promise.all([
       uploadImage(user.id, normalizedInput.beforeScreenshot, 'before'),
       uploadImage(user.id, normalizedInput.afterScreenshot, 'after'),
       uploadVoiceNote(user.id, normalizedInput.voiceNote),
-      ...deletePromises,
     ]);
 
     const tradeToUpdate = {
@@ -1098,15 +1732,21 @@ export const dataService = {
     }
     
     const performUpdate = async (data: Partial<DBTrade>): Promise<DBTrade> => {
-      const { data: updatedRow, error } = await supabase
+      let query = supabase
         .from('trades')
         .update(data)
         .eq('id', trade.id)
-        .eq('user_id', user.id)
+        .eq('user_id', user.id);
+      if (currentTradeRow?.updated_at) query = query.eq('updated_at', currentTradeRow.updated_at);
+      const { data: updatedRow, error } = await query
         .select('*')
         .single();
-      
+
       if (error) {
+        if (isPortfolioFkViolation(error) && data && 'portfolio_id' in data) {
+          console.warn('portfolio_id FK rejected the update. Retrying without it (overlay keeps assignment).');
+          return performUpdate(stripPortfolioId(data));
+        }
         const missingField = extractMissingColumnName(error) as keyof DBTrade | null;
         if (missingField && missingField in data) {
           console.warn(`Column ${missingField} missing. Retrying without it.`);
@@ -1118,14 +1758,34 @@ export const dataService = {
       return updatedRow as DBTrade;
     };
 
-    const refreshedTrade = await performUpdate(updateData);
-    const mapped = mapTradeFromDB(refreshedTrade);
-    const pid = trade.portfolio_id || (user.id ? readTradePortfolioOverlay(user.id)[trade.id] : undefined);
-    withClientPortfolio(mapped, pid);
-    if (mapped.id && pid && user.id) {
-      writeTradePortfolioOverlay(user.id, mapped.id, pid);
+    try {
+      const refreshedTrade = await performUpdate(updateData);
+
+      const previousMediaToDelete: Promise<void>[] = [];
+      if (currentTradeRow?.before_screenshot && currentTradeRow.before_screenshot !== beforeUrl) {
+        previousMediaToDelete.push(deleteImageFile(currentTradeRow.before_screenshot));
+      }
+      if (currentTradeRow?.after_screenshot && currentTradeRow.after_screenshot !== afterUrl) {
+        previousMediaToDelete.push(deleteImageFile(currentTradeRow.after_screenshot));
+      }
+      if (currentTradeRow?.voice_note && currentTradeRow.voice_note !== voiceUrl) {
+        previousMediaToDelete.push(deleteVoiceNoteFile(currentTradeRow.voice_note));
+      }
+      await Promise.allSettled(previousMediaToDelete);
+
+      const mapped = mapTradeFromDB(refreshedTrade);
+      const pid = trade.portfolio_id || (user.id ? readTradePortfolioOverlay(user.id)[trade.id] : undefined);
+      withClientPortfolio(mapped, pid);
+      if (mapped.id && pid && user.id) {
+        writeTradePortfolioOverlay(user.id, mapped.id, pid);
+      }
+      return mapped;
+    } catch (error) {
+      // The row was not changed, so remove only newly uploaded replacement
+      // files and leave the existing media untouched.
+      await cleanupNewTradeMedia(currentTradeRow as Partial<DBTrade> | undefined, [beforeUrl, afterUrl, voiceUrl]);
+      throw error;
     }
-    return mapped;
   },
 
   async updateTradeComments(tradeId: string, notes: string | undefined, exitComment: string | undefined): Promise<Trade> {
@@ -1142,7 +1802,106 @@ export const dataService = {
 
     if (error) throw error;
     const mapped = mapTradeFromDB(data as DBTrade);
-    const pid = user.id ? readTradePortfolioOverlay(user.id)[tradeId] : undefined;
+    const pid = (data as DBTrade).portfolio_id || (user.id ? readTradePortfolioOverlay(user.id)[tradeId] : undefined);
+    withClientPortfolio(mapped, pid);
+    return mapped;
+  },
+
+  /**
+   * Light fast-path for small metadata edits (notes, rating, tags, checklist…).
+   * Single UPDATE, no pre-read, no media pipeline — ~1 hop vs 3–8.
+   * Only whitelisted columns are ever sent.
+   */
+  async updateTradeFields(tradeId: string, fields: {
+    notes?: string;
+    exitComment?: string;
+    rating?: number;
+    tags?: string[];
+    checklistTemplateId?: string;
+    checklistChecks?: Record<string, boolean>;
+    adherenceRate?: number;
+    executionGrade?: 'A' | 'B' | 'C' | 'D' | 'F';
+    planAdherence?: string;
+    behaviorTags?: string[];
+  }): Promise<Trade> {
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) throw new Error('User not authenticated');
+
+    const payload: Record<string, unknown> = {};
+    if ('notes' in fields) payload.notes = fields.notes || null;
+    if ('exitComment' in fields) payload.exit_comment = fields.exitComment || null;
+    if ('rating' in fields) payload.rating = Number.isFinite(Number(fields.rating)) ? Number(fields.rating) : 0;
+    if ('tags' in fields) payload.tags = Array.isArray(fields.tags) ? fields.tags : [];
+    if ('checklistTemplateId' in fields) payload.checklist_template_id = fields.checklistTemplateId || null;
+    if ('checklistChecks' in fields) {
+      payload.checklist_checks = fields.checklistChecks && Object.keys(fields.checklistChecks).length
+        ? fields.checklistChecks
+        : null;
+    }
+    if ('adherenceRate' in fields) {
+      payload.adherence_rate = typeof fields.adherenceRate === 'number' && Number.isFinite(fields.adherenceRate)
+        ? fields.adherenceRate
+        : null;
+    }
+    if ('executionGrade' in fields) payload.execution_grade = fields.executionGrade || null;
+    if ('planAdherence' in fields) payload.plan_adherence = fields.planAdherence || null;
+    if ('behaviorTags' in fields) {
+      payload.behavior_tags = Array.isArray(fields.behaviorTags) && fields.behaviorTags.length
+        ? fields.behaviorTags
+        : null;
+    }
+    if (Object.keys(payload).length === 0) throw new Error('No editable fields provided');
+
+    const performLight = async (data: Record<string, unknown>): Promise<DBTrade> => {
+      const { data: row, error } = await supabase
+        .from('trades')
+        .update(data)
+        .eq('id', tradeId)
+        .eq('user_id', user.id)
+        .select('*')
+        .single();
+      if (error) {
+        if (isPortfolioFkViolation(error) && data && 'portfolio_id' in data) {
+          console.warn('portfolio_id FK rejected the light update. Retrying without it.');
+          return performLight(stripPortfolioId(data));
+        }
+        const missingField = extractMissingColumnName(error) as keyof DBTrade | null;
+        if (missingField && missingField in data) {
+          const { [missingField]: _, ...safe } = data;
+          return performLight(safe);
+        }
+        throw error;
+      }
+      return row as DBTrade;
+    };
+
+    const data = await performLight(payload);
+    const mapped = mapTradeFromDB(data);
+    const pid = (data as DBTrade).portfolio_id || (user.id ? readTradePortfolioOverlay(user.id)[tradeId] : undefined);
+    withClientPortfolio(mapped, pid);
+    return mapped;
+  },
+
+  /**
+   * Fresh single-row read used by conflict recovery: when the optimistic
+   * editor guard rejects a save, the newest server version is pulled into
+   * state so the user can re-apply the edit on top of it.
+   */
+  async getTrade(tradeId: string): Promise<Trade | null> {
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) throw new Error('User not authenticated');
+
+    const { data, error } = await supabase
+      .from('trades')
+      .select('*')
+      .eq('id', tradeId)
+      .eq('user_id', user.id)
+      .is('deleted_at', null)
+      .single();
+
+    if (error || !data) return null;
+    const mapped = mapTradeFromDB(data as DBTrade);
+    const pid = (data as DBTrade).portfolio_id || readTradePortfolioOverlay(user.id)[tradeId];
     withClientPortfolio(mapped, pid);
     return mapped;
   },
@@ -1151,25 +1910,36 @@ export const dataService = {
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) throw new Error('User not authenticated');
 
+    // Bounded concurrency: 25 writes per chunk, chunks sequential. An
+    // unbounded Promise.all(N) exhausts the connection pool and a single
+    // failure used to abort the whole link operation.
+    const BATCH_CHUNK = 25;
     const performBatch = async (dataList: { id: string, data: Partial<DBTrade> }[]): Promise<void> => {
-      const promises = dataList.map(item => 
-        supabase.from('trades').update(item.data).eq('id', item.id).eq('user_id', user.id)
-      );
+      for (let i = 0; i < dataList.length; i += BATCH_CHUNK) {
+        const slice = dataList.slice(i, i + BATCH_CHUNK);
+        const promises = slice.map(item =>
+          supabase.from('trades').update(item.data).eq('id', item.id).eq('user_id', user.id)
+        );
 
-      const results = await Promise.all(promises);
-      const failedResult = results.find(r => r.error);
-      
-      if (failedResult && failedResult.error) {
-        const missingField = extractMissingColumnName(failedResult.error) as keyof DBTrade | null;
-        if (missingField) {
-          console.warn(`Batch: Column ${missingField} missing. Stripping and retrying.`);
-          const nextDataList = dataList.map(item => {
-            const { [missingField]: _, ...safeData } = item.data;
-            return { id: item.id, data: safeData };
-          });
-          return performBatch(nextDataList);
+        const results = await Promise.all(promises);
+        const failedResult = results.find(r => r.error);
+
+        if (failedResult && failedResult.error) {
+          if (isPortfolioFkViolation(failedResult.error)) {
+            console.warn('Batch: portfolio_id FK rejected the update. Stripping and retrying.');
+            return performBatch(dataList.map(item => ({ id: item.id, data: stripPortfolioId(item.data) })));
+          }
+          const missingField = extractMissingColumnName(failedResult.error) as keyof DBTrade | null;
+          if (missingField) {
+            console.warn(`Batch: Column ${missingField} missing. Stripping and retrying.`);
+            const nextDataList = dataList.map(item => {
+              const { [missingField]: _, ...safeData } = item.data;
+              return { id: item.id, data: safeData };
+            });
+            return performBatch(nextDataList);
+          }
+          throw failedResult.error;
         }
-        throw failedResult.error;
       }
     };
 
@@ -1184,53 +1954,77 @@ export const dataService = {
     await performBatch(initialDataList);
   },
 
+  // .in() lists are chunked: PostgREST URL/param limits break bulk deletes
+  // of hundreds of ids in one call.
   async deleteTrades(tradeIds: string[]) {
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) throw new Error('User not authenticated');
 
-    const { error } = await supabase
-      .from('trades')
-      .update({ deleted_at: new Date().toISOString() })
-      .in('id', tradeIds)
-      .eq('user_id', user.id);
+    const CHUNK = 200;
+    for (let i = 0; i < tradeIds.length; i += CHUNK) {
+      const { error } = await supabase
+        .from('trades')
+        .update({ deleted_at: new Date().toISOString() })
+        .in('id', tradeIds.slice(i, i + CHUNK))
+        .eq('user_id', user.id);
 
-    if (error) throw error;
+      if (error) throw error;
+    }
   },
 
   async restoreTrades(tradeIds: string[]) {
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) throw new Error('User not authenticated');
 
-    const { error } = await supabase
-      .from('trades')
-      .update({ deleted_at: null })
-      .in('id', tradeIds)
-      .eq('user_id', user.id);
+    const CHUNK = 200;
+    for (let i = 0; i < tradeIds.length; i += CHUNK) {
+      const { error } = await supabase
+        .from('trades')
+        .update({ deleted_at: null })
+        .in('id', tradeIds.slice(i, i + CHUNK))
+        .eq('user_id', user.id);
 
-    if (error) throw error;
+      if (error) throw error;
+    }
   },
 
-  async deduplicateManualTrades() {
+  // Returns removed ids AND a human-readable summary so callers can show
+  // exactly what was treated as duplicate (no more mystery deletions).
+  async deduplicateManualTrades(): Promise<{ removed: number; removedIds: string[]; summary: string[] }> {
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) throw new Error('User not authenticated');
 
+    // Full identity key (desktop parity): date|time|pair|direction|
+    // entry|exit|lots|pnl. The old mobile key ignored time/exit/pnl and
+    // false-positive-deleted distinct same-day trades.
     const { data: manualTrades, error } = await supabase
       .from('trades')
-      .select('id, pair, date, entry_price, direction, lots')
+      .select('id, pair, date, time, entry_price, exit_price, direction, lots, pnl')
       .eq('user_id', user.id)
       .is('ticket_id', null)
       .is('deleted_at', null);
 
     if (error) throw error;
-    if (!manualTrades || manualTrades.length === 0) return 0;
+    if (!manualTrades || manualTrades.length === 0) return { removed: 0, removedIds: [], summary: [] };
 
     const seen = new Set<string>();
     const duplicateIds: string[] = [];
+    const summary: string[] = [];
 
     manualTrades.forEach(trade => {
-      const key = `${trade.date}-${trade.pair}-${trade.direction}-${trade.entry_price}-${trade.lots}`;
+      const key = [
+        trade.date,
+        trade.time || '',
+        trade.pair,
+        trade.direction,
+        trade.entry_price,
+        trade.exit_price ?? '',
+        trade.lots,
+        trade.pnl,
+      ].join('|');
       if (seen.has(key)) {
         duplicateIds.push(trade.id);
+        summary.push(`${trade.date || '?'} ${trade.pair || '?'} ${trade.direction || ''}`.trim());
       } else {
         seen.add(key);
       }
@@ -1240,7 +2034,7 @@ export const dataService = {
       await this.deleteTrades(duplicateIds);
     }
 
-    return duplicateIds.length;
+    return { removed: duplicateIds.length, removedIds: duplicateIds, summary };
   },
 
   // --- Notes ---
@@ -1260,7 +2054,8 @@ export const dataService = {
       isList: note.is_list,
       listItems: note.list_items,
       tableData: note.table_data,
-      position: note.position
+      position: note.position,
+      updatedAt: note.updated_at,
     }));
   },
 
@@ -1331,13 +2126,24 @@ export const dataService = {
 
     const { data: currentNote } = await supabase
       .from('notes')
-      .select('image')
+      .select('image, updated_at')
       .eq('id', note.id)
       .eq('user_id', user.id)
-      .single();
+      .maybeSingle();
 
-    if (imageProvided && currentNote?.image && currentNote.image !== nextImage) {
-      await deleteImageFile(currentNote.image);
+    if (!currentNote) {
+      throw new Error('Note no longer exists or you no longer have access to it.');
+    }
+
+    // Optimistic-concurrency check: compare the caller's revision against the
+    // row just read, using exact string equality on the server value. The
+    // previous `.eq('updated_at', ...)` guard false-fired (timestamp
+    // precision/timezone formatting, NULLs), bricking trash/restore/archive
+    // writes with a bogus "updated on another device" error.
+    // Only string revisions (exact server `updated_at` values) participate —
+    // numeric/local timestamps carry no server revision and must not conflict.
+    if (typeof note.updatedAt === 'string' && note.updatedAt && currentNote.updated_at && note.updatedAt !== currentNote.updated_at) {
+      throw new Error('This note was updated on another device. Reload it before saving your changes.');
     }
 
     const updateData: any = {};
@@ -1357,12 +2163,13 @@ export const dataService = {
     if (note.date !== undefined) updateData.date = note.date;
     if (note.position !== undefined) updateData.position = note.position;
 
-    const performUpdate = async (data: any): Promise<void> => {
-      const { error } = await supabase
+    const performUpdate = async (data: any): Promise<any> => {
+      const query = supabase
         .from('notes')
         .update(data)
         .eq('id', note.id)
         .eq('user_id', user.id);
+      const { error, data: updatedRows } = await query.select('*');
 
       if (error) {
         console.error("Supabase updateNote error:", error);
@@ -1379,9 +2186,40 @@ export const dataService = {
         }
         throw error;
       }
+      if (!updatedRows || updatedRows.length === 0) {
+        throw new Error('Note no longer exists or you no longer have access to it.');
+      }
+      return updatedRows[0];
     };
 
-    await performUpdate(updateData);
+    let savedRow: any;
+    try {
+      savedRow = await performUpdate(updateData);
+    } catch (error) {
+      // The row was not changed — remove a newly uploaded replacement image
+      // and leave the existing image untouched.
+      if (imageProvided && nextImage && nextImage !== currentNote?.image) {
+        await deleteImageFile(nextImage);
+      }
+      throw error;
+    }
+
+    // Delete the replaced image only after the database commit succeeded.
+    if (imageProvided && currentNote?.image && currentNote.image !== nextImage) {
+      await deleteImageFile(currentNote.image).catch(() => {});
+    }
+
+    return {
+      ...savedRow,
+      isPinned: savedRow.is_pinned,
+      isArchived: savedRow.is_archived,
+      isTrashed: savedRow.is_trashed,
+      isList: savedRow.is_list,
+      listItems: savedRow.list_items,
+      tableData: savedRow.table_data,
+      position: savedRow.position,
+      updatedAt: savedRow.updated_at,
+    };
   },
 
   async deleteNote(noteId: string) {

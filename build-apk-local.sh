@@ -15,7 +15,7 @@ echo "Java: $(java -version 2>&1 | head -n 1)"
 echo ""
 
 echo "=== 1/3 Building Vite ==="
-npx vite build
+npm run build
 
 echo ""
 echo "=== 2/3 Syncing with Capacitor Android ==="

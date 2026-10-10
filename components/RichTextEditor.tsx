@@ -453,10 +453,10 @@ const RichTextEditor: React.FC<RichTextEditorProps> = ({
   return (
     <div
       ref={editorRef}
-      className={`flex flex-col rounded-xl border transition-all relative ${isDarkMode ? 'bg-[#000000] border-[#27272a] focus-within:border-indigo-500/50' : 'bg-white border-slate-200 focus-within:border-indigo-500'} ${className}`}
+      className={`flex flex-col rounded-xl border-0 transition-all relative ${isDarkMode ? 'bg-[#0a0a0a] border-0 focus-within:border-indigo-500/50' : 'bg-white border-slate-200 focus-within:border-indigo-500'} ${className}`}
     >
       {showToolbar && (
-        <div className={`flex flex-wrap items-center gap-0.5 p-1 border-b transition-colors rounded-t-xl ${isDarkMode ? 'border-[#27272a] bg-black/50' : 'border-slate-200 bg-slate-50/50'}`}>
+        <div className={`flex flex-wrap items-center gap-0.5 p-1 border-0 transition-colors rounded-t-xl ${isDarkMode ? 'border-0 bg-[#0a0a0a]' : 'border-slate-200 bg-slate-50/50'}`}>
           <ToolbarButton
             onClick={() => editor.chain().focus().toggleBold().run()}
             isActive={editor.isActive('bold')}
@@ -481,7 +481,7 @@ const RichTextEditor: React.FC<RichTextEditorProps> = ({
 
           <ToolbarDivider />
 
-          <div className="flex items-center gap-1 mx-1 px-1 border-x border-zinc-500/20">
+          <div className="flex items-center gap-1 mx-1 px-1 border-0">
             {TEXT_COLORS.map(c => (
               <button
                 key={c.name}
@@ -616,7 +616,7 @@ const RichTextEditor: React.FC<RichTextEditorProps> = ({
       {/* Custom Draggable Table Menu */}
       {editor && tableInfo && (
         <div
-          className={`absolute z-[100] p-3 rounded-xl shadow-2xl border select-none transition-shadow ${isDarkMode ? 'bg-[#000000] border-[#27272a] shadow-black/50' : 'bg-white border-slate-200 shadow-slate-200/50'}`}
+          className={`absolute z-[100] p-3 rounded-xl shadow-2xl border select-none transition-shadow ${isDarkMode ? 'bg-[#0a0a0a] border-0 shadow-black/50' : 'bg-white border-slate-200 shadow-slate-200/50'}`}
           style={{
             left: menuOffset.x,
             top: menuOffset.y,

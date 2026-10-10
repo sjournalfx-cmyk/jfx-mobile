@@ -78,3 +78,42 @@ export async function unlockOrientation(): Promise<void> {
     } catch { /* ignore */ }
     persist('auto');
 }
+
+export type LandscapeViewResult = 'locked' | 'overlay-only';
+
+export async function enterLandscapeView(): Promise<LandscapeViewResult> {
+    if (Capacitor.isNativePlatform()) {
+        const { ScreenOrientation } = await import('@capacitor/screen-orientation');
+        await ScreenOrientation.lock({ orientation: 'landscape' });
+        persist('landscape');
+        return 'locked';
+    }
+    if (typeof document !== 'undefined') {
+        const docEl = document.documentElement as any;
+        if (typeof docEl?.requestFullscreen === 'function') {
+            try {
+                await docEl.requestFullscreen();
+            } catch {
+                return 'overlay-only';
+            }
+        }
+    }
+    const orient = typeof screen !== 'undefined' ? (screen as any)?.orientation : undefined;
+    if (!orient?.lock) return 'overlay-only';
+    try {
+        await orient.lock('landscape');
+        persist('landscape');
+        return 'locked';
+    } catch {
+        return 'overlay-only';
+    }
+}
+
+export async function exitLandscapeView(): Promise<void> {
+    try {
+        if (typeof document !== 'undefined' && (document as any).fullscreenElement) {
+            await (document as any).exitFullscreen();
+        }
+    } catch { /* already exited (e.g. Esc) */ }
+    await unlockOrientation();
+}

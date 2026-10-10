@@ -119,6 +119,7 @@ export function __setTokensForTesting(tokens: { accessToken: string; expiresAt: 
 // ------------------------------------------------------------------
 const SESSION_FLAG_KEY = 'jfx_ctrader_session';
 const DEV_REFRESH_KEY = 'jfx_ctrader_dev_refresh';
+const OAUTH_STATE_KEY = 'jfx_ctrader_oauth_state';
 // Explicit-logout intent marker. Set by logout(), cleared by the next
 // handleConnect()/exchangeCode(). While set, all silent auto-reconnect
 // paths (mount refresh, focus listeners, session-flag init) must stay idle.
@@ -155,7 +156,10 @@ function getStoredTokens(): { accessToken: string; expiresAt: number } | null {
 }
 
 /** Refresh the access token from the server (which reads the httpOnly cookie). */
+let refreshInFlight: Promise<boolean> | null = null;
 async function refreshTokensFromCookie(): Promise<boolean> {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
   try {
     // Vercel production reads the httpOnly cookie server-side. The local
     // Vite dev middleware has no cookie jar, so a dev-only stored refresh
@@ -193,7 +197,9 @@ async function refreshTokensFromCookie(): Promise<boolean> {
       expiresAt: Date.now() + ((data.expires_in || data.expiresIn || 2628000) * 1000),
     };
     markSession();
-    // Persist any rotated refresh token for the dev-middleware flow.
+    // The local dev middleware returns the refresh token in the body
+    // (production delivers it via httpOnly cookie / server-side store
+    // instead) — keep a dev-local copy only when the server provides one.
     try {
       const rotated = data.refresh_token || data.refreshToken;
       if (rotated) localStorage.setItem(DEV_REFRESH_KEY, String(rotated));
@@ -201,6 +207,12 @@ async function refreshTokensFromCookie(): Promise<boolean> {
     return true;
   } catch {
     return false;
+  }
+  })();
+  try {
+    return await refreshInFlight;
+  } finally {
+    refreshInFlight = null;
   }
 }
 
@@ -289,6 +301,8 @@ export const PT = {
   GET_ACCOUNTS_BY_ACCESS_TOKEN_RES: 2150,
   GET_CTID_PROFILE_BY_TOKEN_REQ: 2151,
   GET_CTID_PROFILE_BY_TOKEN_RES: 2152,
+  GET_POSITION_UNREALIZED_PNL_REQ: 2187,
+  GET_POSITION_UNREALIZED_PNL_RES: 2188,
   HEARTBEAT_EVENT: 51,
 };
 
@@ -502,17 +516,43 @@ export function getAuthorizeUrl(): string {
   url.searchParams.set('redirect_uri', redirectUri);
   url.searchParams.set('scope', SCOPE);
   url.searchParams.set('product', 'web');
-  if (isNative) url.searchParams.set('state', 'jfx-native');
+  if (isNative) {
+    // The installed app uses its registered deep-link state.
+    url.searchParams.set('state', 'jfx-native');
+  } else {
+    // One-time CSRF state for the web redirect flow, verified in exchangeCode.
+    const state = (typeof crypto !== 'undefined' && 'randomUUID' in crypto)
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    try {
+      sessionStorage.setItem(OAUTH_STATE_KEY, state);
+    } catch {
+      throw new Error('Browser storage is required to start cTrader authorization.');
+    }
+    url.searchParams.set('state', state);
+  }
   return url.toString();
 }
 
-export async function exchangeCode(code: string): Promise<{ ok: boolean; error?: string }> {
+export async function exchangeCode(code: string, state: string | null = null): Promise<{ ok: boolean; error?: string }> {
   const redirectUri = getCallbackUri();
   try {
+    // CSRF protection: when this flow generated a one-time state, the
+    // callback must present it back. The native deep-link state and manual
+    // code-paste flows (no stored state) bypass this check.
+    const isNativeCallback = state === 'jfx-native';
+    let expectedState: string | null = null;
+    try { expectedState = sessionStorage.getItem(OAUTH_STATE_KEY); } catch { /* blocked */ }
+    if (!isNativeCallback && expectedState && (!state || state !== expectedState)) {
+      return { ok: false, error: 'Invalid or expired cTrader authorization state. Please try connecting again.' };
+    }
+    if (expectedState) {
+      try { sessionStorage.removeItem(OAUTH_STATE_KEY); } catch { /* blocked */ }
+    }
     const sessionRes = await supabase.auth.getSession();
     const jwt = sessionRes?.data?.session?.access_token;
-    const headers: Record<string, string> = {};
-    if (jwt) headers['Authorization'] = `Bearer ${jwt}`;
+    if (!jwt) return { ok: false, error: 'Sign in again before connecting cTrader.' };
+    const headers: Record<string, string> = { Authorization: `Bearer ${jwt}` };
 
     const res = await fetch(apiUrl(`/api/ctrader/exchange?code=${encodeURIComponent(code)}&redirect_uri=${encodeURIComponent(redirectUri)}`), { headers });
     const data = await res.json().catch(() => ({}));
@@ -520,6 +560,19 @@ export async function exchangeCode(code: string): Promise<{ ok: boolean; error?:
       const msg = data?.error || data?.errorCode || `HTTP ${res.status}`;
       console.warn('[cTrader] exchange failed:', msg, data);
       return { ok: false, error: String(msg) };
+    }
+    if (data.ok === true) {
+      // Production: tokens stay server-side; pull a short-lived access token
+      // into memory for direct WebSocket broker calls.
+      markSession();
+      const refreshed = await refreshTokensFromCookie().catch(() => false);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('ctrader_auth_success', { detail: { ok: true } }));
+      }
+      if (!refreshed) {
+        return { ok: false, error: 'Connected, but the trading session could not be established. Please try again.' };
+      }
+      return { ok: true };
     }
     if (data.accessToken) {
       // The refresh token is stored server-side in an httpOnly cookie by the exchange endpoint.
@@ -739,25 +792,70 @@ async function authenticatedRequest(
     }
   }
 }
+export interface CtraderPositionUnrealizedPnL {
+  positionId: number;
+  grossUnrealizedPnL: number;
+  netUnrealizedPnL: number;
+}
+
+export async function getPositionUnrealizedPnL(
+  ctidTraderAccountId: number,
+  isDemo: boolean = true
+): Promise<CtraderPositionUnrealizedPnL[]> {
+  try {
+    const data = await authenticatedRequest(
+      ctidTraderAccountId,
+      PT.GET_POSITION_UNREALIZED_PNL_REQ,
+      { ctidTraderAccountId },
+      isDemo,
+      { allowEnvironmentFallback: false }
+    );
+    const list = data?.positionUnrealizedPnL || [];
+    return list.map((item: any) => ({
+      positionId: Number(item.positionId),
+      grossUnrealizedPnL: Number(item.grossUnrealizedPnL ?? 0),
+      netUnrealizedPnL: Number(item.netUnrealizedPnL ?? 0),
+    }));
+  } catch {
+    return [];
+  }
+}
+
 export async function getPositions(ctidTraderAccountId: number, isDemo: boolean = true): Promise<CtraderPosition[]> {
-  const data = await authenticatedRequest(ctidTraderAccountId, PT.RECONCILE_REQ, {
-    ctidTraderAccountId,
-  }, isDemo, { allowEnvironmentFallback: true });
+  const [data, pnlList] = await Promise.all([
+    authenticatedRequest(ctidTraderAccountId, PT.RECONCILE_REQ, {
+      ctidTraderAccountId,
+    }, isDemo, { allowEnvironmentFallback: true }),
+    getPositionUnrealizedPnL(ctidTraderAccountId, isDemo).catch(() => [] as CtraderPositionUnrealizedPnL[]),
+  ]);
+
+  const pnlMap = new Map<number, { gross: number; net: number }>();
+  for (const item of pnlList) {
+    pnlMap.set(item.positionId, { gross: item.grossUnrealizedPnL, net: item.netUnrealizedPnL });
+  }
 
   return (data.position || []).map((pos: any) => {
     // cTrader positions have nested tradeData for symbol/volume/side
     const tradeData = pos.tradeData || pos;
+    const posId = Number(pos.positionId);
+    const pnl = pnlMap.get(posId);
+    const moneyDigits = pos.moneyDigits !== undefined && Number.isFinite(Number(pos.moneyDigits)) ? Number(pos.moneyDigits) : 2;
+    const moneyDivisor = Math.pow(10, moneyDigits);
+    const serverProfit = pnl ? pnl.gross / moneyDivisor : Number(pos.profit ?? 0) / moneyDivisor;
+    const openPrice = Number(pos.price ?? tradeData.openPrice ?? 0);
+    const currentPrice = Number(pos.currentPrice ?? pos.price ?? tradeData.openPrice ?? 0);
+
     return {
-      positionId: Number(pos.positionId),
+      positionId: posId,
       symbol: tradeData.symbolName || tradeData.symbol || String(tradeData.symbolId || ''),
       symbolId: Number(tradeData.symbolId),
       volume: Number(tradeData.volume ?? 0) / 10000000,
       tradeSide: tradeData.tradeSide === 1 ? 'buy' : 'sell',
-      openPrice: Number(pos.price ?? tradeData.openPrice ?? 0),
-      currentPrice: Number(pos.currentPrice ?? 0),
-      profit: Number(pos.profit ?? 0) / 100,
-      swap: Number(pos.swap ?? 0) / 100,
-      commission: Number(pos.commission ?? 0) / 100,
+      openPrice,
+      currentPrice,
+      profit: serverProfit,
+      swap: Number(pos.swap ?? 0) / moneyDivisor,
+      commission: Number(pos.commission ?? 0) / moneyDivisor,
       openTimestamp: new Date(Number(tradeData.openTimestamp ?? Date.now())).toISOString(),
       stopLoss: pos.stopLoss ? Number(pos.stopLoss) : undefined,
       takeProfit: pos.takeProfit ? Number(pos.takeProfit) : undefined,
@@ -867,7 +965,10 @@ export async function getClosedDeals(ctidTraderAccountId: number, fromTimestamp?
       orderId: Number(deal.orderId ?? 0),
       symbol: deal.symbolName || deal.symbol || tradeData.symbolName || tradeData.symbol || '',
       symbolId: typeof symbolId === 'number' && Number.isFinite(symbolId) ? symbolId : undefined,
-      tradeSide: deal.tradeSide === 1 ? 'buy' : 'sell',
+      // Closing deals: tradeSide is the execution side (opposite of position).
+      // tradeSide=1 (buy-to-close) → position was 'sell' (short).
+      // tradeSide=2 (sell-to-close) → position was 'buy' (long).
+      tradeSide: deal.tradeSide === 1 ? 'sell' : 'buy',
       volume: Number(deal.filledVolume ?? deal.volume ?? 0) / 10000000,
       price: scalePrice(deal.executionPrice ?? deal.price ?? 0, symbolId, digitsById, deal.symbolName || tradeData.symbolName),
       profit: Number(deal.closePositionDetail?.grossProfit ?? deal.profit ?? 0) / 100,
@@ -1309,19 +1410,19 @@ export async function getSymbolsList(ctidTraderAccountId: number, isDemo: boolea
   return data.symbol || [];
 }
 
-export async function subscribeToSpots(ctidTraderAccountId: number, symbolId: number, isDemo: boolean = true): Promise<any> {
-  // No environment fallback: spot events are consumed by listeners filtered on
-  // this environment, so a silent host switch would break the live ticks.
+export async function subscribeToSpots(ctidTraderAccountId: number, symbolId: number | number[], isDemo: boolean = true): Promise<any> {
+  const symbolIds = Array.isArray(symbolId) ? symbolId : [symbolId];
   return authenticatedRequest(ctidTraderAccountId, PT.SUBSCRIBE_SPOTS_REQ, {
     ctidTraderAccountId,
-    symbolId: [symbolId],
+    symbolId: symbolIds,
   }, isDemo);
 }
 
-export async function unsubscribeFromSpots(ctidTraderAccountId: number, symbolId: number, isDemo: boolean = true): Promise<any> {
+export async function unsubscribeFromSpots(ctidTraderAccountId: number, symbolId: number | number[], isDemo: boolean = true): Promise<any> {
+  const symbolIds = Array.isArray(symbolId) ? symbolId : [symbolId];
   return authenticatedRequest(ctidTraderAccountId, PT.UNSUBSCRIBE_SPOTS_REQ, {
     ctidTraderAccountId,
-    symbolId: [symbolId],
+    symbolId: symbolIds,
   }, isDemo);
 }
 
@@ -1379,7 +1480,10 @@ export async function getTrendbars(
 
   const res = await authenticatedRequest(ctidTraderAccountId, PT.GET_TRENDBARS_REQ, payload, isDemo, { allowEnvironmentFallback: true });
 
-  const divisor = 100000;
+  // cTrader trendbar prices are integers scaled by the symbol's digits
+  // (same as deal prices). Use 10^digits — NOT a hardcoded 100000 — so
+  // synthetic indices (digits=2) and JPY pairs (digits=3) convert correctly.
+  const divisor = Math.pow(10, digits);
   const trendbars = res.trendbar || [];
 
   const candles: Candle[] = trendbars.map((bar: any) => {

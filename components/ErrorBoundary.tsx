@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RefreshCw, Home } from 'lucide-react';
+import { APP_BUILD_ID } from '../lib/buildInfo';
 
 interface Props {
   children?: React.ReactNode;
@@ -58,10 +59,12 @@ class ErrorBoundary extends React.Component<Props, State> {
             {error && (
               <div className="mb-8 text-left">
                 <span className="text-[10px] font-black uppercase tracking-wider text-rose-500 mb-2 block">Error details</span>
-                <code className={`block p-3 rounded-xl text-xs font-mono overflow-x-auto max-h-32 border whitespace-pre-wrap break-words ${
+                <code className={`block p-3 rounded-xl text-xs font-mono overflow-x-auto max-h-48 border whitespace-pre-wrap break-words ${
                   isDarkMode ? 'bg-black border-zinc-800 text-rose-300' : 'bg-rose-50 border-rose-200 text-rose-800'
                 }`}>
                   {error.message}
+                  {error.stack ? `\n\n${error.stack.split('\n').slice(0, 6).join('\n')}` : ''}
+                  {`\n\nbuild ${APP_BUILD_ID}`}
                 </code>
               </div>
             )}
