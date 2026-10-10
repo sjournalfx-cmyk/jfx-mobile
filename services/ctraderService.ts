@@ -1,10 +1,48 @@
 import { Candle, EADeal, EAPosition } from '../types';
 import { supabase } from '../lib/supabase';
 import { apiBaseUrl, apiUrl, isNative } from '../lib/capacitor';
+import { CapacitorHttp } from '@capacitor/core';
 
 const CTRADER_ID_BASE = 'https://id.ctrader.com';
 const WS_DEMO = 'wss://demo.ctraderapi.com:5036';
 const WS_LIVE = 'wss://live.ctraderapi.com:5036';
+
+/**
+ * Wrapper around fetch/CapacitorHttp.request for calls to /api/ctrader/* endpoints.
+ *
+ * Inside the native WebView the origin is https://localhost which cannot pass
+ * CORS preflight to https://www.jfxjournal.site. CapacitorHttp.request() routes
+ * the HTTP call through Android's native layer, bypassing the browser CORS engine.
+ * On web, regular fetch is used (same-origin, no CORS issue).
+ */
+async function nativeFetch(
+  url: string,
+  options: { method?: string; headers?: Record<string, string>; body?: string } = {}
+): Promise<{ ok: boolean; status: number; json: () => Promise<any> }> {
+  if (isNative) {
+    const method = (options.method || 'GET').toUpperCase();
+    const response = await CapacitorHttp.request({
+      method,
+      url,
+      headers: options.headers || {},
+      data: options.body ? JSON.parse(options.body) : undefined,
+    });
+    const status = response.status;
+    const ok = status >= 200 && status < 300;
+    return {
+      ok,
+      status,
+      json: async () => (typeof response.data === 'string' ? JSON.parse(response.data) : response.data),
+    };
+  }
+  // Web: use standard fetch
+  const res = await fetch(url, options);
+  return {
+    ok: res.ok,
+    status: res.status,
+    json: () => res.json(),
+  };
+}
 
 // The client ID is a public OAuth identifier (safe to ship to the browser).
 // The client secret is required by the cTrader Open API web flow for the direct
@@ -183,7 +221,7 @@ async function refreshTokensFromCookie(): Promise<boolean> {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (supabaseJwt) headers['Authorization'] = `Bearer ${supabaseJwt}`;
 
-    const res = await fetch(apiUrl('/api/ctrader/refresh'), {
+    const res = await nativeFetch(apiUrl('/api/ctrader/refresh'), {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
@@ -554,7 +592,7 @@ export async function exchangeCode(code: string, state: string | null = null): P
     if (!jwt) return { ok: false, error: 'Sign in again before connecting cTrader.' };
     const headers: Record<string, string> = { Authorization: `Bearer ${jwt}` };
 
-    const res = await fetch(apiUrl(`/api/ctrader/exchange?code=${encodeURIComponent(code)}&redirect_uri=${encodeURIComponent(redirectUri)}`), { headers });
+    const res = await nativeFetch(apiUrl(`/api/ctrader/exchange?code=${encodeURIComponent(code)}&redirect_uri=${encodeURIComponent(redirectUri)}`), { headers });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const msg = data?.error || data?.errorCode || `HTTP ${res.status}`;
@@ -645,7 +683,7 @@ export async function logout(): Promise<void> {
     } catch { /* session unavailable */ }
     const headers: Record<string, string> = {};
     if (supabaseJwt) headers['Authorization'] = `Bearer ${supabaseJwt}`;
-    await fetch(apiUrl('/api/ctrader/logout'), { method: 'POST', headers });
+    await nativeFetch(apiUrl('/api/ctrader/logout'), { method: 'POST', headers });
   } catch { /* ignore */ }
   appAuthDone.clear();
   appAuthPromises.clear();
@@ -667,7 +705,7 @@ export async function getAccounts(): Promise<CtraderAccount[]> {
   const tokens = await getTokens();
   if (!tokens) throw new Error('Not authenticated with cTrader');
 
-  const res = await fetch(apiUrl('/api/ctrader/accounts'), {
+  const res = await nativeFetch(apiUrl('/api/ctrader/accounts'), {
     headers: { Authorization: `Bearer ${tokens.accessToken}` },
   });
 
