@@ -8,7 +8,6 @@ const config: CapacitorConfig = {
     androidScheme: 'https'
   },
   plugins: {
-    CapacitorHttp: { enabled: true },
     Camera: {},
     Preferences: {}
   }
