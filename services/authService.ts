@@ -45,10 +45,12 @@ export const authService = {
    * redirect; the appUrlOpen listener in App.tsx completes the session.
    */
   async signInWithGoogleNative() {
+    const redirectBase = (import.meta as any)?.env?.VITE_API_BASE_URL || 'https://www.jfxjournal.site';
+    const redirectTo = `${redirectBase}/auth/callback?native=1`;
     const { data, error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
       options: {
-        redirectTo: 'site.jfxjournal.app://auth-callback',
+        redirectTo,
         skipBrowserRedirect: true,
       },
     });

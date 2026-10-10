@@ -62,6 +62,12 @@ const Auth: React.FC<AuthProps> = ({ isDarkMode, onLogin, onRegister }) => {
   const handleGoogleSignIn = async () => {
     setError(null);
     setIsGoogleLoading(true);
+
+    // Safety timeout to prevent infinite loading spinner
+    const timer = setTimeout(() => {
+      setIsGoogleLoading(false);
+    }, 45000);
+
     try {
       let isNative = false;
       try {
@@ -70,20 +76,36 @@ const Auth: React.FC<AuthProps> = ({ isDarkMode, onLogin, onRegister }) => {
       } catch {
         isNative = false;
       }
+
       if (isNative) {
-        // System browser / Custom Tab flow; the appUrlOpen deep-link
-        // listener completes the session.
+        // If user closes the Custom Tab without completing sign-in, reset spinner
+        try {
+          const { Browser } = await import('@capacitor/browser');
+          const handle = await Browser.addListener('browserFinished', () => {
+            clearTimeout(timer);
+            setIsGoogleLoading(false);
+            void handle.remove();
+          });
+        } catch {
+          /* ignore */
+        }
+
         const { error } = await authService.signInWithGoogleNative();
-        if (error) throw error;
+        if (error) {
+          clearTimeout(timer);
+          throw error;
+        }
       } else {
-        // supabase-js auto-redirects the browser to the OAuth URL.
         const { error } = await authService.signInWithGoogle(
           `${window.location.origin}/auth/callback`
         );
-        if (error) throw error;
+        if (error) {
+          clearTimeout(timer);
+          throw error;
+        }
       }
-      // Navigation away happens automatically; keep the spinner in case it stalls.
     } catch (err: any) {
+      clearTimeout(timer);
       console.error(err);
       setError(err.message || 'Google sign-in failed. Please try again.');
       setIsGoogleLoading(false);

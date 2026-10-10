@@ -86,8 +86,8 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
     // PKCE is required for the Google OAuth code-exchange flow
     // (supabase.auth.exchangeCodeForSession on the deep-link return).
     flowType: 'pkce',
-    // Natively the session arrives via deep link, not the WebView URL.
-    detectSessionInUrl: !isNative,
+    // Explicit session exchange in auth handlers avoids race conditions with supabase-js auto-detection.
+    detectSessionInUrl: false,
     persistSession: true,
     autoRefreshToken: true,
     ...(isNative ? { storage: nativeAuthStorage } : {}),

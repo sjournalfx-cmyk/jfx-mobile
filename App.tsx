@@ -155,11 +155,21 @@ const AppContent: React.FC = () => {
     }
   }, []);
 
-  // Web OAuth return (?code= in URL).
+  // Web OAuth return (/auth/callback or ?code= in URL).
   useEffect(() => {
-    // Supabase Google OAuth returns to /auth/callback?code= (auto-exchanged
-    // by supabase-js session detection) — never a cTrader code.
-    if (window.location.pathname === '/auth/callback') return;
+    if (window.location.pathname === '/auth/callback') {
+      const searchParams = new URLSearchParams(window.location.search);
+      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+      const code = searchParams.get('code') || hashParams.get('code');
+      const err = searchParams.get('error_description') || searchParams.get('error') || hashParams.get('error_description') || hashParams.get('error');
+
+      // Clear URL synchronously
+      window.history.replaceState({}, '', '/');
+
+      void handleGoogleOAuthReturn(code, err);
+      return;
+    }
+
     const params = new URLSearchParams(window.location.search);
     const code = params.get('code');
     if (!code || params.has('ctrader_ready')) return;
@@ -171,7 +181,7 @@ const AppContent: React.FC = () => {
     const state = params.get('state');
     window.history.replaceState({}, '', window.location.pathname);
     void handleOAuthCode(code, state);
-  }, [handleOAuthCode]);
+  }, [handleOAuthCode, handleGoogleOAuthReturn]);
 
   // Google OAuth return (site.jfxjournal.app://auth-callback?code=...).
   // Completes the PKCE code exchange, closes the Custom Tab and signs in.
@@ -191,6 +201,21 @@ const AppContent: React.FC = () => {
       return;
     }
     if (!code) {
+      // Check if session already exists before declaring cancel
+      try {
+        const { supabase } = await import('./lib/supabase');
+        const { data: { session } } = await supabase.auth.getSession();
+        if (session?.user) {
+          setUserId(session.user.id);
+          setUserEmail(session.user.email || '');
+          await loadUserData(session.user.id);
+          setIsAuthenticated(true);
+          posthog.identify(session.user.id, { email: session.user.email || '' });
+          closeBrowser();
+          return;
+        }
+      } catch { /* ignore */ }
+
       addToast({
         type: 'info',
         title: 'Sign-In Cancelled',
@@ -202,8 +227,16 @@ const AppContent: React.FC = () => {
     }
     try {
       const { supabase } = await import('./lib/supabase');
-      const { error } = await supabase.auth.exchangeCodeForSession(code);
-      if (error) throw error;
+      // If a session already exists, proceed directly
+      const { data: { session: existingSession } } = await supabase.auth.getSession();
+      if (!existingSession?.user) {
+        const { error } = await supabase.auth.exchangeCodeForSession(code);
+        if (error) {
+          // Check if session landed despite exchange error
+          const { data: { session: retrySession } } = await supabase.auth.getSession();
+          if (!retrySession?.user) throw error;
+        }
+      }
       const { data: { user } } = await supabase.auth.getUser();
       if (user) {
         setUserId(user.id);
@@ -235,13 +268,14 @@ const AppContent: React.FC = () => {
           try {
             const url = data?.url || '';
             // Google sign-in return — handled separately from cTrader.
-            if (url.startsWith('site.jfxjournal.app://auth-callback')) {
-              const query = url.includes('?') ? url.split('?').slice(1).join('?') : '';
-              const params = new URLSearchParams(query);
-              void handleGoogleOAuthReturn(
-                params.get('code'),
-                params.get('error_description') || params.get('error')
-              );
+            if (url.includes('auth-callback')) {
+              const queryString = url.includes('?') ? url.split('?').slice(1).join('?') : '';
+              const hashString = url.includes('#') ? url.split('#').slice(1).join('#') : '';
+              const searchParams = new URLSearchParams(queryString);
+              const hashParams = new URLSearchParams(hashString);
+              const code = searchParams.get('code') || hashParams.get('code');
+              const err = searchParams.get('error_description') || searchParams.get('error') || hashParams.get('error_description') || hashParams.get('error');
+              void handleGoogleOAuthReturn(code, err);
               return;
             }
             const query = url.includes('?') ? url.split('?').slice(1).join('?') : '';

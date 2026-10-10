@@ -46,6 +46,22 @@
                 <data android:scheme="site.jfxjournal.app" android:host="auth-callback" />
             </intent-filter>
 
+            <!-- Broad fallback for site.jfxjournal.app scheme -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="site.jfxjournal.app" />
+            </intent-filter>
+
+            <!-- Fallback for jfxjournal://auth-callback -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="jfxjournal" android:host="auth-callback" />
+            </intent-filter>
+
         </activity>
 
         <provider
