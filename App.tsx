@@ -1648,6 +1648,7 @@ const onDirectLogout = async () => {
               currentView={currentView}
               onViewChange={setCurrentView}
               onSettingsTabChange={setSettingsTab}
+              activePortfolioSource={activePortfolio?.source}
               isDarkMode={isDarkMode}
               onOpenQuickLog={() => setIsQuickLogOpen(true)}
               onLogout={onLogout}
