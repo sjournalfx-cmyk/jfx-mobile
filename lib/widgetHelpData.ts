@@ -363,8 +363,8 @@ export const WIDGET_HELP_DATABASE: Record<string, WidgetHelpArticle> = {
     riskReward: { id: 'riskReward', title: 'What is Risk/Reward?', category: 'Overview', breadcrumb: 'Help Center / Overview / Risk Reward', definition: 'Risk/Reward compares the average amount you gain on winning trades with the average amount you lose on losing trades.', formula: 'Risk/Reward = Average win ÷ Absolute average loss', formulaExample: 'An average win of R200 and average loss of R100 produces a 2.0 risk/reward ratio.' },
     netProfit: { id: 'netProfit', title: 'What is Net P/L?', category: 'Overview', breadcrumb: 'Help Center / Overview / Net Profit Loss', definition: 'Net P/L is the total realised result from all completed trades after gains and losses are combined.', formula: 'Net P/L = Gross profit − Gross loss', formulaExample: 'Positive net P/L means the selected completed trades made money overall.' },
     timeAnalysis: { id: 'timeAnalysis', title: 'What is Time Analysis?', category: 'Timing', breadcrumb: 'Help Center / Timing / Time Analysis', definition: 'Time Analysis maps your completed-trade performance by day and hour, making productive and weak trading windows easier to identify.', formula: 'Time-slot P/L = Sum of completed-trade P/L in that day and hour', formulaExample: 'Treat a hot or cold slot cautiously until it contains enough trades to be representative.' },
-    strategyPerformance: { id: 'strategyPerformance', title: 'What is Strategy Performance?', category: 'Trade Analysis', breadcrumb: 'Help Center / Trade Analysis / Strategy Performance', definition: 'Strategy Performance groups completed trades by strategy tag to compare their activity and cumulative P/L.', formula: 'Strategy P/L = Sum of completed-trade P/L sharing a strategy tag', formulaExample: 'A strategy with fewer trades may need more samples before it is scaled or removed.' },
-    tradingMistakes: { id: 'tradingMistakes', title: 'What are Trading Mistakes?', category: 'Rules Compliance', breadcrumb: 'Help Center / Rules Compliance / Trading Mistakes', definition: 'Trading Mistakes tracks the frequency and impact of mistakes recorded in your journal, so recurring execution issues become visible.', formula: 'Mistake count = Number of completed trades tagged with each mistake', formulaExample: 'Focus on the mistakes that recur most often or coincide with the largest losses.' },
+    strategyPerformance: { id: 'strategyPerformance', title: 'What is Strategy Performance?', category: 'Advanced', breadcrumb: 'Help Center / Advanced / Strategy Performance', definition: 'Strategy Performance groups completed trades by strategy tag to compare their activity and cumulative P/L.', formula: 'Strategy P/L = Sum of completed-trade P/L sharing a strategy tag', formulaExample: 'A strategy with fewer trades may need more samples before it is scaled or removed.' },
+    tradingMistakes: { id: 'tradingMistakes', title: 'What are Trading Mistakes?', category: 'Advanced', breadcrumb: 'Help Center / Advanced / Trading Mistakes', definition: 'Trading Mistakes tracks the frequency and impact of mistakes recorded in your journal, so recurring execution issues become visible.', formula: 'Mistake count = Number of completed trades tagged with each mistake', formulaExample: 'Focus on the mistakes that recur most often or coincide with the largest losses.' },
     detailedReport: { id: 'detailedReport', title: 'What is the Detailed Performance Report?', category: 'Reports', breadcrumb: 'Help Center / Reports / Detailed Performance Report', definition: 'The Detailed Performance Report consolidates key performance metrics, trading-day activity, and drawdown information for review.', formula: 'Report values are calculated from the completed trades in the active journal data.', formulaExample: 'Use it to review the full performance picture instead of relying on any one metric.' },
     marketSessions: { id: 'marketSessions', title: 'What is Market Session Performance?', category: 'Timing', breadcrumb: 'Help Center / Timing / Market Sessions', definition: 'Market Session Performance groups completed trades by Asian, London, overlap, and New York trading sessions.', formula: 'Session P/L = Sum of completed-trade P/L assigned to that session', formulaExample: 'Session results can help you focus preparation on the times your method performs best.' },
     hourlyPerformance: { id: 'hourlyPerformance', title: 'What is Hourly Performance?', category: 'Timing', breadcrumb: 'Help Center / Timing / Hourly Performance', definition: 'Hourly Performance compares trade activity, duration, and results for each hour of the day.', formula: 'Hourly P/L = Sum of completed-trade P/L opened in each hour', formulaExample: 'Check that a favourable hour has enough trades before changing your trading schedule.' },
@@ -438,6 +438,41 @@ export const WIDGET_HELP_DATABASE: Record<string, WidgetHelpArticle> = {
                     'Reveals which emotion (FOMO, greed, revenge) costs you the most.',
                     'Allows targeted journaling and mental protocols for specific triggers.',
                     'Week-over-week tracking shows if emotional control is improving.',
+                ],
+            },
+        ],
+    },
+
+    revenueMatrix: {
+        id: 'revenueMatrix',
+        title: 'What is the Revenue Heatmap?',
+        category: 'Time Analysis',
+        breadcrumb: 'Help Center / Time Analysis / Revenue Heatmap',
+        definition: 'The Revenue Heatmap visualises your net PnL performance broken down by hour of day and day of week, revealing when you trade best and worst.',
+        formula: 'Cell Value = Net PnL accumulated during Hour [H] on Day [D] across all logged trades',
+        formulaExample: 'Example: All your trades executed on Monday between 10:00–11:00 SAST collectively produced R1,200 in profit → that cell appears bright green.\n\nRed cells indicate consistent losses during that time slot.',
+        whyMisleading: {
+            intro: 'Small trade samples in specific time slots can make a cell look extremely profitable or unprofitable by chance.',
+            examples: [
+                'One big win at 3 AM does not mean 3 AM is your best hour — you need 10+ trades in a slot for statistical significance.',
+                'Avoid eliminating time slots based on 2-3 trades; look for patterns with 15+ occurrences.',
+            ],
+        },
+        howItHelps: [
+            {
+                title: '1. Optimise Your Trading Schedule',
+                points: [
+                    'Focus active trading time on your statistically best hours.',
+                    'Eliminate or reduce trading during consistently red time slots.',
+                    'Aligns session activity with peak market liquidity windows.',
+                ],
+            },
+            {
+                title: '2. Session Planning',
+                points: [
+                    'Plan your trading day around your highest-probability windows.',
+                    'Avoid overtrading during low-performance late-session hours.',
+                    'Identify whether London, NY, or Asian sessions suit your style.',
                 ],
             },
         ],

@@ -369,7 +369,7 @@ export const buildAnalyticsAiSnapshot = (
   return {
     generatedAt: new Date().toISOString(),
     currencySymbol,
-    availableAnalyticsTabs: ['overview', 'equity', 'trades', 'psychology', 'time', 'comparison', 'reports', 'session'],
+    availableAnalyticsTabs: ['overview', 'equity', 'trades', 'psychology', 'time', 'advanced', 'comparison', 'reports', 'session'],
     availableAnalyticsWidgets: [
       'Win Rate',
       'Profit Factor',
@@ -434,7 +434,6 @@ export const buildAnalyticsAiSnapshot = (
           exitComment: stripHtml(trade.exitComment),
           returnPercent: round(effectiveInitialBalance > 0 ? (getSafePnL(trade.pnl) / effectiveInitialBalance) * 100 : 0, 3),
         })),
-      strategyEfficiency,
     },
     psychology: {
       disciplineScore,
@@ -451,6 +450,9 @@ export const buildAnalyticsAiSnapshot = (
       hourly: hourlyStats,
       dailyLog,
       currencyStrength,
+    },
+    advanced: {
+      strategyEfficiency,
     },
     comparison: comparisonLeaders,
     reports: {

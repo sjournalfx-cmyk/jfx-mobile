@@ -1181,29 +1181,65 @@ const {
     }
   };
 
-  const handleUpdateNote = async (note: Note) => {
+  // Two devices (or the autosave queue racing a manual edit) could both write
+  // the same note: the later write carried a stale revision, the server
+  // rejected it, and the user saw a false "updated in another tab" error —
+  // or, worse, the autosave silently reverted their edit. Updates are
+  // therefore serialised per note and the revision is re-read at execution
+  // time, never capture time.
+  const noteRevisionRef = useRef<Map<string, string | undefined>>(new Map());
+  const noteChainRef = useRef<Map<string, Promise<unknown>>>(new Map());
+
+  const getNoteRevision = (noteId: string): string | undefined => {
+    if (noteRevisionRef.current.has(noteId)) return noteRevisionRef.current.get(noteId);
+    return notes.find(n => n.id === noteId)?.updatedAt;
+  };
+
+  const runNoteMutation = <T,>(noteId: string, mutation: () => Promise<T>): Promise<T> => {
+    const previous = noteChainRef.current.get(noteId) ?? Promise.resolve();
+    const task = previous.catch(() => undefined).then(mutation);
+    noteChainRef.current.set(noteId, task);
+    return task.finally(() => {
+      if (noteChainRef.current.get(noteId) === task) noteChainRef.current.delete(noteId);
+    });
+  };
+
+  const handleUpdateNote = async (note: Partial<Note> & { id: string }) => {
     if (isDemoMode) {
       blockDemoAction('Cannot update note');
       return;
     }
-    const previousNote = notes.find(existing => existing.id === note.id);
-    // Optimistic update
-    setNotes(prev => prev.map(n => n.id === note.id ? { ...n, ...note } : n));
-    try {
-      const savedNote = await dataService.updateNote(note);
-      if (savedNote) {
-        setNotes(prev => prev.map(n => n.id === savedNote.id ? { ...n, ...savedNote } : n));
+    return runNoteMutation(note.id, async () => {
+      const payload: Partial<Note> & { id: string } = {
+        ...note,
+        updatedAt: getNoteRevision(note.id),
+      };
+      // Optimistic update — capture the real previous row inside the setter so
+      // the rollback never depends on a stale render closure.
+      let previousNote: Note | undefined;
+      setNotes(prev => {
+        previousNote = prev.find(n => n.id === payload.id);
+        return prev.map(n => n.id === payload.id ? { ...n, ...payload } : n);
+      });
+      try {
+        const savedNote = await dataService.updateNote(payload);
+        if (savedNote) {
+          noteRevisionRef.current.set(savedNote.id, savedNote.updatedAt);
+          setNotes(prev => prev.map(n => n.id === savedNote.id ? { ...n, ...savedNote } : n));
+        }
+        return savedNote;
+      } catch (error) {
+        console.error("Error updating note:", error);
+        if (previousNote) {
+          const rollback = previousNote;
+          setNotes(prev => prev.map(n => n.id === payload.id ? rollback : n));
+        }
+        // Rethrow so callers (trash/restore/pin/autosave) report the real
+        // outcome — swallowing here caused false "Note deleted" success toasts
+        // alongside the real failure. Callers own their toasts.
+        throw error;
       }
-    } catch (error) {
-      console.error("Error updating note:", error);
-      if (previousNote) {
-        setNotes(prev => prev.map(n => n.id === note.id ? previousNote : n));
-      }
-      // Rethrow so callers (trash/restore/pin/autosave) report the real
-      // outcome — swallowing here caused false "Note deleted" success toasts
-      // alongside the real failure. Callers own their toasts.
-      throw error;
-    }
+    });
   };
 
   const handleDeleteNote = async (noteId: string) => {
@@ -1280,6 +1316,19 @@ const {
         message: 'Your note could not be restored. Please try again.',
       });
     }
+  };
+
+  // Apply a persisted reorder locally and refresh the concurrency cache with
+  // the `updated_at` the server returned, so the next edit of any reordered
+  // note is not rejected as "changed elsewhere".
+  const handleReorderNotes = (rows: { id: string; position: number; updatedAt?: string }[]) => {
+    const byId = new Map(rows.map(r => [r.id, r]));
+    setNotes(prev => prev.map(n => {
+      const row = byId.get(n.id);
+      if (!row) return n;
+      if (row.updatedAt) noteRevisionRef.current.set(n.id, row.updatedAt);
+      return { ...n, position: row.position, updatedAt: row.updatedAt ?? n.updatedAt };
+    }));
   };
 
   const handleDeleteNoteForever = async (noteId: string) => {
@@ -1770,6 +1819,7 @@ const onDirectLogout = async () => {
                   notes={activeNotes}
                   onAddNote={handleAddNote}
                   onUpdateNote={handleUpdateNote}
+                  onReorderNotes={handleReorderNotes}
                   onDeleteNote={handleDeleteNote}
                   onRestoreNote={handleRestoreNote}
                   userProfile={activeUserProfile}

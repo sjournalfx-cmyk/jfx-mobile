@@ -2,7 +2,7 @@ import React, { useMemo, useState, useEffect, useRef } from 'react';
 import { Trade, UserProfile, EASession, CashTransaction } from '../types';
 import {
     Info, Activity,
-    Target, LineChart, Shield, X, Printer, Zap, LayoutDashboard, LayoutGrid, Coins, AlertTriangle, Lightbulb, CircleCheck, RotateCcw, HelpCircle
+    Target, LineChart, Shield, X, Printer, Zap, LayoutDashboard, LayoutGrid, Coins, AlertTriangle, Lightbulb, CircleCheck, RotateCcw, HelpCircle, Gauge
 } from 'lucide-react';
 import { Tooltip } from './ui/Tooltip';
 import { normalizePlan } from '../lib/constants';
@@ -19,6 +19,8 @@ import { MomentumStreakWidget } from './analytics/MomentumStreakWidget';
 import { SymbolPerformanceWidget } from './analytics/SymbolPerformanceWidget';
 import { DrawdownOverTimeWidget } from './analytics/DrawdownOverTimeWidget';
 import { StrategyPerformancePieChart } from './analytics/StrategyPerformancePieChart';
+import { TradingMistakesBarChartWidget } from './analytics/TradingMistakesBarChartWidget';
+import { RevenueMatrixWidget } from './analytics/RevenueMatrixWidget';
 import { ComparisonView } from './analytics/ComparisonView';
 import { TradeGradeDistributionWidget } from './analytics/TradeGradeDistributionWidget';
 import { PsychologyAnalyzeLoader, PsychologyAnalyzeEmptyState } from './analytics/PsychologyAnalyzeState';
@@ -280,7 +282,7 @@ interface AnalyticsProps {
   isRefreshingPsychologyInsights?: boolean;
   psychologyAnalyzeLimitReached?: boolean;
   isDemoMode?: boolean;
-  activeTabOverride?: 'overview' | 'trades' | 'psychology' | 'comparison' | 'cash' | 'reports' | 'session' | 'compliance';
+  activeTabOverride?: 'overview' | 'trades' | 'psychology' | 'advanced' | 'comparison' | 'cash' | 'reports' | 'session' | 'compliance';
   hideTopChrome?: boolean;
 }
 
@@ -640,7 +642,7 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
         }
     };
 
-    const [activeTab, setActiveTab] = useState<'overview' | 'trades' | 'psychology' | 'comparison' | 'cash' | 'reports' | 'session' | 'compliance'>(activeTabOverride ?? 'overview');
+    const [activeTab, setActiveTab] = useState<'overview' | 'trades' | 'psychology' | 'advanced' | 'comparison' | 'cash' | 'reports' | 'session' | 'compliance'>(activeTabOverride ?? 'overview');
     // Sync when Home top bar drives the tab externally (e.g. Overview/Trades/… at Home level)
     useEffect(() => {
         if (activeTabOverride && activeTabOverride !== activeTab) {
@@ -665,6 +667,7 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
 
     const tabDefinitions = [
         { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+        { id: 'advanced', label: 'Advanced', icon: Gauge },
         { id: 'trades', label: 'Trade Analysis', icon: LineChart },
         { id: 'psychology', label: 'Psychology', icon: Target },
         { id: 'compliance', label: 'Rules Compliance', icon: Shield },
@@ -788,6 +791,17 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                     </div>
                     <div className="grid grid-cols-1 gap-4">
                         <PairDistributionTreemapWidget trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('pairDistribution')} />
+                    </div>
+                </div>
+            )}
+
+            {activeTab === 'advanced' && (
+                <div className="space-y-6 pb-20">
+                    <div className="grid grid-cols-1 gap-4">
+                        <TradingMistakesBarChartWidget trades={completedTrades} isDarkMode={isDarkMode} onInfoClick={() => handleOpenHelp('tradingMistakes')} />
+                    </div>
+                    <div className="w-full min-h-[320px]">
+                        <RevenueMatrixWidget trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('revenueMatrix')} />
                     </div>
                 </div>
             )}

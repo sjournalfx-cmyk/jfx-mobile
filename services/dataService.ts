@@ -1302,6 +1302,38 @@ export const dataService = {
       console.warn('savePortfolioLocks skipped:', (err as Error)?.message);
     }
   },
+  async updateNotePositions(
+    positions: { id: string; position: number }[]
+  ): Promise<{ id: string; updated_at: string }[]> {
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) throw new Error('User not authenticated');
+    if (!positions.length) return [];
+
+    const saved: { id: string; updated_at: string }[] = [];
+    const CHUNK = 25;
+    for (let i = 0; i < positions.length; i += CHUNK) {
+      const slice = positions.slice(i, i + CHUNK);
+      const results = await Promise.all(
+        slice.map(item =>
+          supabase
+            .from('notes')
+            .update({ position: item.position })
+            .eq('id', item.id)
+            .eq('user_id', user.id)
+            .select('id, updated_at')
+        )
+      );
+      const failed = results.find(r => r.error);
+      if (failed?.error) throw failed.error;
+      results.forEach(r => {
+        if (Array.isArray(r.data)) saved.push(...(r.data as { id: string; updated_at: string }[]));
+      });
+    }
+    // `updated_at` moves with every write; callers need the new revisions or the
+    // next optimistic-concurrency check would reject the note as "changed elsewhere".
+    return saved;
+  },
+
   // --- Audit Logs ---
   async logActivity(action: string, details: Record<string, any>) {
     try {

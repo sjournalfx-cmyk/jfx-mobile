@@ -4,6 +4,7 @@ import NoteCard from './notes/NoteCard';
 import NoteEditor from './notes/NoteEditor';
 import { Note as KeepNote, NoteColor, SidebarSection } from './notes/types';
 import { Note as AppNote, UserProfile } from '../types';
+import { dataService } from '../services/dataService';
 import { Search, Settings, Trash2, Archive, Lightbulb, RotateCcw, Tag } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
@@ -40,6 +41,10 @@ interface NotesProps {
   notes: AppNote[];
   onAddNote: (note: any) => Promise<any>;
   onUpdateNote: (note: any) => Promise<void>;
+  /** Receives the rows a batched reorder actually persisted, with their new
+   *  `updated_at`, so App can refresh its optimistic-concurrency cache instead
+   *  of leaving the next edit looking "changed elsewhere". */
+  onReorderNotes?: (rows: { id: string; position: number; updatedAt?: string }[]) => void;
   onDeleteNote: (id: string) => Promise<void>;
   onRestoreNote: (id: string) => Promise<void>;
   userProfile?: UserProfile | null;
@@ -52,6 +57,7 @@ const Notes: React.FC<NotesProps> = ({
   notes: appNotes,
   onAddNote,
   onUpdateNote,
+  onReorderNotes,
   onDeleteNote,
   userProfile,
   onViewChange,
@@ -460,27 +466,34 @@ const Notes: React.FC<NotesProps> = ({
     const newIndex = list.findIndex(n => n.id === over.id);
     if (oldIndex < 0 || newIndex < 0) return;
 
+    // Pinned and unpinned notes are sorted independently, so only the dragged
+    // group needs renumbering. Renumbering both doubled the writes and left the
+    // group that did not move without a matching rollback.
     const categoryList = isPinnedList ? allPinnedNotes : allOtherNotes;
-    const otherList = isPinnedList ? allOtherNotes : allPinnedNotes;
     const movedVisible = arrayMove(list, oldIndex, newIndex);
-    const ordered = isPinnedList
-      ? [...movedVisible, ...categoryList.slice(list.length), ...otherList]
-      : [...otherList, ...movedVisible, ...categoryList.slice(list.length)];
+    const ordered = [...movedVisible, ...categoryList.slice(list.length)];
     const updates = ordered.map((n, i) => ({ id: n.id, position: i }));
-    const previousPositions = categoryList.map(n => ({ id: n.id, position: n.position }));
+    const previousPositions = categoryList.map(n => ({ id: n.id, position: n.position ?? 0 }));
 
     reorderBusyRef.current = true;
     try {
-      for (const update of updates) {
-        await onUpdateNote({ id: update.id, position: update.position } as any);
-      }
+      // One batched write instead of a full-row update per note.
+      const saved = await dataService.updateNotePositions(updates);
+      onReorderNotes?.(saved.map(row => ({
+        id: row.id,
+        position: updates.find(u => u.id === row.id)?.position ?? 0,
+        updatedAt: row.updated_at,
+      })));
     } catch (error) {
       console.error('Failed to persist note order', error);
       pushToast('error', 'Reorder failed', 'Could not save the new order.');
       try {
-        for (const restore of previousPositions) {
-          await onUpdateNote({ id: restore.id, position: restore.position } as any);
-        }
+        const reverted = await dataService.updateNotePositions(previousPositions);
+        onReorderNotes?.(reverted.map(row => ({
+          id: row.id,
+          position: previousPositions.find(u => u.id === row.id)?.position ?? 0,
+          updatedAt: row.updated_at,
+        })));
       } catch (revertError) {
         console.error('Failed to revert note order', revertError);
       }
