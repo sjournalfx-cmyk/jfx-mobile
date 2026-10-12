@@ -1404,7 +1404,6 @@ const CustomChart: React.FC<CustomChartProps> = ({
         const prevCandle = data[data.length - 2];
         const lastPriceY = getY(lastCandle.close);
         if (lastPriceY >= 0 && lastPriceY <= chartHeight) {
-          const lastX = getX(data.length - 1);
           const isUp = lastCandle.close >= prevCandle.close;
           const tagColor = isUp ? '#10b981' : '#ef4444';
 
@@ -1414,7 +1413,8 @@ const CustomChart: React.FC<CustomChartProps> = ({
           ctx.lineWidth = 1;
           ctx.setLineDash([3, 3]);
           ctx.beginPath();
-          ctx.moveTo(lastX, lastPriceY);
+          // Full-width like TradingView: edge to edge, joined to the price tag.
+          ctx.moveTo(0, lastPriceY);
           ctx.lineTo(chartWidth, lastPriceY);
           ctx.stroke();
           ctx.restore();

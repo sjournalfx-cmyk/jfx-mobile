@@ -43,8 +43,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // when credentials are missing, the cookie expiry above still applies.
   try {
     const auth = await requireUser(req.headers);
-    const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
-    const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+    const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim().replace(/\/$/, '');
+    const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
     const userId = auth.ok ? auth.userId : undefined;
     if (userId && supabaseUrl && serviceKey) {
       await fetch(

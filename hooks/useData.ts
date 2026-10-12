@@ -10,6 +10,7 @@ import { useLocalStorage } from './useLocalStorage';
 import { repairCtraderTradeDirections } from '../lib/tradeDirectionRepair';
 import { hydrateUserKeysFromNative } from '../lib/persistentStore';
 import { readTradesCache, writeTradesCache, clearTradesCache } from '../lib/tradesCache';
+import { isNative } from '../lib/capacitor';
 
 export const useData = (userId: string | null, userProfile: UserProfile | null) => {
   const [trades, setTrades] = useState<Trade[]>([]);
@@ -413,9 +414,12 @@ const biasChannel = supabase
     return () => clearInterval(healthInterval);
   }, [eaSession, userProfile?.eaConnected]);
 
-  // Poll the local MQL5 bridge in the background if the bridge connection is active
+  // Poll the local MQL5 bridge in the background if the bridge connection is active.
+  // Desktop-only: the bridge runs on the user's PC at http://localhost:8888.
+  // Inside the native app shell localhost is the phone itself, so polling
+  // there can never succeed — skip it to avoid pointless error churn.
   useEffect(() => {
-    if (!userId || !userProfile?.eaConnected) return;
+    if (!userId || !userProfile?.eaConnected || isNative) return;
 
     let isActive = true;
     const pollLocalBridge = async () => {

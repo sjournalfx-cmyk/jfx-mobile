@@ -758,11 +758,15 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
         }, null, 2));
       });
 
-      // Redirect cTrader OAuth callback to root so Vite serves the SPA through its normal pipeline
+      // Redirect cTrader OAuth callback to root so Vite serves the SPA through its normal pipeline.
+      // Must forward `state` (mirrors api/ctrader/callback.ts): the SPA's
+      // exchangeCode() rejects the code as "invalid or expired" when the
+      // one-time state stored in sessionStorage is not echoed back.
       server.middlewares.use('/api/ctrader/callback', async (req, res) => {
         const requestUrl = new URL(req.url || '', 'http://127.0.0.1');
         const code = requestUrl.searchParams.get('code');
-        const target = code ? `/?code=${encodeURIComponent(code)}` : '/';
+        const state = requestUrl.searchParams.get('state');
+        const target = code ? `/?code=${encodeURIComponent(code)}${state ? `&state=${encodeURIComponent(state)}` : ''}` : '/';
         res.statusCode = 302;
         res.setHeader('Location', target);
         res.end();

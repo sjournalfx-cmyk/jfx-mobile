@@ -773,6 +773,15 @@ export async function authAccount(ctidTraderAccountId: number, isDemo: boolean =
 
 const isCantRouteError = (e: any) => String(e?.message || e).includes('CANT_ROUTE_REQUEST');
 
+/**
+ * Public predicate: the request reached the wrong cTrader host (demo vs
+ * live). The spot bus uses it to retry a SUBSCRIBE on the opposite
+ * environment — history calls already get this via allowEnvironmentFallback,
+ * but streaming subscriptions need it explicitly so the live tail keeps
+ * ticking when the account's env flag is wrong.
+ */
+export const isCantRouteRequestError = (e: any): boolean => isCantRouteError(e);
+
 const isRecoverableConnectionError = (e: any) => {
   const msg = String(e?.message || e);
   return msg.includes('timed out')

@@ -22,6 +22,7 @@ import { parseMTTradeCSV } from '../lib/trade-import';
 import { hasActiveSession as hasCtraderSession, hasLoggedOut as hasCtraderLoggedOut } from '../services/ctraderService';
 import { persistentGetSync, persistentSet } from '../lib/persistentStore';
 import { getPipSize } from '../lib/tradeDirectionRepair';
+import { isNative } from '../lib/capacitor';
 
 interface BridgeProps {
     isDarkMode: boolean;
@@ -668,10 +669,14 @@ const BridgeMonitor: React.FC<BridgeMonitorProps> = ({ isDarkMode, userProfile, 
         return () => clearInterval(timer);
     }, []);
 
-    // Local Headless MT5 Polling:
+    // Local Headless MT5 Polling (desktop-only):
     // Tier 1: Try MQL5 socket bridge at localhost:8888 (Docker headless mode)
     // Tier 2: Fallback to Vite dev-server /api/mt5/* routes (Python direct mode)
+    // Skipped in the native app shell: localhost there is the phone itself
+    // (the bridge runs on the user's PC) and there is no dev server, so both
+    // tiers can never succeed — polling would only spam connection errors.
     useEffect(() => {
+        if (isNative) return;
         let isActive = true;
 
         const fetchFromSocketBridge = async (controller: AbortController) => {

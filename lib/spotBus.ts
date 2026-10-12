@@ -21,6 +21,8 @@ interface SpotBackend {
   unsubscribe: (accountId: number, symbolIds: number[], isDemo: boolean) => Promise<unknown>;
   addListener: (fn: (payloadType: number, payload: any, wsIsDemo: boolean) => void) => () => void;
   spotEvent: number;
+  /** True when a subscribe failure means "wrong environment, retry other". */
+  isCantRoute?: (e: any) => boolean;
 }
 
 let backendPromise: Promise<SpotBackend> | null = null;
@@ -34,6 +36,7 @@ function defaultBackend(): Promise<SpotBackend> {
       unsubscribe: (a, ids, d) => svc.unsubscribeFromSpots(a, ids, d),
       addListener: (fn) => svc.addCtraderListener(fn),
       spotEvent: svc.PT.SPOT_EVENT,
+      isCantRoute: (e) => svc.isCantRouteRequestError(e),
     }));
   }
   return backendPromise;
@@ -56,7 +59,12 @@ const refKey = (accountId: number, isDemo: boolean, symbolId: number): string =>
 
 const refCounts = new Map<string, number>();
 const listeners = new Map<string, Set<BusListener>>();
-const meta = new Map<string, { isDemo: boolean; symbolId: number }>();
+// actualDemo: env the broker subscription really lives on. Normally ===
+// isDemo; set to the opposite env when the first SUBSCRIBE hits
+// CANT_ROUTE_REQUEST and transparently falls back (history calls already
+// do this via allowEnvironmentFallback — without it the live tail would
+// sit frozen while candles load fine).
+const meta = new Map<string, { isDemo: boolean; symbolId: number; actualDemo?: boolean }>();
 
 async function ensureGlobalListener(be: SpotBackend): Promise<void> {
   if (globalDetach) return;
@@ -68,7 +76,7 @@ async function ensureGlobalListener(be: SpotBackend): Promise<void> {
     for (const [k, set] of listeners) {
       const m = meta.get(k);
       if (!m || m.symbolId !== sid) continue;
-      if (m.isDemo !== wsIsDemo) continue;
+      if ((m.actualDemo ?? m.isDemo) !== wsIsDemo) continue;
       set.forEach((fn) => {
         try {
           fn(tick);
@@ -113,7 +121,23 @@ export async function acquireSpot(
   if (refs === 1) {
     // First holder pays the SUBSCRIBE; failures are swallowed — ticks may
     // already flow from an overlapping raw subscription elsewhere.
-    await be.subscribe(accountId, [symbolId], isDemo).catch(() => {});
+    try {
+      await be.subscribe(accountId, [symbolId], isDemo);
+    } catch (e) {
+      // Wrong environment (account lives on the other host): retry there
+      // and remember it so event delivery + release use the real env.
+      const cantRoute = be.isCantRoute
+        ? be.isCantRoute(e)
+        : String((e as any)?.message || e).includes('CANT_ROUTE_REQUEST');
+      if (cantRoute) {
+        try {
+          await be.subscribe(accountId, [symbolId], !isDemo);
+          meta.set(k, { isDemo, symbolId, actualDemo: !isDemo });
+        } catch {
+          /* offline: history stays, stale badge shows */
+        }
+      }
+    }
   }
 
   let released = false;
@@ -126,15 +150,18 @@ export async function acquireSpot(
       if (left <= 0) {
         refCounts.delete(k);
         listeners.delete(k);
+        // Read the real env BEFORE dropping meta so the UNSUBSCRIBE
+        // targets the socket the subscription actually lives on.
+        const env = meta.get(k)?.actualDemo ?? isDemo;
         meta.delete(k);
         // Unsubscribe synchronously off the cached backend so unmount
         // cleanups can't strand (or resurrect) broker subscriptions.
         const be = resolvedBackend;
         if (be) {
-          void be.unsubscribe(accountId, [symbolId], isDemo).catch(() => {});
+          void be.unsubscribe(accountId, [symbolId], env).catch(() => {});
         } else {
           void defaultBackend()
-            .then((b) => b.unsubscribe(accountId, [symbolId], isDemo).catch(() => {}))
+            .then((b) => b.unsubscribe(accountId, [symbolId], env).catch(() => {}))
             .catch(() => {});
         }
       } else {

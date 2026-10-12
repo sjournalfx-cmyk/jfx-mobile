@@ -8,8 +8,11 @@ const CTRADER_TOKEN_URL = 'https://openapi.ctrader.com/apps/token';
 const REFRESH_COOKIE = 'jfx_ctrader_refresh';
 
 function getCredentials() {
+  // Client ID is a public OAuth identifier: accept the VITE_ copy as a
+  // fallback so deployments that only set VITE_CTRADER_CLIENT_ID still work.
+  // The secret stays server-only (never read from a VITE_ var here).
   return {
-    clientId: process.env.CTRADER_CLIENT_ID || '',
+    clientId: process.env.CTRADER_CLIENT_ID || process.env.VITE_CTRADER_CLIENT_ID || '',
     clientSecret: process.env.CTRADER_CLIENT_SECRET || '',
   };
 }
@@ -56,12 +59,37 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return;
   }
 
-  const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+  const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim().replace(/\/$/, '');
+  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
   if (!supabaseUrl || !serviceKey) {
     res.status(503).json({ error: 'Database service is required to refresh cTrader securely' });
     return;
   }
+
+  // Serve the cached access token while valid. Refresh tokens are
+  // single-use: minting on every call (each app boot, each session restore,
+  // each reconnect) churns the grant for no benefit and loses races between
+  // concurrent clients.
+  const dbHeaders = { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` };
+  try {
+    const cachedRes = await fetch(
+      `${supabaseUrl}/rest/v1/user_ctrader_tokens?user_id=eq.${auth.userId}&select=access_token,access_token_expires_at`,
+      { headers: dbHeaders },
+    );
+    if (cachedRes.ok) {
+      const rows = await cachedRes.json().catch(() => []);
+      const row = Array.isArray(rows) ? rows[0] : null;
+      const expiresAt = row?.access_token_expires_at ? Date.parse(row.access_token_expires_at) : Number.NaN;
+      if (row?.access_token && Number.isFinite(expiresAt) && expiresAt > Date.now() + 60_000) {
+        res.json({
+          ok: true,
+          access_token: String(row.access_token),
+          expires_in: Math.floor((expiresAt - Date.now()) / 1000),
+        });
+        return;
+      }
+    }
+  } catch { /* fall through to mint */ }
 
   let refreshToken = (req.cookies?.[REFRESH_COOKIE] || '') as string;
   if (!refreshToken) {
@@ -97,10 +125,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       client_secret: clientSecret,
     });
 
+    // Bound the mint: an unbounded fetch that hangs until Vercel kills the
+    // invocation orphans the refresh lease and the single-use grant with no
+    // clean failure. AbortError flows through the normal catch/finally path.
     const tokenRes = await fetch(CTRADER_TOKEN_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
+      signal: AbortSignal.timeout(25000),
     });
 
     if (!tokenRes.ok) {

@@ -63,6 +63,26 @@ describe('spotBus', () => {
     __configureSpotBackendForTests(null);
   });
 
+  it('falls back to the other env on CANT_ROUTE and delivers there', async () => {
+    const { backend, emit } = makeBackend();
+    __configureSpotBackendForTests(backend);
+    backend.subscribe.mockRejectedValueOnce(new Error('CANT_ROUTE_REQUEST'));
+    const a = vi.fn();
+    const h = await acquireSpot(1, true, 7, a);
+    expect(backend.subscribe).toHaveBeenCalledTimes(2);
+    expect(backend.subscribe).toHaveBeenNthCalledWith(1, 1, [7], true);
+    expect(backend.subscribe).toHaveBeenNthCalledWith(2, 1, [7], false);
+    // Ticks on the fallback env reach the listener; requested env does not.
+    emit(7, 100, 102, false);
+    expect(a).toHaveBeenCalledTimes(1);
+    emit(7, 101, 103, true);
+    expect(a).toHaveBeenCalledTimes(1);
+    h.release();
+    expect(backend.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(backend.unsubscribe).toHaveBeenCalledWith(1, [7], false);
+    __configureSpotBackendForTests(null);
+  });
+
   it('keeps separate broker subs per account/env/symbol', async () => {
     const { backend } = makeBackend();
     __configureSpotBackendForTests(backend);

@@ -121,6 +121,11 @@ export const CtraderLogTradeTabs: React.FC<CtraderLogTradeTabsProps> = ({
           symbolName={chartSymbol?.symbolName ?? `#${chartId}`}
           digits={chartSymbol?.digits}
           onClose={closeChart}
+          symbols={symbols}
+          onSymbolChange={(id) => {
+            setSymbolId(id);
+            setChartId(id);
+          }}
         />
       </div>
     );
