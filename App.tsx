@@ -13,6 +13,7 @@ import Settings from './components/Settings';
 import EASetup from './components/EASetup';
 import ConfirmationModal from './components/ConfirmationModal';
 import QuickLogModal from './components/QuickLogModal';
+import TradeRecapSheet from './components/TradeRecapSheet';
 import ErrorBoundary from './components/ErrorBoundary';
 import { APP_CONSTANTS, PLAN_FEATURES, normalizePlan } from './lib/constants';
 import { useLocalStorage } from './hooks/useLocalStorage';
@@ -24,7 +25,7 @@ import { modalResearchService } from './services/nvidiaAiService';
 import { ToastProvider, useToast } from './components/ui/Toast';
 import { BrandedLoader } from './components/ui/BrandedLoader';
 import { MobileBlocker } from './components/ui/MobileBlocker';
-import { OfflineBlocker, useNetworkStatus } from './components/OfflineBlocker';
+import { OfflineBanner, useNetworkStatus } from './components/OfflineBlocker';
 import { MobileNav, MobileQuickActions } from './components/ui/MobileNav';
 import { MobileLayout } from './components/mobile/MobileLayout';
 import { MOBILE_ENABLED, IS_CAPACITOR } from './lib/featureFlags';
@@ -53,7 +54,14 @@ import { useCtraderLiveBalance } from './hooks/useCtraderLiveBalance';
 // Lazy load heavy components for performance
 const Analytics = safeLazy(() => import('./components/Analytics'));
 const AIChat = safeLazy(() => import('./components/AIChat'));
-const BacktestLab = safeLazy(() => import('./components/BacktestLab'));
+// H-2 guard: ./components/BacktestLab does not exist in jfx8 (jfx-mobile's
+// copy needs CustomChart + lib/orientation, absent here, so a verbatim copy
+// would not build). Fallback until a web-safe entry exists.
+const BacktestLab: React.FC<any> = () => (
+  <div className="grid place-items-center p-8 text-center">
+    <p className="text-sm font-bold opacity-60">Backtest Lab is unavailable in this build.</p>
+  </div>
+);
 const ChartGrid = safeLazy(() => import('./components/ChartGrid'));
 const Notes = safeLazy(() => import('./components/Notes'));
 
@@ -65,12 +73,20 @@ const AppContent: React.FC = () => {
   const { addToast } = useToast();
   const [isDemoMode, setIsDemoMode] = useLocalStorage<boolean>('jfx_demo_mode', false);
   const [showBetaSplash, setShowBetaSplash] = useState(() => {
-    if (typeof window !== 'undefined') {
-      const params = new URLSearchParams(window.location.search);
-      // Suppress splash immediately when returning from cTrader OAuth redirect
-      if (params.has('code') || window.location.search.includes('ctrader_token')) {
-        return false;
+    try {
+      if (typeof window !== 'undefined') {
+        const params = new URLSearchParams(window.location.search);
+        // Suppress splash immediately when returning from cTrader OAuth redirect
+        if (params.has('code') || window.location.search.includes('ctrader_token')) {
+          return false;
+        }
+        // Persisted dismissal — don't re-show on every reload.
+        if (window.localStorage.getItem('jfx_beta_seen_v1')) {
+          return false;
+        }
       }
+    } catch {
+      // Storage unavailable (e.g. private mode) — fall through to showing it.
     }
     return true;
   });
@@ -614,6 +630,8 @@ const {
   // UI State
   const [isFocusMode, setIsFocusMode] = useState(false);
   const [isQuickLogOpen, setIsQuickLogOpen] = useState(false);
+  // Peak-moment recap shown after a NEW trade is saved (edits keep the toast).
+  const [recapTrade, setRecapTrade] = useState<Trade | null>(null);
   const [confirmModal, setConfirmModal] = useState<{
     isOpen: boolean;
     title: string;
@@ -659,6 +677,13 @@ const {
         const withPortfolio = (savedTrade as any)?.portfolio_id ? savedTrade : { ...savedTrade, portfolio_id: targetPid };
         setTrades(prev => prev.map(t => t.id === withPortfolio.id ? withPortfolio : t));
         setEditingTrade(null);
+        // Edits keep the lightweight success toast (no recap sheet).
+        addToast({
+          type: 'success',
+          title: 'Trade Updated',
+          message: `${savedTrade.pair || 'Trade'} saved to your journal.`,
+          duration: 4000,
+        });
         recordSaveReceipt({ at: new Date().toISOString(), kind: 'updated', detail: `${trade.pair || 'Trade'} updated in ${destName(targetPid)}` });
         return 'updated';
       } else {
@@ -680,12 +705,19 @@ const {
 
           if (dbTradesThisMonth >= features.maxTradesPerMonth) {
             recordSaveReceipt({ at: new Date().toISOString(), kind: 'blocked-limit', detail: `${dbTradesThisMonth}/${features.maxTradesPerMonth} used — blocked` });
+            const resetMonth = month === 12 ? 1 : month + 1;
+            const resetYear = month === 12 ? year + 1 : year;
+            const resetLabel = new Date(Date.UTC(resetYear, resetMonth - 1, 1)).toLocaleDateString('en-US', {
+              month: 'long',
+              day: 'numeric',
+              timeZone: 'UTC',
+            });
             // Loud + persistent: modal AND toast, and the caller keeps the
             // form open so the trade isn't lost behind a Dashboard landing.
             setConfirmModal({
               isOpen: true,
               title: 'Monthly Limit Reached',
-              description: `You have used ${dbTradesThisMonth}/${features.maxTradesPerMonth} trades this month on ${currentPlan}. Your trade was NOT lost — upgrade for more capacity, or come back next month.`,
+              description: `${dbTradesThisMonth} of ${features.maxTradesPerMonth} trades used this month, resets on ${resetLabel} (SAST). Your trade was NOT lost — upgrade for more capacity, or come back next month.`,
               confirmText: 'Upgrade Plan',
               cancelText: 'Maybe Later',
               variant: 'warning',
@@ -705,22 +737,15 @@ const {
         }
 
         const targetPid = manualTargetPid(trade.portfolio_id);
-        const redirected = wasRedirectedToDefault(trade.portfolio_id);
         const newTrade = await dataService.addTrade({ ...trade, portfolio_id: targetPid });
         const withPortfolio = (newTrade as any)?.portfolio_id ? newTrade : { ...newTrade, portfolio_id: targetPid };
         setTrades(prev => [withPortfolio, ...prev.filter(t => t.id !== withPortfolio.id)]);
         dataService.logActivity('ADD_TRADE', { pair: newTrade.pair, pnl: newTrade.pnl });
         const name = destName(targetPid);
         recordSaveReceipt({ at: new Date().toISOString(), kind: 'saved', detail: `${newTrade.pair || 'Trade'} → ${name} (${String(withPortfolio.id).slice(0, 8)})` });
-        addToast({
-          type: 'success',
-          title: 'Trade Logged',
-          message: redirected
-            ? `${newTrade.pair || 'Trade'} saved into ${name}. Connected portfolios can't hold manual trades, so it was kept in Default.`
-            : `${newTrade.pair || 'Trade'} saved into ${name}.`,
-          duration: redirected ? 8000 : 5000,
-          action: { label: 'View', onClick: () => setCurrentView('history') },
-        });
+        // New trades get the recap sheet instead of only a toast — a peak
+        // moment to capture notes. Edits keep the toast above.
+        setRecapTrade(withPortfolio);
         // Post-save verification: the row must be in state shortly after.
         // If an echo race dropped it, refetch once and say so loudly.
         const verifyId = withPortfolio.id;
@@ -1518,7 +1543,12 @@ const onDirectLogout = async () => {
   }
 
   if (showBetaSplash) {
-    return <BetaSplash onContinue={() => setShowBetaSplash(false)} />;
+    return <BetaSplash onContinue={() => {
+      try { window.localStorage.setItem('jfx_beta_seen_v1', '1'); } catch {
+        // Storage unavailable — splash simply shows again next load.
+      }
+      setShowBetaSplash(false);
+    }} />;
   }
 
   const totalPnL = activeTrades.reduce((acc, t) => acc + getSafePnL(t.pnl), 0);
@@ -1568,6 +1598,10 @@ const onDirectLogout = async () => {
     const [tYear, tMonth] = t.date.split('-').map(Number);
     return tMonth === month && tYear === year;
   }).length;
+
+  // Free-tier monthly limit (Infinity for paid plans) used by the usage badge
+  // near the Log Trade entry.
+  const currentPlanFeatures = PLAN_FEATURES[normalizePlan(activeUserProfile?.plan)] || PLAN_FEATURES[APP_CONSTANTS.PLANS.FREE];
 
   const totalNotes = activeNotes.length;
   const totalImages = activeTrades.reduce((acc, t) => {
@@ -1650,7 +1684,7 @@ const onDirectLogout = async () => {
           onDeleteTrades={handleDeleteTrades}
           onEditTrade={handleEditTrade}
           onAddNote={handleAddNote}
-          onUpdateNote={handleUpdateNote}
+          onUpdateNote={async (note: any) => { await handleUpdateNote(note); }}
           onDeleteNote={handleDeleteNote}
           onRestoreNote={handleRestoreNote}
           onUpdateProfile={handleUpdateProfile}
@@ -1679,6 +1713,7 @@ const onDirectLogout = async () => {
           ctraderAccountId={ctraderAccountId}
           settingsInitialTab={settingsTab}
           tradesThisMonth={tradesThisMonth}
+          maxTradesPerMonth={currentPlanFeatures.maxTradesPerMonth}
           totalNotes={totalNotes}
           totalImages={totalImages}
           tradesCount={activeTrades.length}
@@ -1772,6 +1807,8 @@ const onDirectLogout = async () => {
                   userProfile={activeUserProfile}
                   isReadOnly={isDemoMode}
                   portfolioName={activePortfolio?.name}
+                  tradesUsedThisMonth={tradesThisMonth}
+                  maxTradesThisMonth={currentPlanFeatures.maxTradesPerMonth}
                 />
               )}
               {currentView === 'backtest-lab' && activeUserProfile && (
@@ -1917,6 +1954,8 @@ const onDirectLogout = async () => {
             onSave={handleAddTrade}
             isDarkMode={isDarkMode}
             currencySymbol={activeUserProfile?.currencySymbol || '$'}
+            tradesUsedThisMonth={tradesThisMonth}
+            maxTradesThisMonth={currentPlanFeatures.maxTradesPerMonth}
           />
 
           <ConfirmationModal
@@ -1933,6 +1972,33 @@ const onDirectLogout = async () => {
           />
         </div>
       )}
+
+      {/* Trade recap — peak-moment acknowledgement after a NEW trade saves.
+          Rendered above both the mobile shell and the desktop layout. */}
+      <TradeRecapSheet
+        isOpen={!!recapTrade}
+        trade={recapTrade}
+        trades={activeTrades}
+        currencySymbol={activeUserProfile?.currencySymbol || '$'}
+        isDarkMode={isDarkMode}
+        onAddNotes={() => {
+          const saved = recapTrade;
+          setRecapTrade(null);
+          if (saved) handleEditTrade(saved);
+        }}
+        onSetBias={() => {
+          setRecapTrade(null);
+          setCurrentView('dashboard');
+        }}
+        onDone={() => {
+          setRecapTrade(null);
+          setCurrentView('history');
+        }}
+        onClose={() => {
+          setRecapTrade(null);
+          setCurrentView('history');
+        }}
+      />
     </ErrorBoundary>
   );
 };
@@ -1943,7 +2009,7 @@ const App: React.FC = () => {
   return (
     <ToastProvider>
       {!isOnline && (
-        <OfflineBlocker
+        <OfflineBanner
           isChecking={isChecking}
           onRetry={checkConnection}
         />

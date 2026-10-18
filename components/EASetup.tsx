@@ -23,6 +23,17 @@ import { hasActiveSession as hasCtraderSession, hasLoggedOut as hasCtraderLogged
 import { persistentGetSync, persistentSet } from '../lib/persistentStore';
 import { getPipSize } from '../lib/tradeDirectionRepair';
 import { isNative } from '../lib/capacitor';
+import { useToast } from './ui/Toast';
+import ConfirmationModal from './ConfirmationModal';
+import { PhasedLoader } from './ui/PhasedLoader';
+
+/** Phases shown while the cTrader account details load after connect/sync. */
+const CTRADER_SYNC_PHASES = [
+    { icon: RefreshCw, text: 'Opening secure channel' },
+    { icon: Layers, text: 'Fetching account details' },
+    { icon: Activity, text: 'Loading positions & orders' },
+    { icon: CheckCircle2, text: 'Finalizing sync' },
+];
 
 interface BridgeProps {
     isDarkMode: boolean;
@@ -1570,6 +1581,8 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
     const [accounts, setAccounts] = useState<any[]>([]);
     const [errorMsg, setErrorMsg] = useState('');
     const [isFetchingAccounts, setIsFetchingAccounts] = useState(false);
+    const [confirmRemoveImported, setConfirmRemoveImported] = useState(false);
+    const { addToast } = useToast();
 
     // Prevents StrictMode from double-invoking handleFetchAccounts
     // (useRef persists across React 18's mount → unmount → remount cycle)
@@ -1926,15 +1939,18 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
             .map(t => t.id);
     }, [accountDeals, trades]);
 
-    const handleRemoveImportedDeals = async () => {
+    const handleRemoveImportedDeals = () => {
         if (isBulkAdding || bulkInFlightRef.current) return;
         if (importedTradeIds.length === 0) {
             flashBulkResult('No imported trades to remove.');
             return;
         }
-        if (typeof window !== 'undefined' && !window.confirm(
-            `Remove ${importedTradeIds.length} imported trade${importedTradeIds.length === 1 ? '' : 's'} from your journal? They move to trash and can be restored within 30 days.`
-        )) return;
+        setConfirmRemoveImported(true);
+    };
+
+    const confirmRemoveImportedDeals = async () => {
+        setConfirmRemoveImported(false);
+        if (importedTradeIds.length === 0) return;
         bulkInFlightRef.current = true;
         try {
             await dataService.deleteTrades(importedTradeIds);
@@ -2352,7 +2368,13 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                 ...prev
             ]);
         } catch (e: any) {
-            alert(e.message || 'Failed to subscribe to spots');
+            addToast({
+                type: 'error',
+                title: 'Subscription failed',
+                message: `${e?.message || 'Failed to subscribe to spots.'} Check your cTrader connection, then retry.`,
+                duration: 8000,
+                action: { label: 'Retry', onClick: () => { void handleSubscribeToSpots(isDemo); } },
+            });
         }
     };
 
@@ -2366,7 +2388,13 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
             const res = await getExpectedMargin(selectedAccountId, Number(marginCalcSymbolId), volUnits, isDemo);
             setCalculatedMargin(Number(res.margin ?? 0) / 100);
         } catch (e: any) {
-            alert(e.message || 'Failed to calculate margin');
+            addToast({
+                type: 'error',
+                title: 'Margin calculation failed',
+                message: `${e?.message || 'Failed to calculate margin.'} Check your cTrader connection, then retry.`,
+                duration: 8000,
+                action: { label: 'Retry', onClick: () => { void handleCalculateMargin(isDemo); } },
+            });
         } finally {
             setIsCalculatingMargin(false);
         }
@@ -3215,10 +3243,13 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                                             )}
 
                                             {isLoadingDetails && (
-                                                <div className="flex items-center justify-center gap-2 py-6">
-                                                    <Loader2 size={16} className="animate-spin text-[#FF4F00]" />
-                                                    <span className="text-[11px] text-zinc-400">Syncing…</span>
-                                                </div>
+                                                <PhasedLoader
+                                                    phases={CTRADER_SYNC_PHASES}
+                                                    title="Synchronizing with cTrader"
+                                                    intervalMs={1600}
+                                                    isDarkMode={true}
+                                                    accentColor="#FF4F00"
+                                                />
                                             )}
 
                                             {detailsError && (
@@ -3303,6 +3334,7 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                                                                                     liveAsk={heldSpotTicks[String(p.symbolId)]?.ask}
                                                                                     onClose={handleClosePosition}
                                                                                     onSaveSltp={handleSavePositionSltp}
+                                                                                    onReconnect={() => { void handleConnect(); }}
                                                                                 />
                                                                             );
                                                                         })}
@@ -3500,6 +3532,16 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                     </button>
                 )}
             </div>
+            <ConfirmationModal
+                isOpen={confirmRemoveImported}
+                title="Remove imported trades?"
+                description={`Remove ${importedTradeIds.length} imported trade${importedTradeIds.length === 1 ? '' : 's'} from your journal? They move to trash and can be restored within 30 days.`}
+                confirmText="Remove"
+                variant="danger"
+                onConfirm={confirmRemoveImportedDeals}
+                onCancel={() => setConfirmRemoveImported(false)}
+                isDarkMode={isDarkMode}
+            />
         </div>
     );
 };

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { KeyRound, Plus, RefreshCw, Trash2, X, Check, Copy, Download, ShieldCheck, Bot } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { apiBaseUrl } from '../lib/capacitor';
+import ConfirmationModal from './ConfirmationModal';
 
 type ApiKey = {
   id: string;
@@ -209,6 +210,7 @@ export function ApiKeysPanel({ isDarkMode }: { isDarkMode: boolean }) {
   const [copiedGuide, setCopiedGuide] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
+  const [pendingRevoke, setPendingRevoke] = useState<ApiKey | null>(null);
 
   // Filter out any revoked keys: only display active keys
   const activeKeys = useMemo(() => keys.filter((k) => k.status === 'active'), [keys]);
@@ -274,10 +276,10 @@ export function ApiKeysPanel({ isDarkMode }: { isDarkMode: boolean }) {
     }
   };
 
-  const handleRevoke = async (key: ApiKey) => {
-    if (!window.confirm(`Revoke “${key.name}”? Any tools using this key will be disconnected immediately.`)) {
-      return;
-    }
+  const confirmRevoke = async () => {
+    const key = pendingRevoke;
+    if (!key) return;
+    setPendingRevoke(null);
     // Optimistically update list to instantly remove card
     setKeys((prev) => prev.filter((k) => k.id !== key.id));
 
@@ -315,6 +317,7 @@ export function ApiKeysPanel({ isDarkMode }: { isDarkMode: boolean }) {
   const inputClass = isDarkMode ? 'border-white/10 bg-white/5 text-white' : 'border-slate-200 bg-white text-slate-900';
 
   return (
+    <>
     <div className={`devtools api-keys-panel w-full max-w-full min-w-0 overflow-hidden rounded-2xl border p-4 ${cardClass}`}>
       {/* Minimal Header */}
       <div className="flex items-center justify-between gap-3 pb-3 border-b border-white/[0.06]">
@@ -395,7 +398,7 @@ export function ApiKeysPanel({ isDarkMode }: { isDarkMode: boolean }) {
 
                   <button
                     type="button"
-                    onClick={() => void handleRevoke(key)}
+                    onClick={() => setPendingRevoke(key)}
                     title="Revoke key"
                     className="shrink-0 flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-500/25 bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 active:scale-95 text-[11px] font-bold transition-all"
                   >
@@ -659,6 +662,17 @@ export function ApiKeysPanel({ isDarkMode }: { isDarkMode: boolean }) {
           document.body
         )}
     </div>
+    <ConfirmationModal
+      isOpen={pendingRevoke !== null}
+      title="Revoke API key?"
+      description={pendingRevoke ? `Revoke “${pendingRevoke.name}”? Any tools using this key will be disconnected immediately.` : ''}
+      confirmText="Revoke"
+      variant="danger"
+      onConfirm={confirmRevoke}
+      onCancel={() => setPendingRevoke(null)}
+      isDarkMode={isDarkMode}
+    />
+    </>
   );
 }
 
