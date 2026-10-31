@@ -9,6 +9,7 @@ import {
     RefreshCw, Trash2, Edit3, Eye, EyeOff, LogOut, Monitor, Layers
 } from 'lucide-react';
 import { dataService, isTradeInPortfolio } from '../services/dataService';
+import { withAgentTag } from '../services/agentMarks';
 import { supabase } from '../lib/supabase';
 import { UserProfile, Trade, EASession, EADeal, EAPosition, Portfolio } from '../types';
 import OpenPositions from './OpenPositions';
@@ -1842,12 +1843,12 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
             if (opts?.isCancelled?.()) break;
             const chunk = pending.slice(i, i + CHUNK);
             try {
-                const built = chunk.map(d => {
-                    const t = buildDealTrade(d);
+                const built = await Promise.all(chunk.map(async d => {
+                    const t = await withAgentTag(buildDealTrade(d), d);
                     return targetPortfolioId && !(t as Trade).portfolio_id
                         ? { ...t, portfolio_id: targetPortfolioId }
                         : t;
-                });
+                }));
                 const result = await dataService.batchAddTrades(built as Trade[]);
                 // Honest accounting from per-row flags — never inferred from
                 // shortfall. Only server-confirmed tickets become okDealIds.
@@ -1951,7 +1952,7 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
     const handleAddDealToJournal = async (deal: any) => {
         try {
             setSavingDealId(deal.dealId);
-            const saved = await persistDealTrade(buildDealTrade(deal));
+            const saved = await persistDealTrade(await withAgentTag(buildDealTrade(deal), deal));
             markDealSaved(deal.dealId);
             if ((saved as Trade & { __duplicate?: boolean }).__duplicate) {
                 flashBulkResult(`Deal #${deal.dealId} is already in your journal — showing the existing entry.`, 4000);
@@ -2209,7 +2210,7 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
             let added = 0;
             for (const deal of recent) {
                 try {
-                    const s = await persistDealTrade(buildDealTrade(deal));
+                    const s = await persistDealTrade(await withAgentTag(buildDealTrade(deal), deal));
                     markDealSaved(deal.dealId);
                     if (!(s as Trade & { __duplicate?: boolean }).__duplicate) added++;
                 } catch (e) {

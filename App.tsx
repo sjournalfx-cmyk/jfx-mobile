@@ -49,6 +49,7 @@ import { normalizeThemePreference } from './lib/theme';
 import { demoDailyBias, demoEASession, demoNotes, demoTrades, getDemoProfile } from './lib/demoData';
 import { resolveBridgeBackedBalance } from './lib/bridgeBalance';
 import { useCtraderLiveBalance } from './hooks/useCtraderLiveBalance';
+import { useCtraderAutoSync } from './hooks/useCtraderAutoSync';
 
 // Lazy load heavy components for performance
 const Analytics = safeLazy(() => import('./components/Analytics'));
@@ -799,6 +800,15 @@ const {
     }
     setTrades(prev => [withPortfolio, ...prev.filter(t => t.id !== withPortfolio.id)]);
   }, [isDemoMode, activePortfolioId, defaultPortfolioId, userId]);
+
+  // Auto-import closed cTrader deals (agent + manual closes) into the journal:
+  // 60s poll + EXECUTION_EVENT websocket trigger, dedupes by ticket id. Marks
+  // agent-executed deals with the 'Agent' tag for the journal robot badge.
+  useCtraderAutoSync({
+    portfolios,
+    enabled: !isDemoMode && isAuthenticated,
+    onTradeAdded: handleBrokerTradeAdded,
+  });
 
   // Bulk broker-import sync: ONE state update for all saved rows.
   // Merges into existing rows (fixing realtime echo races) and writes overlay immediately.

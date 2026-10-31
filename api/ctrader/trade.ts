@@ -220,6 +220,35 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     });
   };
 
+  // Agent provenance: the app's deal-import reads these rows (RLS: select
+  // own) and tags matching journal trades with the 'Agent' tag so the journal
+  // renders the robot badge. Fire-and-forget — never blocks the response.
+  const recordAgentMark = (row: {
+    action: 'open' | 'close' | 'close_all';
+    positionId?: number | string | null;
+    orderId?: number | string | null;
+    symbol?: string | null;
+    volumeCents?: number | null;
+  }) => {
+    if (!authenticatedUserId || !supabaseUrl || !serviceKey) return;
+    void fetch(`${supabaseUrl}/rest/v1/agent_trade_marks`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'apikey': serviceKey,
+        'Authorization': `Bearer ${serviceKey}`,
+      },
+      body: JSON.stringify({
+        user_id: authenticatedUserId,
+        action: row.action,
+        ...(row.positionId !== undefined && row.positionId !== null ? { position_id: String(row.positionId) } : {}),
+        ...(row.orderId !== undefined && row.orderId !== null ? { order_id: String(row.orderId) } : {}),
+        ...(row.symbol ? { symbol: String(row.symbol).toUpperCase() } : {}),
+        ...(row.volumeCents !== undefined && row.volumeCents !== null ? { volume_cents: Math.round(Number(row.volumeCents)) } : {}),
+      }),
+    }).catch(() => {});
+  };
+
   /**
    * Order idempotency (agent opens): a retried request with the same
    * Idempotency-Key + identical order params replays the stored result
@@ -775,6 +804,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       const result = await session.send(PT.NEW_ORDER_REQ, payload);
       session.close();
+      // Agent opened this position — stamp provenance for the journal badge.
+      recordAgentMark({
+        action: 'open',
+        orderId: (result as any)?.orderId ?? null,
+        symbol: rawSymbol || null,
+        volumeCents,
+      });
       const openWarnings = portfolioCtx ? contextWarnings(portfolioCtx) : [];
       const responseBody = {
         ok: true,
@@ -828,6 +864,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       });
 
       session.close();
+      recordAgentMark({ action: 'close', positionId, volumeCents });
       await auditLog(200);
       res.status(200).json({ ok: true, message: 'Position closed', accountId, isDemo, result });
       return;
