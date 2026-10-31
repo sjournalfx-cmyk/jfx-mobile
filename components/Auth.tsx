@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { 
   Mail, Lock, ArrowRight,
-  User, CheckCircle2, AlertCircle, Eye, EyeOff 
+  User, CheckCircle2, AlertCircle, Eye, EyeOff, KeyRound, RefreshCw, ArrowLeft
 } from 'lucide-react';
 import { authService } from '../services/authService';
 
@@ -14,23 +14,44 @@ interface AuthProps {
 const Auth: React.FC<AuthProps> = ({ isDarkMode, onLogin, onRegister }) => {
   const [isLoginView, setIsLoginView] = useState(true);
   const [isLoading, setIsLoading] = useState(false);
+  const [isGoogleLoading, setIsGoogleLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [infoMessage, setInfoMessage] = useState<string | null>(null);
 
   // Form State
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [rememberMe, setRememberMe] = useState(true);
 
+  // OTP Verification State
+  const [isVerifyingOtp, setIsVerifyingOtp] = useState(false);
+  const [otpCode, setOtpCode] = useState('');
+  const [isResending, setIsResending] = useState(false);
+
+  // Forgot Password State
+  const [isForgotPassword, setIsForgotPassword] = useState(false);
+  const [resetEmailSent, setResetEmailSent] = useState(false);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setInfoMessage(null);
     setIsLoading(true);
 
     try {
       if (isLoginView) {
         const { error } = await authService.signIn(email, password);
-        if (error) throw error;
+        if (error) {
+          // If user hasn't confirmed email yet, guide them directly to OTP
+          if (error.message?.toLowerCase().includes('email not confirmed')) {
+            setIsVerifyingOtp(true);
+            setInfoMessage("Your email hasn't been verified yet. We sent a 6-digit code to your email.");
+            await authService.resendOtp(email, 'signup');
+            return;
+          }
+          throw error;
+        }
         onLogin();
       } else {
         if (!email || !password) {
@@ -39,9 +60,17 @@ const Auth: React.FC<AuthProps> = ({ isDarkMode, onLogin, onRegister }) => {
           return;
         }
         // Name is collected during onboarding, so we pass an empty string here.
-        const { error } = await authService.signUp(email, password, '');
+        const { data, error } = await authService.signUp(email, password, '');
         if (error) throw error;
-        onRegister();
+
+        // If session is returned immediately (email confirmation disabled in Supabase), log in directly
+        if (data?.session) {
+          onRegister();
+        } else {
+          // Email confirmation is required - transition directly to 6-digit OTP verification screen
+          setIsVerifyingOtp(true);
+          setInfoMessage(`We sent a 6-digit verification code to ${email}.`);
+        }
       }
     } catch (err: any) {
       console.error(err);
@@ -51,11 +80,136 @@ const Auth: React.FC<AuthProps> = ({ isDarkMode, onLogin, onRegister }) => {
     }
   };
 
+  const handleVerifyOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!otpCode || otpCode.trim().length < 6) {
+      setError("Please enter the 6-digit verification code.");
+      return;
+    }
+
+    setError(null);
+    setIsLoading(true);
+    try {
+      // Try verifying as signup token
+      let res = await authService.verifyOtp(email, otpCode.trim(), 'signup');
+      if (res.error) {
+        // Fallback to type 'email'
+        res = await authService.verifyOtp(email, otpCode.trim(), 'email');
+      }
+
+      if (res.error) throw res.error;
+
+      // Successfully verified
+      if (isLoginView) {
+        onLogin();
+      } else {
+        onRegister();
+      }
+    } catch (err: any) {
+      console.error(err);
+      setError(err.message || "Invalid or expired verification code.");
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleResendOtp = async () => {
+    setError(null);
+    setIsResending(true);
+    try {
+      const { error } = await authService.resendOtp(email, 'signup');
+      if (error) throw error;
+      setInfoMessage("A new 6-digit verification code has been sent to your email.");
+    } catch (err: any) {
+      setError(err.message || "Failed to resend code. Please try again shortly.");
+    } finally {
+      setIsResending(false);
+    }
+  };
+
+  const handleForgotPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!email) {
+      setError("Please enter your email address.");
+      return;
+    }
+    setError(null);
+    setIsLoading(true);
+    try {
+      const { error } = await authService.resetPassword(email);
+      if (error) throw error;
+      setResetEmailSent(true);
+      setInfoMessage(`Password reset link sent to ${email}. Check your inbox.`);
+    } catch (err: any) {
+      console.error(err);
+      setError(err.message || "Failed to send reset email. Please try again.");
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    setError(null);
+    setInfoMessage(null);
+    setIsGoogleLoading(true);
+
+    const timer = setTimeout(() => {
+      setIsGoogleLoading(false);
+    }, 45000);
+
+    try {
+      let isNative = false;
+      try {
+        const { Capacitor } = await import('@capacitor/core');
+        isNative = Capacitor.isNativePlatform();
+      } catch {
+        isNative = false;
+      }
+
+      if (isNative) {
+        try {
+          const { Browser } = await import('@capacitor/browser');
+          const handle = await Browser.addListener('browserFinished', () => {
+            clearTimeout(timer);
+            setIsGoogleLoading(false);
+            void handle.remove();
+          });
+        } catch {
+          /* ignore */
+        }
+
+        const { error } = await authService.signInWithGoogleNative();
+        if (error) {
+          clearTimeout(timer);
+          throw error;
+        }
+      } else {
+        const { error } = await authService.signInWithGoogle(
+          `${window.location.origin}/auth/callback`
+        );
+        if (error) {
+          clearTimeout(timer);
+          throw error;
+        }
+      }
+    } catch (err: any) {
+      clearTimeout(timer);
+      console.error(err);
+      setError(err.message || 'Google sign-in failed. Please try again.');
+      setIsGoogleLoading(false);
+    }
+  };
+
   const toggleView = () => {
     setIsLoginView(!isLoginView);
+    setIsVerifyingOtp(false);
+    setIsForgotPassword(false);
+    setResetEmailSent(false);
     setError(null);
+    setInfoMessage(null);
     setEmail('');
     setPassword('');
+    setOtpCode('');
   };
 
   const bgColor = isDarkMode ? 'bg-[#000000]' : 'bg-slate-50';
@@ -92,89 +246,269 @@ const Auth: React.FC<AuthProps> = ({ isDarkMode, onLogin, onRegister }) => {
         <div className="w-full max-w-[390px] animate-in fade-in slide-in-from-bottom-8 duration-700 py-8">
           
           <div className="text-center mb-8 sm:mb-10">
-            <h2 className="text-[24px] sm:text-[28px] leading-[1.05] font-black tracking-tight mb-3">{isLoginView ? 'Welcome Back' : 'Create Account'}</h2>
+            <h2 className="text-[24px] sm:text-[28px] leading-[1.05] font-black tracking-tight mb-3">
+              {isVerifyingOtp ? 'Enter 6-Digit Code' : isForgotPassword ? 'Reset Password' : isLoginView ? 'Welcome Back' : 'Create Account'}
+            </h2>
             <p className="text-[12px] sm:text-[13px] text-zinc-500 px-0 sm:px-2">
-              {isLoginView ? 'Access your institutional-grade trading workspace.' : 'Join the elite traders mastering their psychology.'}
+              {isVerifyingOtp 
+                ? `Enter the confirmation code sent to ${email}`
+                : isForgotPassword
+                  ? 'Enter your email and we\'ll send you a reset link.'
+                  : isLoginView 
+                    ? 'Access your institutional-grade trading workspace.' 
+                    : 'Join the elite traders mastering their psychology.'}
             </p>
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-5 px-0 sm:px-1">
-            {error && (
-              <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/20 flex items-center gap-3 text-rose-500 text-sm font-bold animate-in fade-in zoom-in-95">
-                <AlertCircle size={18} />
-                {error}
-              </div>
-            )}
-
-            <div className="group">
-              <label className="text-[10px] font-black uppercase tracking-[0.2em] text-zinc-500 mb-2.5 block ml-1">Email Address</label>
-              <div className="relative">
-                <Mail className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-400" size={18} />
-                <input 
-                  type="email" 
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="name@example.com"
-                  className={`w-full ${inputBg} border-2 ${borderColor} rounded-2xl py-2 pl-12 pr-4 font-bold text-[13px] outline-none focus:border-indigo-500 transition-all placeholder:opacity-30`}
-                />
-              </div>
+          {error && (
+            <div className="mb-4 p-4 rounded-2xl bg-rose-500/10 border border-rose-500/20 flex items-center gap-3 text-rose-500 text-sm font-bold animate-in fade-in zoom-in-95">
+              <AlertCircle size={18} className="shrink-0" />
+              <span>{error}</span>
             </div>
+          )}
 
-            <div className="group">
-              <div className="flex items-center justify-between mb-2.5">
-                <label className="text-[10px] font-black uppercase tracking-[0.2em] text-zinc-500 ml-1">Password</label>
-                {isLoginView && <button type="button" className="text-[10px] font-black uppercase tracking-widest text-indigo-500 hover:text-indigo-400">Forgot?</button>}
-              </div>
-              <div className="relative">
-                <Lock className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-400" size={18} />
-                <input 
-                  type={showPassword ? "text" : "password"}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••••••"
-                  className={`w-full ${inputBg} border-2 ${borderColor} rounded-2xl py-2 pl-12 pr-12 font-bold text-[13px] outline-none focus:border-indigo-500 transition-all placeholder:opacity-30`}
-                />
-                <button 
+          {infoMessage && (
+            <div className="mb-4 p-4 rounded-2xl bg-indigo-500/10 border border-indigo-500/20 flex items-center gap-3 text-indigo-400 text-xs font-semibold animate-in fade-in zoom-in-95">
+              <CheckCircle2 size={18} className="shrink-0 text-indigo-400" />
+              <span>{infoMessage}</span>
+            </div>
+          )}
+
+          {!isVerifyingOtp && !isForgotPassword && (
+            <>
+              <div className="space-y-4 mb-6">
+                <button
                   type="button"
-                  onClick={() => setShowPassword(!showPassword)}
-                  className="absolute right-4 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300 transition-colors p-1"
+                  onClick={handleGoogleSignIn}
+                  disabled={isGoogleLoading || isLoading}
+                  className={`w-full flex items-center justify-center gap-3 py-3 rounded-2xl border-2 font-black text-[13px] transition-all hover:scale-[1.01] active:scale-[0.99] disabled:opacity-70 disabled:cursor-wait ${
+                    isDarkMode
+                      ? 'bg-[#000000] border-white/10 hover:bg-[#050505] text-white'
+                      : 'bg-white border-slate-100 hover:bg-slate-50 text-slate-900 shadow-sm'
+                  }`}
                 >
-                  {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+                  {isGoogleLoading ? (
+                    <div className="w-[18px] h-[18px] border-2 border-zinc-500/30 border-t-zinc-400 rounded-full animate-spin" />
+                  ) : (
+                    <svg viewBox="0 0 24 24" aria-hidden="true" className="w-[18px] h-[18px] shrink-0" fill="none">
+                      <path d="M21.35 11.1H12v2.95h5.35c-.23 1.22-.94 2.25-2 2.94v2.44h3.24c1.9-1.75 2.99-4.34 2.99-7.43 0-.72-.07-1.41-.23-1.98Z" fill="#4285F4" />
+                      <path d="M12 22c2.7 0 4.97-.9 6.63-2.57l-3.24-2.44c-.9.6-2.06.96-3.39.96-2.6 0-4.81-1.75-5.6-4.1H2.99v2.56A10 10 0 0 0 12 22Z" fill="#34A853" />
+                      <path d="M6.4 13.85A6 6 0 0 1 6.4 10.15V7.59H2.99a10 10 0 0 0 0 8.82l3.41-2.56Z" fill="#FBBC05" />
+                      <path d="M12 5.96c1.47 0 2.79.51 3.84 1.5l2.88-2.88C16.96 2.78 14.7 1.75 12 1.75A10 10 0 0 0 2.99 7.59l3.41 2.56C7.19 7.71 9.4 5.96 12 5.96Z" fill="#EA4335" />
+                    </svg>
+                  )}
+                  <span>{isGoogleLoading ? 'Connecting to Google…' : 'Continue with Google'}</span>
                 </button>
               </div>
-            </div>
 
-            <div className="flex items-center justify-between px-1 pt-1">
-              <label className="flex items-center gap-3 cursor-pointer group">
-                <div className="relative flex items-center">
-                  <input 
-                    type="checkbox" 
-                    checked={rememberMe}
-                    onChange={(e) => setRememberMe(e.target.checked)}
-                    className="sr-only" 
-                  />
-                  <div className={`w-6 h-6 rounded-lg border-2 transition-all flex items-center justify-center ${rememberMe ? 'bg-indigo-500 border-indigo-500' : borderColor + ' bg-transparent'}`}>
-                    {rememberMe && <CheckCircle2 size={14} className="text-white" />}
-                  </div>
+              <div className="relative mb-6">
+                <div className="absolute inset-0 flex items-center">
+                  <div className={`w-full border-t ${borderColor}`}></div>
                 </div>
-                <span className="text-[11px] font-black uppercase tracking-wider text-zinc-500 group-hover:text-zinc-400 transition-colors">Remember device</span>
-              </label>
-            </div>
+                <div className="relative flex justify-center text-[10px] font-black uppercase tracking-widest">
+                  <span className={`${cardBg} px-3 text-zinc-500`}>or with email</span>
+                </div>
+              </div>
+            </>
+          )}
 
-            <button 
-              type="submit" 
-              disabled={isLoading}
-              className="w-full py-3 bg-[#FF4F01] hover:bg-[#E64601] text-white rounded-2xl font-black text-[13px] shadow-xl shadow-[#FF4F01]/20 transition-all hover:scale-[1.02] active:scale-[0.98] disabled:opacity-70 disabled:cursor-not-allowed flex items-center justify-center gap-2 mt-4"
-            >
-              {isLoading ? (
-                <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-              ) : (
-                <>
-                  {isLoginView ? 'SIGN IN' : 'CREATE ACCOUNT'} <ArrowRight size={18} />
-                </>
-              )}
-            </button>
-          </form>
+          {isVerifyingOtp ? (
+            /* OTP Verification Form */
+            <form onSubmit={handleVerifyOtp} className="space-y-5 px-0 sm:px-1">
+              <div className="group">
+                <label className="text-[10px] font-black uppercase tracking-[0.2em] text-zinc-500 mb-2.5 block ml-1">
+                  6-Digit Verification Code
+                </label>
+                <div className="relative">
+                  <KeyRound className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-400" size={18} />
+                  <input 
+                    type="text" 
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    value={otpCode}
+                    onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ''))}
+                    placeholder="123456"
+                    className={`w-full ${inputBg} border-2 ${borderColor} rounded-2xl py-2 pl-12 pr-4 font-black tracking-[0.3em] text-[18px] text-center outline-none focus:border-indigo-500 transition-all placeholder:tracking-normal placeholder:font-normal placeholder:opacity-30`}
+                    autoFocus
+                  />
+                </div>
+              </div>
+
+              <button 
+                type="submit" 
+                disabled={isLoading || otpCode.length < 6}
+                className="w-full py-3 bg-[#FF4F01] hover:bg-[#E64601] text-white rounded-2xl font-black text-[13px] shadow-xl shadow-[#FF4F01]/20 transition-all hover:scale-[1.02] active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 mt-4"
+              >
+                {isLoading ? (
+                  <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                ) : (
+                  <>
+                    VERIFY & CONTINUE <ArrowRight size={18} />
+                  </>
+                )}
+              </button>
+
+              <div className="flex items-center justify-between pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsVerifyingOtp(false);
+                    setError(null);
+                    setInfoMessage(null);
+                  }}
+                  className="flex items-center gap-1 text-[11px] font-bold text-zinc-500 hover:text-zinc-300 transition-colors"
+                >
+                  <ArrowLeft size={14} /> Back
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleResendOtp}
+                  disabled={isResending}
+                  className="flex items-center gap-1 text-[11px] font-bold text-indigo-400 hover:text-indigo-300 disabled:opacity-50 transition-colors"
+                >
+                  <RefreshCw size={12} className={isResending ? 'animate-spin' : ''} />
+                  {isResending ? 'Sending...' : 'Resend code'}
+                </button>
+              </div>
+            </form>
+          ) : isForgotPassword ? (
+            /* Forgot Password Form */
+            <form onSubmit={handleForgotPassword} className="space-y-5 px-0 sm:px-1">
+              <div className="group">
+                <label className="text-[10px] font-black uppercase tracking-[0.2em] text-zinc-500 mb-2.5 block ml-1">Email Address</label>
+                <div className="relative">
+                  <Mail className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-400" size={18} />
+                  <input 
+                    type="email" 
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="name@example.com"
+                    className={`w-full ${inputBg} border-2 ${borderColor} rounded-2xl py-2 pl-12 pr-4 font-bold text-[13px] outline-none focus:border-indigo-500 transition-all placeholder:opacity-30`}
+                    autoFocus
+                  />
+                </div>
+              </div>
+
+              <button 
+                type="submit" 
+                disabled={isLoading || resetEmailSent}
+                className="w-full py-3 bg-[#FF4F01] hover:bg-[#E64601] text-white rounded-2xl font-black text-[13px] shadow-xl shadow-[#FF4F01]/20 transition-all hover:scale-[1.02] active:scale-[0.98] disabled:opacity-70 disabled:cursor-not-allowed flex items-center justify-center gap-2 mt-4"
+              >
+                {isLoading ? (
+                  <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                ) : resetEmailSent ? (
+                  <>
+                    <CheckCircle2 size={18} /> RESET LINK SENT
+                  </>
+                ) : (
+                  <>
+                    SEND RESET LINK <ArrowRight size={18} />
+                  </>
+                )}
+              </button>
+
+              <div className="pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsForgotPassword(false);
+                    setResetEmailSent(false);
+                    setError(null);
+                    setInfoMessage(null);
+                  }}
+                  className="flex items-center gap-1 text-[11px] font-bold text-zinc-500 hover:text-zinc-300 transition-colors"
+                >
+                  <ArrowLeft size={14} /> Back to Sign In
+                </button>
+              </div>
+            </form>
+          ) : (
+            /* Standard Email/Password Form */
+            <form onSubmit={handleSubmit} className="space-y-5 px-0 sm:px-1">
+              <div className="group">
+                <label className="text-[10px] font-black uppercase tracking-[0.2em] text-zinc-500 mb-2.5 block ml-1">Email Address</label>
+                <div className="relative">
+                  <Mail className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-400" size={18} />
+                  <input 
+                    type="email" 
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="name@example.com"
+                    className={`w-full ${inputBg} border-2 ${borderColor} rounded-2xl py-2 pl-12 pr-4 font-bold text-[13px] outline-none focus:border-indigo-500 transition-all placeholder:opacity-30`}
+                  />
+                </div>
+              </div>
+
+              <div className="group">
+                <div className="flex items-center justify-between mb-2.5">
+                  <label className="text-[10px] font-black uppercase tracking-[0.2em] text-zinc-500 ml-1">Password</label>
+                  {isLoginView && (
+                    <button 
+                      type="button" 
+                      onClick={() => {
+                        setIsForgotPassword(true);
+                        setError(null);
+                        setInfoMessage(null);
+                      }}
+                      className="text-[10px] font-black uppercase tracking-widest text-indigo-500 hover:text-indigo-400"
+                    >
+                      Forgot?
+                    </button>
+                  )}
+                </div>
+                <div className="relative">
+                  <Lock className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-400" size={18} />
+                  <input 
+                    type={showPassword ? "text" : "password"}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="••••••••••••"
+                    className={`w-full ${inputBg} border-2 ${borderColor} rounded-2xl py-2 pl-12 pr-12 font-bold text-[13px] outline-none focus:border-indigo-500 transition-all placeholder:opacity-30`}
+                  />
+                  <button 
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    className="absolute right-4 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300 transition-colors p-1"
+                  >
+                    {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between px-1 pt-1">
+                <label className="flex items-center gap-3 cursor-pointer group">
+                  <div className="relative flex items-center">
+                    <input 
+                      type="checkbox" 
+                      checked={rememberMe}
+                      onChange={(e) => setRememberMe(e.target.checked)}
+                      className="sr-only" 
+                    />
+                    <div className={`w-6 h-6 rounded-lg border-2 transition-all flex items-center justify-center ${rememberMe ? 'bg-indigo-500 border-indigo-500' : borderColor + ' bg-transparent'}`}>
+                      {rememberMe && <CheckCircle2 size={14} className="text-white" />}
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-black uppercase tracking-wider text-zinc-500 group-hover:text-zinc-400 transition-colors">Remember device</span>
+                </label>
+              </div>
+
+              <button 
+                type="submit" 
+                disabled={isLoading}
+                className="w-full py-3 bg-[#FF4F01] hover:bg-[#E64601] text-white rounded-2xl font-black text-[13px] shadow-xl shadow-[#FF4F01]/20 transition-all hover:scale-[1.02] active:scale-[0.98] disabled:opacity-70 disabled:cursor-not-allowed flex items-center justify-center gap-2 mt-4"
+              >
+                {isLoading ? (
+                  <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                ) : (
+                  <>
+                    {isLoginView ? 'SIGN IN' : 'CREATE ACCOUNT'} <ArrowRight size={18} />
+                  </>
+                )}
+              </button>
+            </form>
+          )}
 
           <p className="mt-6 text-center text-[11px] leading-relaxed text-zinc-500 px-2">
             By continuing you agree to our{' '}

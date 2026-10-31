@@ -46,6 +46,98 @@ export const authService = {
     );
   },
 
+  /**
+   * Start Google OAuth. The caller passes redirectTo so web uses the
+   * current origin and native passes its deep link. With
+   * skipBrowserRedirect the raw URL is returned for Custom Tab open.
+   */
+  async signInWithGoogle(redirectTo: string, skipBrowserRedirect = false) {
+    const { data, error } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: {
+        redirectTo,
+        skipBrowserRedirect,
+      },
+    });
+    return { data, error };
+  },
+
+  /**
+   * Native Google sign-in via the system browser / Custom Tab (Google
+   * blocks embedded WebViews). Uses the pre-allowlisted deep-link
+   * redirect; the appUrlOpen listener in App.tsx completes the session.
+   */
+  async signInWithGoogleNative() {
+    const { data, error } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: {
+        redirectTo: 'site.jfxjournal.app://auth-callback',
+        skipBrowserRedirect: true,
+      },
+    });
+    if (error || !data?.url) {
+      return { data, error: error || new Error('Could not start Google sign-in.') };
+    }
+    try {
+      const { openExternalUrl } = await import('../lib/capacitor');
+      await openExternalUrl(data.url);
+      return { data, error: null };
+    } catch (e: any) {
+      return { data, error: e instanceof Error ? e : new Error('Could not open the browser.') };
+    }
+  },
+
+  async verifyOtp(email: string, token: string, type: 'signup' | 'email' | 'recovery' = 'signup') {
+    return withAuthTimeout(
+      (async () => {
+        const { data, error } = await supabase.auth.verifyOtp({
+          email,
+          token,
+          type,
+        });
+        return { data, error };
+      })(),
+      15000
+    );
+  },
+
+  async resendOtp(email: string, type: 'signup' = 'signup') {
+    return withAuthTimeout(
+      (async () => {
+        const { data, error } = await supabase.auth.resend({
+          type,
+          email,
+        });
+        return { data, error };
+      })(),
+      15000
+    );
+  },
+
+  async resetPassword(email: string) {
+    return withAuthTimeout(
+      (async () => {
+        const { data, error } = await supabase.auth.resetPasswordForEmail(email, {
+          redirectTo: `${window.location.origin}`,
+        });
+        return { data, error };
+      })(),
+      15000
+    );
+  },
+
+  async updatePassword(newPassword: string) {
+    return withAuthTimeout(
+      (async () => {
+        const { data, error } = await supabase.auth.updateUser({
+          password: newPassword,
+        });
+        return { data, error };
+      })(),
+      15000
+    );
+  },
+
   async signOut() {
     const { error } = await supabase.auth.signOut();
     return { error };
