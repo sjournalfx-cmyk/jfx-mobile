@@ -483,16 +483,16 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
           disabled={isPlacing !== null || symbolId === null || !lockVerdict.allowed}
           className="py-3 flex flex-col items-center justify-center active:scale-[0.98] transition-all disabled:opacity-50 touch-manipulation"
         >
-          <span className="text-[20px] font-black tracking-wide text-[#e5484d]">{isPlacing === 'sell' ? '…' : 'SELL'}</span>
-          <span className="text-[12px] font-medium tracking-wide text-[#e5484d]/80">BY MARKET</span>
+          <span className="text-[15px] font-bold tracking-wide text-[#e5484d]/55">{isPlacing === 'sell' ? '…' : 'SELL'}</span>
+          <span className="text-[11px] font-medium tracking-wide text-zinc-600">BY MARKET</span>
         </button>
         <button
           onClick={() => void placeOrder('buy')}
           disabled={isPlacing !== null || symbolId === null || !lockVerdict.allowed}
           className="py-3 flex flex-col items-center justify-center active:scale-[0.98] transition-all disabled:opacity-50 touch-manipulation"
         >
-          <span className="text-[20px] font-black tracking-wide text-[#5b8def]">{isPlacing === 'buy' ? '…' : 'BUY'}</span>
-          <span className="text-[12px] font-medium tracking-wide text-[#5b8def]/80">BY MARKET</span>
+          <span className="text-[15px] font-bold tracking-wide text-[#5b8def]/55">{isPlacing === 'buy' ? '…' : 'BUY'}</span>
+          <span className="text-[11px] font-medium tracking-wide text-zinc-600">BY MARKET</span>
         </button>
       </div>
       {anyLockActive && lockVerdict.allowed && (
