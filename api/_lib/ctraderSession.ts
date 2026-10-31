@@ -12,6 +12,8 @@ const CTRADER_TOKEN_URL = 'https://openapi.ctrader.com/apps/token';
 
 export interface WsSession {
   send: (payloadType: number, payload: Record<string, any>) => Promise<any>;
+  /** Subscribe to server-push events (e.g. 2131 spot ticks). Returns an unsubscribe fn. */
+  onEvent: (listener: (payloadType: number, payload: Record<string, any>) => void) => () => void;
   close: () => void;
 }
 
@@ -57,6 +59,12 @@ export function openCtraderSession(
         ws.send(JSON.stringify({ clientMsgId, payloadType, payload }));
       });
 
+    const eventListeners = new Set<(payloadType: number, payload: Record<string, any>) => void>();
+    const onEvent = (listener: (payloadType: number, payload: Record<string, any>) => void) => {
+      eventListeners.add(listener);
+      return () => eventListeners.delete(listener);
+    };
+
     ws.on('message', (data) => {
       try {
         const msg = JSON.parse(data.toString());
@@ -69,6 +77,11 @@ export function openCtraderSession(
           } else {
             p.resolve(msg.payload);
           }
+          return;
+        }
+        // Server-push events (no clientMsgId): fan out to onEvent listeners.
+        for (const listener of eventListeners) {
+          try { listener(msg.payloadType, msg.payload); } catch {}
         }
       } catch {}
     });
@@ -88,6 +101,7 @@ export function openCtraderSession(
         clearTimeout(timer);
         resolve({
           send,
+          onEvent,
           close: () => {
             try { ws.close(); } catch {}
           },

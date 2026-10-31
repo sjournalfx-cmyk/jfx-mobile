@@ -16,7 +16,7 @@ type ApiKey = {
   revoked_at: string | null;
 };
 
-type Scope = 'trades:read' | 'trades:write' | 'notes:read' | 'notes:write' | 'bridge:read' | 'me:read';
+type Scope = 'trades:read' | 'trades:write' | 'account:read' | 'calendar:read' | 'checklists:read' | 'checklists:write' | 'locks:read' | 'locks:write' | 'notes:read' | 'notes:write' | 'bridge:read' | 'me:read';
 
 const scopeGroups: Array<{ label: string; items: Array<{ value: Scope; label: string; desc?: string }> }> = [
   {
@@ -24,6 +24,17 @@ const scopeGroups: Array<{ label: string; items: Array<{ value: Scope; label: st
     items: [
       { value: 'trades:read', label: 'Read trades & stats', desc: 'Query journal trades & analytics' },
       { value: 'trades:write', label: 'Execute & log trades', desc: 'Open, close, modify trades' },
+      { value: 'account:read', label: 'Account balance & equity', desc: 'Read balance/equity/margin via account_summary' },
+    ],
+  },
+  {
+    label: 'Discipline',
+    items: [
+      { value: 'calendar:read', label: 'Economic calendar', desc: "This week's economic events" },
+      { value: 'checklists:read', label: 'Read checklists', desc: 'Strategy checklist templates & items' },
+      { value: 'checklists:write', label: 'Write checklists', desc: 'Create/update/delete checklist templates & items' },
+      { value: 'locks:read', label: 'Read trading locks', desc: 'Portfolio lock rules & summaries' },
+      { value: 'locks:write', label: 'Write trading locks', desc: 'Set/disable portfolio lock rules (24h cooling-off)' },
     ],
   },
   {
@@ -175,14 +186,25 @@ Symbol names resolve against the broker listing with exact match preferred (\`EU
 
 Only execute trading actions when explicitly requested or confirmed by the user.
 
+## 2a. Account Balance & Equity (requires \`account:read\`)
+Endpoint: \`POST \${JFX_CTRADER_TRADE_URL:-${JFX_CTRADER_TRADE_URL}}\` with \`{"action":"account_summary"}\` (alias \`get_trader\`).
+Reads the connected cTrader account: \`{ balance, equity, margin, depositAssetId, swapFree, traderLogin, broker }\` (amounts in the deposit currency). Pass \`ctidTraderAccountId\`/\`isDemo\` to target a specific account; otherwise the user's default account is used.
+
+\`\`\`bash
+curl -sS -H "X-API-Key: $JFX_KEY" -H "Content-Type: application/json" \\
+  -d '{"action":"account_summary"}' "\${JFX_CTRADER_TRADE_URL:-${JFX_CTRADER_TRADE_URL}}"
+\`\`\`
+
 ## 2b. cTrader Live Candles (OHLC)
 
-Endpoint: \`GET \${JFX_CTRADER_CANDLES_URL:-${JFX_CTRADER_CANDLES_URL}}?symbol=EURUSD&timeframe=H1&count=500\`
+Endpoint: \`GET \${JFX_CTRADER_CANDLES_URL:-${JFX_CTRADER_CANDLES_URL}}?symbol=EURUSD&timeframe=H1&count=500\` — **GET only**; a \`POST\` returns \`405 { error: "Method not allowed" }\` by design.
 Header: \`X-API-Key: $JFX_KEY\` — requires \`trades:read\` (or \`trades:write\`).
 Reads live trendbars from the user's own broker account (their cTrader must be connected), unlike the shared backtest store.
 
-Query params: \`symbol\` (required, e.g. \`EURUSD\`), \`timeframe\` (default \`H1\`; \`M1 M5 M15 M30 H1 H4 D1 W1 MN1\`), \`count\` (default 500, max 5000), optional \`from\`/\`to\` (ms), \`ctidTraderAccountId\`, \`isDemo\` (default true).
-Response: \`{ ok, symbol, symbolId, timeframe, digits, accountId, isDemo, count, bars: [{ time, open, high, low, close }] }\` (\`time\` is unix seconds).
+Query params: \`symbol\` (e.g. \`EURUSD\`) **or \`symbolId\`** (e.g. the raw id that \`get_positions\` returns — both accepted; name wins when both are sent), \`timeframe\` (default \`H1\`; \`M1 M5 M15 M30 H1 H4 D1 W1 MN1\`), \`count\` (default 500, max 5000), optional \`from\`/\`to\` (ms), \`ctidTraderAccountId\`, \`isDemo\` (default true).
+Response: \`{ ok, symbol, symbolId, timeframe, digits, unit, accountId, isDemo, count, bars: [{ time, open, high, low, close }] }\` (\`time\` is unix seconds).
+Units: all bar values are **real price units already scaled by 10^digits** (\`digits: 3\` for USDJPY → bars read \`157.217\`, never \`157217\`); \`unit: "price"\` is echoed so no caller re-scales. \`openPrice\` and \`currentPrice\` from positions are in the same units.
+Feed quirk: moments after a period boundary the first fetch may return \`count: 0\`; the server retries once and adds the warning \`first_fetch_returned_no_bars_retried_ok\`. A persistent \`no_bars_for_window\` means the window itself has no data.
 
 ## 3. Error Handling
 
@@ -193,6 +215,8 @@ Response: \`{ ok, symbol, symbolId, timeframe, digits, accountId, isDemo, count,
 - \`400 idempotency_key_required\` — an \`open\` via API key needs a fresh \`Idempotency-Key\`; generate a UUID and send again
 - \`409 idempotency_conflict\` — that key was already used for a different order; generate a fresh key for new orders
 - \`400 ctrader_not_connected\` — key valid but cTrader not linked; ask user to connect cTrader once on the **Connect & Import** page
+- \`400 no_live_account_connected\` — \`isDemo:false\` but no live account is connected to this Broker Profile; connect one on the Connect & Import page or retry with \`isDemo:true\`
+- \`400 no_account_on_host\` — cTrader says it cannot route the request to that account id; retry without an explicit \`ctidTraderAccountId\` or reconnect the account on the Connect & Import page
 - \`429\` — rate limited; retry after \`Retry-After\` seconds
 `;
 

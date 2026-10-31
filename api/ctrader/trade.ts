@@ -48,7 +48,10 @@ const PT = {
   AMEND_POSITION_SLTP_REQ: 2110,
   CLOSE_POSITION_REQ: 2111,
   SYMBOLS_LIST_REQ: 2114,
+  TRADER_REQ: 2121,
   RECONCILE_REQ: 2124,
+  SUBSCRIBE_SPOTS_REQ: 2127,
+  UNSUBSCRIBE_SPOTS_REQ: 2129,
   GET_ACCOUNTS_BY_TOKEN_REQ: 2149,
   ERROR_RES: 2142,
 };
@@ -90,7 +93,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   const body = (typeof req.body === 'object' && req.body !== null) ? req.body : {};
   const action = String(body.action || req.query.action || (req.method === 'GET' ? 'get_positions' : 'open')).toLowerCase();
-  const isReadAction = action === 'get_positions' || action === 'positions' || action === 'get_accounts' || action === 'accounts' || action === 'get_portfolios' || action === 'portfolios' || action === 'check_auth' || action === 'auth_status' || req.method === 'GET';
+  const isReadAction = action === 'get_positions' || action === 'positions' || action === 'get_accounts' || action === 'accounts' || action === 'get_portfolios' || action === 'portfolios' || action === 'check_auth' || action === 'auth_status' || action === 'account_summary' || action === 'get_trader' || req.method === 'GET';
 
   let accessToken = '';
   let authenticatedUserId: string | null = null;
@@ -132,7 +135,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       supabaseUrl,
       serviceKey,
       rawKey,
-      requiredScope: isReadAction ? 'trades:read' : 'trades:write',
+      // Balance/equity is broker-account data — gated behind its own scope so
+      // a journal-reading key never sees account levels by accident.
+      requiredScope:
+        !isReadAction
+          ? 'trades:write'
+          : action === 'account_summary' || action === 'get_trader'
+          ? 'account:read'
+          : 'trades:read',
     });
     if (!verified.ok) {
       const fail = verified as { status: number; error: string; need?: string; have?: string[]; hint?: string };
@@ -429,6 +439,35 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     // -------------------------------------------------------------------------
+    // 0c. ACCOUNT SUMMARY — live balance / equity / margin (scope: account:read).
+    // -------------------------------------------------------------------------
+    if (action === 'account_summary' || action === 'get_trader') {
+      const traderRes = await session.send(PT.TRADER_REQ, { ctidTraderAccountId: accountId });
+      const trader = traderRes?.trader || traderRes || {};
+      // ProtoOA monetary fields arrive in cents (deposit asset) — normalize
+      // once here so agents see account-currency units.
+      const toUnits = (v: unknown): number | null => {
+        const n = Number(v);
+        return v === undefined || v === null || !Number.isFinite(n) ? null : n / 100;
+      };
+      session.close();
+      await auditLog(200);
+      res.status(200).json({
+        ok: true,
+        accountId,
+        isDemo,
+        balance: toUnits(trader.balance),
+        equity: toUnits(trader.equity),
+        margin: toUnits(trader.margin),
+        depositAssetId: trader.depositAssetId !== undefined && trader.depositAssetId !== null ? Number(trader.depositAssetId) : null,
+        swapFree: trader.swapFree === true,
+        traderLogin: trader.traderLogin !== undefined && trader.traderLogin !== null ? Number(trader.traderLogin) : null,
+        broker: trader.brokerName || trader.brokerTitleShort || null,
+      });
+      return;
+    }
+
+    // -------------------------------------------------------------------------
     // 1. GET POSITIONS & PENDING ORDERS
     // -------------------------------------------------------------------------
     if (isReadAction) {
@@ -469,6 +508,80 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         takeProfit: ord.takeProfit ? Number(ord.takeProfit) : null,
       }));
 
+      // Enrich positions with broker symbol names (RECONCILE only carries raw
+      // ctidTrader ids like "3") and a live currentPrice snapshot so agents do
+      // not have to parse ids, plus an estimated unrealized profit when the
+      // broker omits one.
+      const symbolIds = [
+        ...new Set(
+          [
+            ...rawPositions.map((pos: any) => Number((pos.tradeData || pos).symbolId)),
+            ...rawOrders.map((ord: any) => Number(ord.symbolId)),
+          ].filter((id) => Number.isSafeInteger(id) && id > 0)
+        ),
+      ];
+
+      const symbolNames: Record<string, string> = {};
+      let symbolMeta: any[] = [];
+      if (symbolIds.length > 0) {
+        try {
+          const symbolsRes = await session.send(PT.SYMBOLS_LIST_REQ, { ctidTraderAccountId: accountId });
+          symbolMeta = symbolMeta.concat(symbolsRes.symbol || []);
+        } catch {
+          // Non-fatal: fall back to symbolId keys already present.
+        }
+        for (const sym of symbolMeta) {
+          const id = Number(sym.symbolId);
+          if (symbolIds.includes(id)) {
+            symbolNames[String(id)] = String(sym.symbolName || sym.displayName || '');
+          }
+        }
+
+        // Scale prices by broker digits (spot payloads carry price × 10^digits).
+        const digitsById: Record<string, number> = {};
+        for (const sym of symbolMeta) {
+          const digits = Number(sym.digits);
+          if (Number.isFinite(digits) && digits > 0) digitsById[String(sym.symbolId)] = digits;
+        }
+        const midBySymbol: Record<string, number> = {};
+        try {
+          await session.send(PT.SUBSCRIBE_SPOTS_REQ, { ctidTraderAccountId: accountId, symbolId: symbolIds });
+          await new Promise<void>((resolve) => {
+            const remove = session.onEvent((payloadType: number, payload: Record<string, any>) => {
+              if (payloadType !== 2131) return;
+              const id = String(payload.symbolId);
+              const digits = digitsById[id] || (/(jpy|nzd|huf)$/i.test(String(symbolNames[id] || '')) ? 3 : 5);
+              const scale = Math.pow(10, digits);
+              const bid = Number(payload.bid);
+              const ask = Number(payload.ask);
+              if (Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0) {
+                midBySymbol[id] = (bid + ask) / (2 * scale);
+              }
+            });
+            setTimeout(() => {
+              remove();
+              resolve();
+            }, 1400);
+          });
+        } catch {
+          // Non-fatal: keep broker-provided currentPrice values.
+        }
+        for (const pos of positions) {
+          const liveMid = midBySymbol[String(pos.symbolId)];
+          if (liveMid && liveMid > 0) {
+            pos.currentPrice = liveMid;
+          }
+          if ((!pos.profit || Math.abs(pos.profit) < 1e-9) && pos.currentPrice > 0 && pos.openPrice > 0) {
+            const dir = pos.tradeSide === 'buy' ? 1 : -1;
+            const units = pos.volumeLots * 100000;
+            pos.profit = (pos.currentPrice - pos.openPrice) * dir * units;
+            pos.profitEstimated = true;
+            const name = String(symbolNames[String(pos.symbolId)] || pos.symbol || '');
+            if (name.length >= 6) pos.profitCurrency = name.slice(3, 6);
+          }
+        }
+      }
+
       session.close();
       await auditLog(200);
       res.status(200).json({
@@ -481,6 +594,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           : {}),
         positions,
         orders,
+        ...(Object.keys(symbolNames).length > 0 ? { symbolNames } : {}),
       });
       return;
     }
