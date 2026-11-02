@@ -18,19 +18,22 @@ export const RuleLeakageList: React.FC<RuleLeakageListProps> = ({ trades, templa
     [trades],
   );
 
+  const card = isDarkMode ? 'bg-[#0a0a0a] text-white' : 'bg-white text-slate-900 border border-slate-100 shadow-sm';
+  const emptyText = isDarkMode ? 'text-[#71717a]' : 'text-slate-500';
+
   return (
-    <div className="bg-[#0a0a0a] text-white rounded-[14px] p-6 border-0 flex flex-col">
+    <div className={`${card} rounded-[20px] p-4 sm:p-6 flex flex-col`}>
       <div className="flex items-center gap-2 mb-1">
         <h2 className="text-[15px] font-semibold tracking-tight">Rule Leakage</h2>
-        <Tooltip content="Which checklist rules get skipped most often. The top of this list is exactly what needs psychological training." isDarkMode={true} onInfoClick={onInfoClick}>
+        <Tooltip content="Which checklist rules get skipped most often. The top of this list is exactly what needs psychological training." isDarkMode={isDarkMode} onInfoClick={onInfoClick}>
           <HelpCircle size={14} className="opacity-40 cursor-help hover:opacity-100" />
         </Tooltip>
       </div>
-      <p className="text-[11px] text-zinc-500 font-medium mb-4">
+      <p className={`text-[11px] font-medium mb-4 ${isDarkMode ? 'text-zinc-500' : 'text-slate-500'}`}>
         {template.name} · fail-rate across {gradedCount} graded trades
       </p>
       {leakage.length === 0 || gradedCount === 0 ? (
-        <p className="text-center text-[14px] text-[#71717a] py-10">Grade some trades first — leakage analysis needs checklist snapshots.</p>
+        <p className={`text-center text-[14px] ${emptyText} py-10`}>Grade some trades first — leakage analysis needs checklist snapshots.</p>
       ) : (
         <div className="space-y-5">
           {CHECKLIST_PHASES.map((phase) => {
@@ -38,23 +41,24 @@ export const RuleLeakageList: React.FC<RuleLeakageListProps> = ({ trades, templa
             if (!items.length) return null;
             return (
               <div key={phase.id}>
-                <p className="text-[10px] font-black uppercase tracking-widest text-zinc-500 mb-2">{phase.label}</p>
+                <p className={`text-[10px] font-black uppercase tracking-widest mb-2 ${isDarkMode ? 'text-zinc-500' : 'text-slate-500'}`}>{phase.label}</p>
                 <div className="space-y-2">
                   {items.map((item) => (
                     <div key={item.itemId}>
                       <div className="flex items-baseline justify-between gap-3 mb-1">
-                        <p className="text-[13px] font-medium text-zinc-200 truncate">“{item.text}”</p>
+                        {/* line-clamp instead of truncate so long rules stay readable on phones */}
+                        <p className={`text-[13px] font-medium line-clamp-2 ${isDarkMode ? 'text-zinc-200' : 'text-slate-700'}`}>“{item.text}”</p>
                         <p className={`text-[12px] font-black shrink-0 ${(item.failRate ?? 0) >= 30 ? 'text-rose-400' : (item.failRate ?? 0) >= 10 ? 'text-amber-400' : 'text-emerald-400'}`}>
                           {item.failRate === null ? '—' : `Failed ${item.failRate}%`}
                         </p>
                       </div>
-                      <div className="h-1.5 rounded-full bg-zinc-800/80 overflow-hidden">
+                      <div className={`h-1.5 rounded-full overflow-hidden ${isDarkMode ? 'bg-zinc-800/80' : 'bg-slate-200/70'}`}>
                         <div
                           className={`h-full rounded-full transition-all ${(item.failRate ?? 0) >= 30 ? 'bg-rose-500' : (item.failRate ?? 0) >= 10 ? 'bg-amber-500' : 'bg-emerald-500'}`}
                           style={{ width: `${Math.min(100, item.failRate ?? 0)}%` }}
                         />
                       </div>
-                      <p className="text-[10px] text-zinc-600 font-medium mt-0.5">
+                      <p className={`text-[10px] font-medium mt-0.5 ${isDarkMode ? 'text-zinc-600' : 'text-slate-400'}`}>
                         {item.failCount}/{item.tradeCount} trades
                       </p>
                     </div>

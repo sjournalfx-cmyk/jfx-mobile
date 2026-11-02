@@ -1,8 +1,15 @@
 import { supabase } from '../lib/supabase';
 import { persistentGetSync, persistentSet, persistentRemove } from '../lib/persistentStore';
-import { Trade, Note, DailyBias, UserProfile, Goal, StrategyDiagram, DBTrade, DBGoal, BacktestSession, CashTransaction, DBCashTransaction, Portfolio, PortfolioAccount } from '../types';
+import { dayBoundsInTz, type PortfolioLocks } from '../lib/tradingLocks';
+import { Trade, Note, DailyBias, UserProfile, Goal, StrategyDiagram, DBTrade, DBGoal, BacktestSession, CashTransaction, DBCashTransaction, Portfolio, PortfolioAccount, ChecklistTemplate } from '../types';
 import { APP_CONSTANTS, PLAN_FEATURES, normalizePlan } from '../lib/constants';
 import { normalizeTrade } from '../lib/trade-normalization';
+
+/** Cloud mirror of the user's discipline state (checklist templates). */
+export interface DisciplineSettings {
+  checklistTemplates: ChecklistTemplate[];
+  activeChecklistTemplateId: string;
+}
 
 const toFiniteNumber = (value: unknown, fallback = 0): number => {
   const n = typeof value === 'number' ? value : Number(value);
@@ -1285,23 +1292,137 @@ export const backfillNullTradesToPortfolio = async (userId: string, portfolioId:
 };
 
 export const dataService = {
-  // --- Trading locks cloud mirror (server enforcement reads this table) ---
-  // Best-effort: localStorage remains the source of truth on-device; a
-  // missing table/policy (migration not applied) only logs and continues.
-  async savePortfolioLocks(portfolioId: string, locks: unknown) {
-    try {
-      if (!portfolioId || portfolioId === 'default') return;
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user) return;
-      const { error } = await supabase.from('portfolio_locks').upsert(
-        { user_id: user.id, portfolio_id: portfolioId, locks: locks ?? {}, updated_at: new Date().toISOString() },
-        { onConflict: 'user_id,portfolio_id' }
+  // Persist portfolio-scoped trading locks. Throws on failure so the UI can
+  // surface "not synced" instead of silently keeping a device-only lock.
+  async savePortfolioLocks(portfolioId: string, locks: unknown): Promise<void> {
+    if (!portfolioId || portfolioId === 'default') return;
+    const { data: { user }, error: userError } = await supabase.auth.getUser();
+    if (userError) throw userError;
+    if (!user) throw new Error('Not signed in');
+    const { error } = await supabase.from('portfolio_locks').upsert(
+      { user_id: user.id, portfolio_id: portfolioId, locks: locks ?? {}, updated_at: new Date().toISOString() },
+      { onConflict: 'user_id,portfolio_id' }
+    );
+    if (error) throw new Error(error.message || error.code || 'Could not save trading locks');
+  },
+
+  // Cloud is the source of truth for trading locks. Throws when the row
+  // cannot be read so callers can fall back to the local cache.
+  async loadPortfolioLocks(portfolioId: string): Promise<PortfolioLocks | null> {
+    if (!portfolioId || portfolioId === 'default') return null;
+    const { data: { user }, error: userError } = await supabase.auth.getUser();
+    if (userError) throw userError;
+    if (!user) return null;
+    const { data, error } = await supabase
+      .from('portfolio_locks')
+      .select('locks, updated_at')
+      .eq('user_id', user.id)
+      .eq('portfolio_id', portfolioId)
+      .maybeSingle();
+    if (error) throw new Error(error.message || error.code || 'Could not load trading locks');
+    if (!data) return null;
+    const raw = data.locks && typeof data.locks === 'object' ? (data.locks as Record<string, any>) : {};
+    return {
+      ...raw,
+      updatedAt: data.updated_at || raw.updatedAt || new Date(0).toISOString(),
+    } as PortfolioLocks;
+  },
+
+  // Server-recorded lock blocks for today in the user's timezone.
+  // Throws on failure so the card can fall back to the local counter.
+  async countLockBlocksToday(portfolioId: string, timezone?: string): Promise<number> {
+    if (!portfolioId || portfolioId === 'default') return 0;
+    const { data: { user }, error: userError } = await supabase.auth.getUser();
+    if (userError) throw userError;
+    if (!user) throw new Error('Not signed in');
+    const { start, end } = dayBoundsInTz(Date.now(), timezone);
+    const { count, error } = await supabase
+      .from('lock_blocks')
+      .select('id', { count: 'exact', head: true })
+      .eq('user_id', user.id)
+      .eq('portfolio_id', portfolioId)
+      .gte('created_at', new Date(start).toISOString())
+      .lt('created_at', new Date(end).toISOString());
+    if (error) throw new Error(error.message || error.code || 'Could not load lock blocks');
+    return count ?? 0;
+  },
+  async updateNotePositions(
+    positions: { id: string; position: number }[]
+  ): Promise<{ id: string; updated_at: string }[]> {
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) throw new Error('User not authenticated');
+    if (!positions.length) return [];
+
+    const saved: { id: string; updated_at: string }[] = [];
+    const CHUNK = 25;
+    for (let i = 0; i < positions.length; i += CHUNK) {
+      const slice = positions.slice(i, i + CHUNK);
+      const results = await Promise.all(
+        slice.map(item =>
+          supabase
+            .from('notes')
+            .update({ position: item.position })
+            .eq('id', item.id)
+            .eq('user_id', user.id)
+            .select('id, updated_at')
+        )
       );
-      if (error) console.warn('savePortfolioLocks skipped:', error.message || error.code);
+      const failed = results.find(r => r.error);
+      if (failed?.error) throw failed.error;
+      results.forEach(r => {
+        if (Array.isArray(r.data)) saved.push(...(r.data as { id: string; updated_at: string }[]));
+      });
+    }
+    // `updated_at` moves with every write; callers need the new revisions or the
+    // next optimistic-concurrency check would reject the note as "changed elsewhere".
+    return saved;
+  },
+
+  // Discipline settings: checklist templates + the active template. Cloud
+  // mirror so agents can read (and write) the user's checklists.
+  async getDisciplineSettings(): Promise<DisciplineSettings | null> {
+    try {
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!user) return null;
+      const { data, error } = await supabase
+        .from('discipline_settings')
+        .select('checklist_templates, active_checklist_template_id')
+        .eq('user_id', user.id)
+        .maybeSingle();
+      if (error) {
+        console.warn('getDisciplineSettings skipped:', error.message || error.code);
+        return null;
+      }
+      if (!data) return null;
+      return {
+        checklistTemplates: Array.isArray(data.checklist_templates) ? (data.checklist_templates as ChecklistTemplate[]) : [],
+        activeChecklistTemplateId: data.active_checklist_template_id || '',
+      };
     } catch (err) {
-      console.warn('savePortfolioLocks skipped:', (err as Error)?.message);
+      console.warn('getDisciplineSettings skipped:', (err as Error)?.message);
+      return null;
     }
   },
+
+  async saveDisciplineSettings(settings: DisciplineSettings): Promise<void> {
+    try {
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!user) return;
+      const { error } = await supabase.from('discipline_settings').upsert(
+        {
+          user_id: user.id,
+          checklist_templates: settings.checklistTemplates ?? [],
+          active_checklist_template_id: settings.activeChecklistTemplateId || null,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id' }
+      );
+      if (error) console.warn('saveDisciplineSettings skipped:', error.message || error.code);
+    } catch (err) {
+      console.warn('saveDisciplineSettings skipped:', (err as Error)?.message);
+    }
+  },
+
   // --- Audit Logs ---
   async logActivity(action: string, details: Record<string, any>) {
     try {

@@ -37,6 +37,20 @@ export const readCachedCtraderBalance = (
   }
 };
 
+/** Remove cached broker balances after a cTrader disconnect. */
+export const clearCachedCtraderBalances = (): void => {
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (key?.startsWith('jfx_ctrader_last_balance_')) keys.push(key);
+    }
+    keys.forEach(key => localStorage.removeItem(key));
+  } catch {
+    /* storage blocked */
+  }
+};
+
 const writeCachedCtraderBalance = (accountId: string | number, balance: number, equity?: number | null) => {
   try {
     const payload: CachedCtraderBalance = {
@@ -139,12 +153,17 @@ export const useCtraderLiveBalance = (
     const onVisibility = () => {
       if (document.visibilityState === 'visible') void fetchLive();
     };
+    const onLogout = () => {
+      setState({ balance: null, equity: null, isLive: false });
+    };
     window.addEventListener('focus', onFocus);
-    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('ctrader_auth_logout', onLogout);
     return () => {
       window.clearInterval(intervalId);
       window.removeEventListener('focus', onFocus);
-      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('ctrader_auth_logout', onLogout);
     };
   }, [normalized, fetchLive]);
 

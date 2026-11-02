@@ -374,8 +374,7 @@ const BacktestLab: React.FC<BacktestLabProps> = ({ isDarkMode, userProfile, onUp
         setZoomLevel(100);
         chartRef.current.timeScale().applyOptions({ barSpacing: 10 });
         chartRef.current.timeScale().scrollToRealtime();
-        addToast({ type: 'info', title: 'View Reset', message: 'Chart zoom and position restored.', duration: 1500 });
-    }, [setZoomLevel, addToast]);
+    }, [setZoomLevel]);
 
 
     // Tools State
@@ -1413,8 +1412,7 @@ setAllData(validData);
         setDrawings([]);
         resetDrawingInteractionState();
         pushToHistory([]);
-        addToast({ type: 'info', title: 'Drawings Cleared', message: 'Tap Undo in the toolbar to restore.' });
-    }, [drawings, pushToHistory, addToast, resetDrawingInteractionState]);
+    }, [drawings, pushToHistory, resetDrawingInteractionState]);
 
     const handleUndo = useCallback(() => {
         if (historyPointerRef.current > 0) {
@@ -3133,7 +3131,7 @@ setAllData(validData);
                                     <span className="text-[8px] font-bold leading-none">{selectedDrawing.isLocked ? 'Locked' : 'Lock'}</span>
                                 </button>
                                 <button
-                                    onClick={() => { duplicateSelected(); hapticTick(8); addToast({ type: 'success', title: selectedIds.length > 1 ? `${selectedIds.length} drawings copied` : 'Drawing copied', message: 'Duplicate selected — drag it into place.' }); }}
+                                    onClick={() => { duplicateSelected(); hapticTick(8); }}
                                     title="Duplicate"
                                     aria-label="Duplicate drawing"
                                     className={`min-w-[44px] min-h-[44px] px-2 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl active:scale-95 touch-manipulation ${isDarkMode ? 'text-zinc-300 hover:bg-white/10' : 'text-slate-600 hover:bg-slate-100'}`}
@@ -3142,7 +3140,7 @@ setAllData(validData);
                                     <span className="text-[8px] font-bold leading-none">Copy</span>
                                 </button>
                                 <button
-                                    onClick={() => { const n = selectedIds.length; deleteSelected(); setStyleDrawer(null); hapticTick(8); addToast({ type: 'info', title: n > 1 ? `${n} drawings deleted` : 'Drawing deleted', message: 'Tap Undo in the toolbar to restore.' }); }}
+                                    onClick={() => { deleteSelected(); setStyleDrawer(null); hapticTick(8); }}
                                     title="Delete"
                                     aria-label="Delete drawing"
                                     className="min-w-[44px] min-h-[44px] px-2 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl text-rose-500 hover:bg-rose-500/10 active:scale-95 touch-manipulation"

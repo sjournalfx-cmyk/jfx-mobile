@@ -18,6 +18,7 @@ import {
 import {
   countOpensToday,
   evaluateLocks,
+  fetchPortfolioRows,
   findPortfoliosForAccount,
   getUserTimezone,
   isRuleActive,
@@ -93,13 +94,46 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   const body = (typeof req.body === 'object' && req.body !== null) ? req.body : {};
   const action = String(body.action || req.query.action || (req.method === 'GET' ? 'get_positions' : 'open')).toLowerCase();
-  const isReadAction = action === 'get_positions' || action === 'positions' || action === 'get_accounts' || action === 'accounts' || action === 'get_portfolios' || action === 'portfolios' || action === 'check_auth' || action === 'auth_status' || action === 'account_summary' || action === 'get_trader' || req.method === 'GET';
+  const READ_ACTIONS = new Set([
+    'get_positions', 'positions',
+    'get_accounts', 'accounts',
+    'get_portfolios', 'portfolios',
+    'check_auth', 'auth_status',
+    'account_summary', 'get_trader',
+  ]);
+  const isReadAction = READ_ACTIONS.has(action) || req.method === 'GET';
+  // Balance/equity is broker-account data — gated behind its own scope so a
+  // journal-reading key never sees account levels by accident.
+  const requiredScope = !isReadAction
+    ? 'trades:write'
+    : (action === 'account_summary' || action === 'get_trader') ? 'account:read' : 'trades:read';
 
   let accessToken = '';
   let authenticatedUserId: string | null = null;
   let keyId: string | null = null;
   let defaultAccountId: number | null = null;
   let defaultIsDemo = true;
+
+  if (action === 'logout') {
+    res.setHeader('Set-Cookie', 'jfx_ctrader_refresh=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax');
+    const auth = await requireUser(req.headers);
+    if (auth.ok && auth.userId && supabaseUrl && serviceKey) {
+      try {
+        await fetch(`${supabaseUrl}/rest/v1/user_ctrader_tokens?user_id=eq.${encodeURIComponent(auth.userId)}`, {
+          method: 'DELETE',
+          headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` },
+        });
+        await fetch(`${supabaseUrl}/rest/v1/service_config?key=eq.ctrader_refresh_${encodeURIComponent(auth.userId)}`, {
+          method: 'DELETE',
+          headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` },
+        });
+      } catch (err) {
+        console.error('[cTrader] logout DB cleanup failed:', err);
+      }
+    }
+    res.status(200).json({ ok: true });
+    return;
+  }
 
   // ---------------------------------------------------------------------------
   // AUTHENTICATION STRATEGY:
@@ -135,14 +169,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       supabaseUrl,
       serviceKey,
       rawKey,
-      // Balance/equity is broker-account data — gated behind its own scope so
-      // a journal-reading key never sees account levels by accident.
-      requiredScope:
-        !isReadAction
-          ? 'trades:write'
-          : action === 'account_summary' || action === 'get_trader'
-          ? 'account:read'
-          : 'trades:read',
+      requiredScope,
     });
     if (!verified.ok) {
       const fail = verified as { status: number; error: string; need?: string; have?: string[]; hint?: string };
@@ -339,18 +366,49 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   });
 
   try {
-    // If accountId is not provided, query cTrader for the user's accounts
+    // If accountId is not provided, try to find a linked portfolio account first
+    if (!accountId && authenticatedUserId && supabaseUrl && serviceKey) {
+      try {
+        const portRows = await fetchPortfolioRows({ supabaseUrl, serviceKey }, authenticatedUserId);
+        for (const p of portRows || []) {
+          if (p.is_archived) continue;
+          const found = (p.accounts || []).find((a: any) => a.provider === 'ctrader' && a.externalAccountId);
+          if (found && Number(found.externalAccountId)) {
+            accountId = Number(found.externalAccountId);
+            break;
+          }
+        }
+      } catch {}
+    }
+
+    // If accountId is still not provided, query cTrader for the user's accounts
     if (!accountId) {
       session = await openCtraderSession(host, clientId, clientSecret, 0, accessToken);
       const accListRes = await session.send(PT.GET_ACCOUNTS_BY_TOKEN_REQ, { accessToken });
       const accounts = accListRes.ctidTraderAccount || [];
+      // Live requests must fail with an actionable error when no live account
+      // was ever connected — cTrader's bare "Cannot route request" helps nobody.
+      const hasLiveAccount = accounts.some((a: any) => a.isLive === true);
+      if (!isDemo && !hasLiveAccount) {
+        session.close();
+        await auditLog(400);
+        res.status(400).json({
+          error: 'no_live_account_connected',
+          message: 'This request used isDemo:false, but this user has no live cTrader account connected. Connect a live account on the Connect cTrader page (Connect & Import) and try again.',
+        });
+        return;
+      }
       if (accounts.length === 0) {
         session.close();
         await auditLog(400);
         res.status(400).json({ error: 'No cTrader accounts found for this user' });
         return;
       }
-      accountId = Number(accounts[0].ctidTraderAccountId);
+      // Host parity matters: an account on the other host answers every
+      // request with "Cannot route request". Filter to matching side first.
+      const matching = accounts.filter((a: any) => (isDemo ? a.isLive !== true : a.isLive === true));
+      const chosen = (matching.length > 0 ? matching : accounts)[0];
+      accountId = Number(chosen.ctidTraderAccountId);
       session.close();
     }
 
@@ -468,7 +526,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     // -------------------------------------------------------------------------
-    // 0c. ACCOUNT SUMMARY — live balance / equity / margin (scope: account:read).
+    // ACCOUNT SUMMARY — live balance / equity / margin (scope: account:read).
     // -------------------------------------------------------------------------
     if (action === 'account_summary' || action === 'get_trader') {
       const traderRes = await session.send(PT.TRADER_REQ, { ctidTraderAccountId: accountId });
@@ -507,109 +565,127 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const rawPositions = reconcile.position || [];
       const rawOrders = reconcile.order || [];
 
+      // RECONCILE often omits tradeData.symbolName — resolve every touched
+      // symbolId to its broker-facing name + price digits from the symbols
+      // list (agents used to see raw ids like symbol:"4").
+      const symbolIds = new Set<number>();
+      for (const pos of rawPositions) {
+        const sid = Number(pos?.tradeData?.symbolId || pos?.symbolId);
+        if (Number.isSafeInteger(sid) && sid > 0) symbolIds.add(sid);
+      }
+      for (const ord of rawOrders) {
+        const sid = Number(ord?.symbolId);
+        if (Number.isSafeInteger(sid) && sid > 0) symbolIds.add(sid);
+      }
+      let symbolNames: Record<string, string> = {};
+      let symbolDigits: Record<string, number> = {};
+      if (symbolIds.size > 0) {
+        try {
+          const symbolsRes = await session.send(PT.SYMBOLS_LIST_REQ, { ctidTraderAccountId: accountId });
+          for (const s of symbolsRes.symbol || []) {
+            const id = Number((s as any).symbolId);
+            if (id > 0) {
+              symbolNames[id] = String((s as any).symbolName || (s as any).name || id);
+              symbolDigits[id] = Number.isFinite(Number((s as any).digits))
+                ? Number((s as any).digits)
+                : /JPY/i.test(symbolNames[id]) ? 3 : 5;
+            }
+          }
+        } catch (e: any) {
+          console.warn('[trade] symbols list failed (positions keep raw ids):', e?.message);
+        }
+      }
+      const digitsFor = (sid: number): number =>
+        symbolDigits[String(sid)] ?? (/JPY/.test(String(symbolNames[String(sid)])) ? 3 : 5);
+
+      // Live P/L: subscribe to spots for the touched symbols, collect one
+      // mid sample per symbol inside a bounded window.
+      const mids: Record<string, number> = {};
+      if (symbolIds.size > 0) {
+        try {
+          const spotListener = session.onEvent((payloadType: number, payload: Record<string, any>) => {
+            if (payloadType !== 2131) return;
+            const sid = Number(payload.symbolId);
+            const bid = Number(payload.bid);
+            const ask = Number(payload.ask);
+            if (!(Number.isSafeInteger(sid) && sid > 0)) return;
+            const bidVal = Number.isFinite(bid) && bid > 0 ? bid : null;
+            const askVal = Number.isFinite(ask) && ask > 0 ? ask : null;
+            if (bidVal === null && askVal === null) return;
+            const digits = digitsFor(sid);
+            const mid = (bidVal !== null && askVal !== null) ? (bidVal + askVal) / 2 : (bidVal ?? askVal);
+            mids[String(sid)] = mid / Math.pow(10, digits);
+          });
+          await session.send(PT.SUBSCRIBE_SPOTS_REQ, {
+            ctidTraderAccountId: accountId,
+            symbolId: [...symbolIds],
+          });
+          await new Promise((r) => setTimeout(r, 1500));
+          spotListener();
+        } catch (e: any) {
+          console.warn('[trade] spot subscription failed (positions keep broker prices):', e?.message);
+        }
+      }
+      const profitCurrencyFor = (name: string): string | null => {
+        const clean = String(name || '').replace(/[^A-Z]/gi, '').toUpperCase();
+        return /^[A-Z]{6}$/.test(clean) ? clean.slice(3, 6) : null;
+      };
+
       const positions = rawPositions.map((pos: any) => {
         const tradeData = pos.tradeData || pos;
+        const symbolId = Number(tradeData.symbolId);
+        const digits = digitsFor(symbolId);
+        const name = symbolNames[String(symbolId)] || tradeData.symbolName || tradeData.symbol || String(symbolId || '');
+        const openPrice = Number(pos.price ?? tradeData.openPrice ?? 0);
+        const liveMid = mids[String(symbolId)];
+        // Broker profit arrives in deposit-asset cents; when RECONCILE omits
+        // it, fall back to a clearly-labelled quote-currency estimate.
+        let profit: number | null = Number.isFinite(Number(pos.profit)) ? Number(pos.profit) / 100 : null;
+        let profitEstimated = false;
+        let profitCurrency: string | null = null;
+        if (!profit && liveMid !== undefined && openPrice > 0) {
+          const volumeLots = Number(tradeData.volume ?? 0) / 10000000;
+          const quoteCcy = profitCurrencyFor(name);
+          if (volumeLots > 0 && quoteCcy) {
+            const delta = (tradeData.tradeSide === 1 ? liveMid - openPrice : openPrice - liveMid);
+            profit = Math.round(delta * volumeLots * 100000 * 100) / 100;
+            profitEstimated = true;
+            profitCurrency = quoteCcy;
+          }
+        }
         return {
           positionId: Number(pos.positionId),
-          symbol: tradeData.symbolName || tradeData.symbol || String(tradeData.symbolId || ''),
-          symbolId: Number(tradeData.symbolId),
+          symbol: name,
+          symbolId,
           volumeLots: Number(tradeData.volume ?? 0) / 10000000,
           tradeSide: tradeData.tradeSide === 1 ? 'buy' : 'sell',
-          openPrice: Number(pos.price ?? tradeData.openPrice ?? 0),
-          currentPrice: Number(pos.currentPrice ?? 0),
-          profit: Number(pos.profit ?? 0) / 100,
+          openPrice,
+          currentPrice: liveMid !== undefined ? Number(liveMid.toFixed(digits)) : Number(pos.currentPrice ?? 0),
+          profit,
+          profitEstimated,
+          profitCurrency,
           stopLoss: pos.stopLoss ? Number(pos.stopLoss) : null,
           takeProfit: pos.takeProfit ? Number(pos.takeProfit) : null,
           openTimestamp: new Date(Number(tradeData.openTimestamp ?? Date.now())).toISOString(),
         };
       });
 
-      const orders = rawOrders.map((ord: any) => ({
-        orderId: Number(ord.orderId),
-        symbol: ord.symbolName || ord.symbol || String(ord.symbolId || ''),
-        symbolId: Number(ord.symbolId),
-        volumeLots: Number(ord.volume ?? 0) / 10000000,
-        tradeSide: ord.tradeSide === 1 ? 'buy' : 'sell',
-        orderType: ord.orderType === 1 ? 'market' : ord.orderType === 2 ? 'limit' : ord.orderType === 3 ? 'stop' : 'stop_limit',
-        limitPrice: ord.limitPrice ? Number(ord.limitPrice) : null,
-        stopPrice: ord.stopPrice ? Number(ord.stopPrice) : null,
-        stopLoss: ord.stopLoss ? Number(ord.stopLoss) : null,
-        takeProfit: ord.takeProfit ? Number(ord.takeProfit) : null,
-      }));
-
-      // Enrich positions with broker symbol names (RECONCILE only carries raw
-      // ctidTrader ids like "3") and a live currentPrice snapshot so agents do
-      // not have to parse ids, plus an estimated unrealized profit when the
-      // broker omits one.
-      const symbolIds = [
-        ...new Set(
-          [
-            ...rawPositions.map((pos: any) => Number((pos.tradeData || pos).symbolId)),
-            ...rawOrders.map((ord: any) => Number(ord.symbolId)),
-          ].filter((id) => Number.isSafeInteger(id) && id > 0)
-        ),
-      ];
-
-      const symbolNames: Record<string, string> = {};
-      let symbolMeta: any[] = [];
-      if (symbolIds.length > 0) {
-        try {
-          const symbolsRes = await session.send(PT.SYMBOLS_LIST_REQ, { ctidTraderAccountId: accountId });
-          symbolMeta = symbolMeta.concat(symbolsRes.symbol || []);
-        } catch {
-          // Non-fatal: fall back to symbolId keys already present.
-        }
-        for (const sym of symbolMeta) {
-          const id = Number(sym.symbolId);
-          if (symbolIds.includes(id)) {
-            symbolNames[String(id)] = String(sym.symbolName || sym.displayName || '');
-          }
-        }
-
-        // Scale prices by broker digits (spot payloads carry price × 10^digits).
-        const digitsById: Record<string, number> = {};
-        for (const sym of symbolMeta) {
-          const digits = Number(sym.digits);
-          if (Number.isFinite(digits) && digits > 0) digitsById[String(sym.symbolId)] = digits;
-        }
-        const midBySymbol: Record<string, number> = {};
-        try {
-          await session.send(PT.SUBSCRIBE_SPOTS_REQ, { ctidTraderAccountId: accountId, symbolId: symbolIds });
-          await new Promise<void>((resolve) => {
-            const remove = session.onEvent((payloadType: number, payload: Record<string, any>) => {
-              if (payloadType !== 2131) return;
-              const id = String(payload.symbolId);
-              const digits = digitsById[id] || (/(jpy|nzd|huf)$/i.test(String(symbolNames[id] || '')) ? 3 : 5);
-              const scale = Math.pow(10, digits);
-              const bid = Number(payload.bid);
-              const ask = Number(payload.ask);
-              if (Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0) {
-                midBySymbol[id] = (bid + ask) / (2 * scale);
-              }
-            });
-            setTimeout(() => {
-              remove();
-              resolve();
-            }, 1400);
-          });
-        } catch {
-          // Non-fatal: keep broker-provided currentPrice values.
-        }
-        for (const pos of positions) {
-          const liveMid = midBySymbol[String(pos.symbolId)];
-          if (liveMid && liveMid > 0) {
-            pos.currentPrice = liveMid;
-          }
-          if ((!pos.profit || Math.abs(pos.profit) < 1e-9) && pos.currentPrice > 0 && pos.openPrice > 0) {
-            const dir = pos.tradeSide === 'buy' ? 1 : -1;
-            const units = pos.volumeLots * 100000;
-            pos.profit = (pos.currentPrice - pos.openPrice) * dir * units;
-            pos.profitEstimated = true;
-            const name = String(symbolNames[String(pos.symbolId)] || pos.symbol || '');
-            if (name.length >= 6) pos.profitCurrency = name.slice(3, 6);
-          }
-        }
-      }
+      const orders = rawOrders.map((ord: any) => {
+        const symbolId = Number(ord.symbolId);
+        const name = symbolNames[String(symbolId)] || ord.symbolName || ord.symbol || String(symbolId || '');
+        return {
+          orderId: Number(ord.orderId),
+          symbol: name,
+          symbolId,
+          volumeLots: Number(ord.volume ?? 0) / 10000000,
+          tradeSide: ord.tradeSide === 1 ? 'buy' : 'sell',
+          orderType: ord.orderType === 1 ? 'market' : ord.orderType === 2 ? 'limit' : ord.orderType === 3 ? 'stop' : 'stop_limit',
+          limitPrice: ord.limitPrice ? Number(ord.limitPrice) : null,
+          stopPrice: ord.stopPrice ? Number(ord.stopPrice) : null,
+          stopLoss: ord.stopLoss ? Number(ord.stopLoss) : null,
+          takeProfit: ord.takeProfit ? Number(ord.takeProfit) : null,
+        };
+      });
 
       session.close();
       await auditLog(200);
@@ -621,6 +697,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         ...((portfolioCtx && contextWarnings(portfolioCtx).length > 0)
           ? { warnings: contextWarnings(portfolioCtx) }
           : {}),
+        symbolNames,
         positions,
         orders,
         ...(Object.keys(symbolNames).length > 0 ? { symbolNames } : {}),
@@ -675,8 +752,29 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         try {
           const deps = { supabaseUrl, serviceKey };
           portfolioCtx = await resolvePortfolioContext(deps, authenticatedUserId, accountId!);
+          if (!portfolioCtx.portfolioId) {
+            session.close();
+            await auditLog(400);
+            res.status(400).json({
+              ok: false,
+              error: 'account_not_linked',
+              message: 'This cTrader account is not linked to any portfolio. Link it to a portfolio before trading so discipline rules can be enforced.',
+            });
+            return;
+          }
+          if (portfolioCtx.portfolioIds.length > 1) {
+            session.close();
+            await auditLog(400);
+            res.status(400).json({
+              ok: false,
+              error: 'multiple_portfolios_linked',
+              message: 'This cTrader account is linked to multiple portfolios. A broker account must only belong to one portfolio.',
+              portfolioIds: portfolioCtx.portfolioIds,
+            });
+            return;
+          }
           const locks = portfolioCtx.locks;
-          if (portfolioCtx.portfolioId && locks) {
+          if (locks) {
             const volumeLots = toLots(body.volume ?? body.volumeLots ?? 0.01);
             let fillsToday = 0;
             if (isRuleActive(locks.maxTrades)) {
@@ -830,6 +928,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           status: 'completed',
           result: responseBody,
         });
+      }
+      if (authenticatedUserId && accountId && supabaseUrl && serviceKey) {
+        void fetch(`${supabaseUrl}/rest/v1/user_ctrader_tokens?user_id=eq.${encodeURIComponent(authenticatedUserId)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', apikey: serviceKey, Authorization: `Bearer ${serviceKey}` },
+          body: JSON.stringify({ default_account_id: accountId, is_demo: isDemo, updated_at: new Date().toISOString() }),
+        }).catch(() => {});
       }
       await auditLog(200);
       res.status(200).json(responseBody);

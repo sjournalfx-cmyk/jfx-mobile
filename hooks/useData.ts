@@ -4,11 +4,11 @@ import { Trade, Note, DailyBias, UserProfile, EASession, CashTransaction } from 
 import { dataService, mapTradeFromDB, mapCashTransactionFromDB, readTradePortfolioOverlay } from '../services/dataService';
 import { supabase } from '../lib/supabase';
 import { useToast } from '../components/ui/Toast';
-import { getSASTDateTime } from '../lib/timeUtils';
 
 import { useLocalStorage } from './useLocalStorage';
 import { repairCtraderTradeDirections } from '../lib/tradeDirectionRepair';
 import { hydrateUserKeysFromNative } from '../lib/persistentStore';
+import { hasShownJournalReminderToday, markJournalReminderShown } from '../lib/journalReminder';
 import { readTradesCache, writeTradesCache, clearTradesCache } from '../lib/tradesCache';
 import { isNative } from '../lib/capacitor';
 
@@ -176,13 +176,23 @@ export const useData = (userId: string | null, userProfile: UserProfile | null) 
 
         if (diffDays > 3) {
           setTimeout(() => {
-            if (!isCurrentLoad()) return;
-            addToast({
-              type: 'info',
-              title: 'Time to Journal?',
-              message: `It's been ${diffDays} days since your last logged trade. Consistency is key!`,
-              duration: 6000
-            });
+            void (async () => {
+              if (!isCurrentLoad()) return;
+              const now = Date.now();
+              const alreadyShown = await hasShownJournalReminderToday(
+                currentUserId,
+                now,
+                currentUserProfile?.timezone,
+              );
+              if (!isCurrentLoad() || alreadyShown) return;
+              markJournalReminderShown(currentUserId, now, currentUserProfile?.timezone);
+              addToast({
+                type: 'info',
+                title: 'Time to Journal?',
+                message: `It's been ${diffDays} days since your last logged trade. Consistency is key!`,
+                duration: 6000
+              });
+            })();
           }, 2000);
         }
       }

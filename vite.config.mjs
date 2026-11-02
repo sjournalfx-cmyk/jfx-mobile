@@ -627,7 +627,7 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
             accountId: Number(readCtraderEnv('CTRADER_SERVICE_ACCOUNT_ID') || 0),
             isDemo: readCtraderEnv('CTRADER_SERVICE_IS_DEMO') || 'true',
             clientId: readCtraderEnv('VITE_CTRADER_CLIENT_ID') || process.env.CTRADER_CLIENT_ID || '',
-            clientSecret: readCtraderEnv('VITE_CTRADER_CLIENT_SECRET') || process.env.CTRADER_CLIENT_SECRET || '',
+            clientSecret: readCtraderEnv('CTRADER_CLIENT_SECRET') || process.env.CTRADER_CLIENT_SECRET || readCtraderEnv('VITE_CTRADER_CLIENT_SECRET') || '',
             // cTrader rotates refresh tokens on every mint — persist the
             // latest one so subsequent runs (and the Vercel cron) keep working.
             loadRotatedToken: async () => {
@@ -800,7 +800,7 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
         }
 
         const cid = readCtraderEnv('VITE_CTRADER_CLIENT_ID');
-        const csec = readCtraderEnv('VITE_CTRADER_CLIENT_SECRET');
+        const csec = readCtraderEnv('CTRADER_CLIENT_SECRET') || readCtraderEnv('VITE_CTRADER_CLIENT_SECRET') || process.env.CTRADER_CLIENT_SECRET || '';
 
         if (!cid || !csec) {
           res.statusCode = 500;
@@ -942,7 +942,7 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
         }
 
         const cid = readCtraderEnv('VITE_CTRADER_CLIENT_ID');
-        const csec = readCtraderEnv('VITE_CTRADER_CLIENT_SECRET');
+        const csec = readCtraderEnv('CTRADER_CLIENT_SECRET') || readCtraderEnv('VITE_CTRADER_CLIENT_SECRET') || process.env.CTRADER_CLIENT_SECRET || '';
         if (!cid || !csec) {
           res.statusCode = 500;
           res.end(JSON.stringify({ error: 'cTrader credentials not configured' }));
@@ -1002,7 +1002,7 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
             console.log(`[cTrader][${host}] WS connected`);
             try {
               const cid = readCtraderEnv('VITE_CTRADER_CLIENT_ID');
-              const csec = readCtraderEnv('VITE_CTRADER_CLIENT_SECRET');
+              const csec = readCtraderEnv('CTRADER_CLIENT_SECRET') || readCtraderEnv('VITE_CTRADER_CLIENT_SECRET') || process.env.CTRADER_CLIENT_SECRET || '';
               // 1. Authenticate the application
               const appAuthRes = await send(2100, { clientId: cid, clientSecret: csec });
               console.log(`[cTrader][${host}] App auth response:`, JSON.stringify(appAuthRes));
@@ -1124,7 +1124,7 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
         const isReadAction = action === 'get_positions' || action === 'positions' || action === 'get_accounts' || action === 'accounts' || action === 'get_portfolios' || action === 'portfolios' || req.method === 'GET';
 
         const clientId = readCtraderEnv('VITE_CTRADER_CLIENT_ID');
-        const clientSecret = readCtraderEnv('VITE_CTRADER_CLIENT_SECRET');
+        const clientSecret = readCtraderEnv('CTRADER_CLIENT_SECRET') || process.env.CTRADER_CLIENT_SECRET || readCtraderEnv('VITE_CTRADER_CLIENT_SECRET') || '';
         const supabaseUrl = readCtraderEnv('SUPABASE_URL') || process.env.VITE_SUPABASE_URL || '';
         const serviceKey = readCtraderEnv('SUPABASE_SERVICE_ROLE_KEY') || '';
 
@@ -1391,7 +1391,7 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
         });
         let q = {};
         try { const u = new URL(req.url || '', 'http://127.0.0.1'); for (const [k, v] of u.searchParams) q[k] = v; } catch {}
-        const cid = readCtraderEnv('VITE_CTRADER_CLIENT_ID'); const csec = readCtraderEnv('VITE_CTRADER_CLIENT_SECRET');
+        const cid = readCtraderEnv('VITE_CTRADER_CLIENT_ID'); const csec = readCtraderEnv('CTRADER_CLIENT_SECRET') || process.env.CTRADER_CLIENT_SECRET || readCtraderEnv('VITE_CTRADER_CLIENT_SECRET') || '';
         const sUrl = readCtraderEnv('SUPABASE_URL') || process.env.VITE_SUPABASE_URL || ''; const sKey = readCtraderEnv('SUPABASE_SERVICE_ROLE_KEY') || '';
         if (!cid || !csec) { res.statusCode = 503; res.end(JSON.stringify({ error: 'cTrader credentials not configured on server' })); return; }
         const hk = (req.headers['authorization'] || req.headers['x-api-key'] || req.headers['x-access-token'] || '');
@@ -1482,7 +1482,7 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
             if (!refreshToken) { res.statusCode = 401; res.end(JSON.stringify({ error: 'Missing cTrader session' })); return; }
 
             const cid = readCtraderEnv('VITE_CTRADER_CLIENT_ID');
-            const csec = readCtraderEnv('VITE_CTRADER_CLIENT_SECRET');
+            const csec = readCtraderEnv('CTRADER_CLIENT_SECRET') || readCtraderEnv('VITE_CTRADER_CLIENT_SECRET') || process.env.CTRADER_CLIENT_SECRET || '';
 
             const tokenUrl = new URL('https://openapi.ctrader.com/apps/token');
             tokenUrl.searchParams.set('grant_type', 'refresh_token');
@@ -1541,6 +1541,7 @@ export default defineConfig(({ mode }) => {
       globals: true,
       environment: 'jsdom',
       setupFiles: './test/setup.ts',
+      exclude: ['**/.ref-web/**', '**/.ref-audit/**', '**/.ref-web2/**', '**/node_modules/**', '**/.git/**'],
     },
     build: {
       rollupOptions: {
@@ -1551,9 +1552,9 @@ export default defineConfig(({ mode }) => {
             'vendor-tiptap': [
               '@tiptap/react',
               '@tiptap/starter-kit',
+              '@tiptap/extension-bubble-menu',
               '@tiptap/extension-image',
               '@tiptap/extension-link',
-              '@tiptap/extension-table',
               '@tiptap/extension-color',
               '@tiptap/extension-text-style',
               '@tiptap/extension-underline',

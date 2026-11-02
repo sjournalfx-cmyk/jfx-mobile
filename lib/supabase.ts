@@ -12,6 +12,7 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
     detectSessionInUrl: false,
     persistSession: true,
     autoRefreshToken: true,
+    flowType: 'pkce',
   },
 });
 

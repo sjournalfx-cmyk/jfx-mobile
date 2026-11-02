@@ -45,6 +45,13 @@ interface SidebarProps {
   offlineQueueCount?: number;
   isDemoMode?: boolean;
   onToggleDemoMode?: () => void;
+  /**
+   * Source of the active portfolio. Broker/bridge connections belong to a
+   * cTrader or Desktop Bridge portfolio, so Connect cTrader is disabled on
+   * Manual portfolios. Omitted (undefined) leaves the item enabled so the
+   * sidebar still works in any context that has no portfolio store wired.
+   */
+  activePortfolioSource?: 'manual' | 'ctrader' | 'bridge';
 }
 
 const Sidebar: React.FC<SidebarProps> = ({
@@ -92,7 +99,7 @@ const Sidebar: React.FC<SidebarProps> = ({
 
   const menuItems = [
     { id: 'dashboard', icon: <IconLayoutDashboard size={18} />, label: 'Dashboard', description: 'Overview of your trading performance' },
-    { id: 'ea-setup', icon: <IconLink size={18} />, label: 'Connect & Import', restricted: true, description: 'Connect accounts or import trades' },
+    { id: 'ea-setup', icon: <IconLink size={18} />, label: 'Connect cTrader', restricted: true, description: 'Connect cTrader or import trades' },
     { id: 'log-trade', icon: <IconPlus size={18} />, label: 'Log Trade', description: 'Record a new trade entry' },
     { 
       id: 'history', 

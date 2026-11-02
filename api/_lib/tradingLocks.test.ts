@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { matchPortfoliosForAccount } from './tradingLocks';
+import {
+  evaluateLocks,
+  isRuleActive,
+  matchPortfoliosForAccount,
+  normalizeLockDoc,
+  pendingChangeElapsed,
+} from './tradingLocks';
+
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
 
 const acct = (id: string | number) => [{ provider: 'ctrader', externalAccountId: String(id) }];
 
@@ -40,5 +49,77 @@ describe('matchPortfoliosForAccount', () => {
     expect(matchPortfoliosForAccount(rows, 5)).toEqual([
       { id: 'p1', name: null, isDefault: true, isArchived: true, createdAt: null },
     ]);
+  });
+});
+
+describe('server pendingChange semantics', () => {
+  const now = new Date('2026-01-15T12:00:00.000Z').getTime();
+
+  it('an elapsed pending loosen binds after normalization', () => {
+    const doc = {
+      maxTrades: {
+        enabled: true,
+        maxPerDay: 2,
+        pendingChange: { value: { maxPerDay: 5 }, requestedAt: new Date(now - DAY - HOUR).toISOString() },
+      },
+    };
+    const norm = normalizeLockDoc(doc as any, now);
+    expect(norm.maxTrades).toMatchObject({ enabled: true, maxPerDay: 5, pendingChange: null });
+  });
+
+  it('a pending loosen that has NOT elapsed keeps enforcing the old limit', () => {
+    const doc = {
+      maxTrades: {
+        enabled: true,
+        maxPerDay: 2,
+        pendingChange: { value: { maxPerDay: 5 }, requestedAt: new Date(now - HOUR).toISOString() },
+      },
+    };
+    const norm = normalizeLockDoc(doc as any, now);
+    expect(norm.maxTrades).toMatchObject({ enabled: true, maxPerDay: 2 }); // old limit still binds
+    expect(norm.maxTrades?.pendingChange).not.toBeNull();
+    expect(evaluateLocks(doc as any, { symbolId: null, volumeLots: 1, fillsToday: 2 }, now).allowed).toBe(false);
+  });
+
+  it('an expired cooling countdown normalizes to disabled', () => {
+    const doc = {
+      maxTrades: { enabled: true, maxPerDay: 2, unlockRequestedAt: new Date(now - DAY).toISOString() },
+    };
+    const norm = normalizeLockDoc(doc as any, now);
+    expect(norm.maxTrades).toMatchObject({ enabled: false, unlockRequestedAt: null });
+    expect(evaluateLocks(doc as any, { symbolId: null, volumeLots: 1, fillsToday: 99 }, now).allowed).toBe(true);
+  });
+
+  it('a cooling rule keeps enforcing until the countdown elapses', () => {
+    const doc = {
+      maxTrades: { enabled: true, maxPerDay: 2, unlockRequestedAt: new Date(now - DAY - HOUR).toISOString() },
+    };
+    const norm = normalizeLockDoc(doc as any, now);
+    expect(isRuleActive(norm.maxTrades as any, now)).toBe(false);
+  });
+
+  it('a queued whitelist change never empties an active rule', () => {
+    const doc = {
+      pairWhitelist: {
+        enabled: true,
+        symbolIds: [1, 2],
+        pendingChange: { value: { symbolIds: [] }, requestedAt: new Date(now - DAY - HOUR).toISOString() },
+      },
+    };
+    const norm = normalizeLockDoc(doc as any, now);
+    expect(norm.pairWhitelist?.symbolIds).toEqual([1, 2]);
+  });
+
+  it('pendingChangeElapsed ignores malformed and future timestamps', () => {
+    expect(pendingChangeElapsed(null as any, now)).toBe(false);
+    expect(pendingChangeElapsed({ requestedAt: 'garbage' }, now)).toBe(false);
+    expect(pendingChangeElapsed({ requestedAt: new Date(now + HOUR).toISOString() }, now)).toBe(false);
+    expect(pendingChangeElapsed({ requestedAt: new Date(now - DAY - HOUR).toISOString() }, now)).toBe(true);
+  });
+
+  it('evaluateLocks blocks with count_unavailable semantics skipped for numeric counts', () => {
+    const locks = { maxTrades: { enabled: true, maxPerDay: 2 } };
+    expect(evaluateLocks(locks as any, { symbolId: null, volumeLots: 1, fillsToday: 1 }, now).allowed).toBe(true);
+    expect(evaluateLocks(locks as any, { symbolId: null, volumeLots: 1, fillsToday: 2 }, now).allowed).toBe(false);
   });
 });

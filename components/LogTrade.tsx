@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Calendar, Clock, Target, Hash, Image as ImageIcon, Save, ChevronRight, ChevronLeft, TrendingUp, TrendingDown, Layout, Type, CheckCircle2, XCircle, MinusCircle, Upload, ArrowRight, Brain, AlertTriangle, ShieldCheck, Check, ChevronDown, X, Star, Eye, Trash2, Square, Lock } from 'lucide-react';
-import { Trade, AssetType, UserProfile } from '../types';
+import { Calendar, Clock, Target, Hash, Image as ImageIcon, Save, ChevronRight, ChevronLeft, TrendingUp, TrendingDown, Layout, Type, CheckCircle2, XCircle, MinusCircle, Upload, FileText, ArrowRight, Brain, AlertTriangle, ShieldCheck, Check, ChevronDown, X, Star, Eye, Trash2, Square, Lock } from 'lucide-react';
+import { Trade, AssetType, UserProfile, Portfolio } from '../types';
 import { useLocalStorage } from '../hooks/useLocalStorage';
 import { getSASTDateTime } from '../lib/timeUtils';
 import RichTextEditor from './RichTextEditor';
@@ -21,6 +21,8 @@ import { cn } from '../lib/utils';
 import { normalizeTrade } from '../lib/trade-normalization';
 import { useChecklistTemplates } from '../lib/useChecklistTemplates';
 import { computeAdherence, derivePlanAdherence, gradeFor } from '../lib/disciplineChecklist';
+import { useBrokerConnection } from '../hooks/useBrokerConnection';
+import { NoConnectionState } from './log-trade/NoConnectionState';
 
 interface LogTradeProps {
     isDarkMode: boolean;
@@ -33,6 +35,19 @@ interface LogTradeProps {
     trades: Trade[];
     isReadOnly?: boolean;
     portfolioName?: string;
+    /** Free-tier monthly usage badge (hidden when the limit is unlimited). */
+    tradesUsedThisMonth?: number;
+    maxTradesThisMonth?: number;
+    /** Explicit broker/prop connection state. Inferred from the profile and portfolios when omitted. */
+    brokerConnected?: boolean;
+    /** Opens the existing Connect cTrader flow from the no-connection state. */
+    onConnectBroker?: () => void;
+    /** Portfolios used to infer a linked Deriv, cTrader or bridge account. */
+    portfolios?: Portfolio[];
+    /** Linked/selected cTrader account used to infer an active connection. */
+    ctraderAccountId?: string | null;
+    /** Open the manual form directly, skipping the no-connection gate. */
+    forceManualForm?: boolean;
 }
 
 const STEPS = [
@@ -88,7 +103,7 @@ const StepIndicator = ({ current, total, isDarkMode, onSelect }: { current: numb
     </div>
 );
 
-const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, initialTrade, onCancel, currencySymbol, userProfile, trades, isReadOnly = false, portfolioName }) => {
+const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, initialTrade, onCancel, currencySymbol, userProfile, trades, isReadOnly = false, portfolioName, tradesUsedThisMonth, maxTradesThisMonth, brokerConnected, onConnectBroker, portfolios, ctraderAccountId, forceManualForm = false }) => {
     const [step, setStep] = useState(1);
     const [isSaving, setIsSaving] = useState(false);
     const { addToast } = useToast();
@@ -145,6 +160,12 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
 
     // Discipline engine: active checklist template (single template, P1).
     const { activeTemplate: checklistTemplate } = useChecklistTemplates();
+
+    // Log Trade is the place-trade surface: without a broker, prop firm or
+    // desktop bridge there is nothing to execute against. Manual journaling
+    // through Quick Log and the Journal stays available.
+    const detectedBrokerConnection = useBrokerConnection({ userProfile, portfolios, ctraderAccountId });
+    const hasBrokerConnection = brokerConnected ?? Boolean(detectedBrokerConnection);
     // Soft-warning bypass: set when the user confirms "Save anyway" on a
     // sub-100% checklist; reset whenever the checklist changes.
     const [disciplineConfirmed, setDisciplineConfirmed] = useState(false);
@@ -287,6 +308,11 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
         Boolean(screenshots.before || screenshots.after)
     );
     const requestCancel = () => {
+        const resetManual = () => {
+            if (!hasBrokerConnection && (!trades || trades.length === 0)) {
+                setShowManualForm(false);
+            }
+        };
         if (isFormDirty && onCancel) {
             setConfirmModal({
                 isOpen: true,
@@ -295,10 +321,15 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
                 showCancel: true,
                 confirmText: 'Discard',
                 cancelText: 'Keep editing',
-                onConfirm: () => { setConfirmModal(p => ({ ...p, isOpen: false })); onCancel(); },
+                onConfirm: () => {
+                    setConfirmModal(p => ({ ...p, isOpen: false }));
+                    resetManual();
+                    onCancel();
+                },
             });
             return;
         }
+        resetManual();
         onCancel?.();
     };
 
@@ -442,6 +473,19 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
     }
   };
 
+    // Editing an existing trade and read-only demo mode keep the form, so a
+    // missing live connection can never trap an edit or blank the demo.
+    const [showManualForm, setShowManualForm] = useState(() => Boolean(forceManualForm) || Boolean(trades && trades.length > 0));
+
+    if (!initialTrade && !isReadOnly && !hasBrokerConnection && !showManualForm) {
+        return (
+            <NoConnectionState
+                onConnect={onConnectBroker}
+                onManualLog={() => setShowManualForm(true)}
+            />
+        );
+    }
+
     const isLong = formData.direction === 'Long';
     const themeColor = isLong ? 'text-teal-500' : 'text-rose-500';
     const ratingTheme = formData.rating === 5 ? { border: 'border-amber-500', shadow: 'shadow-amber-500/20', glow: 'from-amber-500/20' } : { border: isDarkMode ? 'border-[#27272a]' : 'border-slate-200', shadow: isDarkMode ? 'shadow-black/50' : 'shadow-slate-200', glow: 'from-transparent' };
@@ -465,8 +509,22 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
                 </div>
                 <div className="hidden md:block md:w-[220px] shrink-0" aria-hidden />
                 <div className="flex-1 min-w-0 text-center px-2 overflow-visible">
-                    <h1 className="text-[11px] sm:text-[13px] font-bold tracking-tight leading-none text-white">{initialTrade?.id ? 'Edit Trade' : 'Log New Trade'}</h1>
-                    <p className="text-[9px] text-zinc-400 font-medium font-mono leading-none mt-0.5">{initialTrade?.id ? `#${initialTrade.id.slice(0, 6)}` : `Entry #${Date.now().toString().slice(-4)}`}</p>
+                    <h1 className="text-[11px] sm:text-[13px] font-bold tracking-tight leading-none text-white">{initialTrade?.id ? 'Edit Trade' : 'Log Trade'}</h1>
+                    <div className="flex items-center justify-center gap-1.5 mt-0.5">
+                        <p className="text-[9px] text-zinc-400 font-medium font-mono leading-none">{initialTrade?.id ? `#${initialTrade.id.slice(0, 6)}` : `Entry #${Date.now().toString().slice(-4)}`}</p>
+                        {!hasBrokerConnection && onConnectBroker && (
+                            <>
+                                <span className="text-zinc-600 text-[9px] leading-none">·</span>
+                                <button
+                                    type="button"
+                                    onClick={() => setShowManualForm(false)}
+                                    className="text-[9px] font-semibold text-[#FF4F01] hover:underline leading-none"
+                                >
+                                    Connect broker
+                                </button>
+                            </>
+                        )}
+                    </div>
                 </div>
                 <div className="shrink-0 flex items-center gap-1 sm:gap-2">
                     {initialTrade && onCancel && <Button variant="destructive" size="sm" onClick={requestCancel} leftIcon={<X size={14} />} className="hidden md:inline-flex">Cancel</Button>}

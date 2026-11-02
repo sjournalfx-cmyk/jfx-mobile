@@ -1,6 +1,6 @@
 import React from 'react';
 import {
-  X, LogOut, Settings, MessageCircle, ChevronRight, Plus
+  X, LogOut, Settings, Send, ChevronRight, Plus
 } from 'lucide-react';
 import { UserProfile, EASession, Portfolio } from '../../types';
 import { haptic } from '../../lib/haptics';
@@ -13,7 +13,7 @@ interface MobileDrawerProps {
   isDemoMode?: boolean;
   onToggleDemoMode?: () => void;
   eaSession?: EASession | null;
-  isBridgeOnline?: boolean;
+  isBridgeOnline?: boolean; // kept for callers; no longer shown in the drawer
   onNavigate: (view: string) => void;
   onLogout?: () => void;
   portfolioName?: string;
@@ -28,6 +28,8 @@ interface MobileDrawerProps {
   onRemovePortfolio?: (id: string) => Promise<void>;
   onOpenPortfolios?: () => void;
   onNewPortfolio?: () => void;
+  /** Retained for API compatibility; the "Bridge & broker settings" entry has been removed. */
+  activeSource?: Portfolio['source'];
 }
 
 export const MobileDrawer: React.FC<MobileDrawerProps> = ({
@@ -37,8 +39,6 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
   userEmail,
   isDemoMode,
   onToggleDemoMode,
-  eaSession,
-  isBridgeOnline,
   onNavigate,
   onLogout,
   portfolioName = 'Default Portfolio',
@@ -53,6 +53,7 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
   onRemovePortfolio,
   onOpenPortfolios,
   onNewPortfolio,
+  activeSource,
 }) => {
   if (!isOpen) return null;
 
@@ -60,6 +61,8 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
     { id: 'default', name: portfolioName, description: 'Main Trading Journal', purpose: 'Journal', source: 'manual', isDefault: true, createdAt: '2020-01-01T00:00:00.000Z' },
   ];
   const effectiveActiveId = activePortfolioId || drawerPortfolios.find(p => p.name === portfolioName)?.id || drawerPortfolios[0]?.id || null;
+  // retained for the portfolio name display below
+  void activeSource;
 
   return (
     <div className="fixed inset-0 z-[200] flex">
@@ -133,27 +136,6 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
             </button>
           </div>
 
-          {/* Connections (global broker/bridge settings; per-portfolio terminal lives on the portfolio card) */}
-          <div>
-            <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 mb-0.5">Connections</p>
-            <button
-              onClick={() => {
-                try { haptic.selection(); } catch {}
-                onNavigate('ea-setup');
-                onClose();
-              }}
-              className="w-full p-3 rounded-xl bg-[#0a0a0a] border-0 flex items-center justify-between text-left hover:bg-[#0a0a0a]"
-            >
-              <div className="text-left">
-                <p className="text-xs font-bold text-white text-left">Bridge & broker settings</p>
-                <p className="text-[10px] text-zinc-400 text-left">
-                  {isBridgeOnline ? 'Bridge Online · Syncing' : 'Logins & pairing · for a portfolio, tap its card instead'}
-                </p>
-              </div>
-              <ChevronRight size={14} className="text-zinc-500 shrink-0" />
-            </button>
-          </div>
-
           {/* Strategy Rules & Checklists (Discipline Engine) */}
           <div>
             <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 mb-0.5">Discipline</p>
@@ -168,7 +150,7 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
               <div className="text-left">
                 <p className="text-xs font-bold text-white text-left">Strategy Rules & Checklists</p>
                 <p className="text-[10px] text-zinc-400 text-left">
-                  Pre-entry / In-trade / Review
+                  Before entry / In-trade / After trade review
                 </p>
               </div>
               <ChevronRight size={14} className="text-zinc-500 shrink-0" />
@@ -208,9 +190,9 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
               className="w-full flex items-center gap-3 px-4 py-3.5 text-left active:bg-white/[0.04] transition-colors"
             >
               <span className="w-9 h-9 rounded-xl bg-white/[0.07] border border-white/[0.08] flex items-center justify-center shrink-0">
-                <MessageCircle size={17} className="text-white" />
+                <Send size={17} className="text-white" />
               </span>
-              <span className="flex-1 text-[15px] font-semibold text-white">Live support</span>
+              <span className="flex-1 text-[15px] font-semibold text-white">Join Telegram</span>
               <ChevronRight size={18} className="text-zinc-500 shrink-0" />
             </button>
           </div>

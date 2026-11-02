@@ -1708,26 +1708,26 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-[400] flex flex-col bg-black select-none"
+      className="fixed inset-0 z-[400] flex flex-col bg-black select-none safe-area-inset-top"
       onKeyDown={handleKeyDown}
       tabIndex={-1}
       onMouseUp={handleMouseUp}
     >
       {/* ── Top Header (hidden in landscape fullscreen mode) ── */}
       {!isFullscreenCanvas && (
-        <div className="flex items-center justify-between px-3 py-2 border-b border-zinc-800 bg-black/90 shrink-0 gap-2 overflow-visible relative z-30">
+        <div className="flex items-center justify-between h-12 sm:h-16 px-2.5 sm:px-6 border-b border-[#1f1f1f] bg-[#0a0a0a]/95 backdrop-blur-sm shrink-0 gap-2 overflow-visible relative z-30">
           {/* Left: Close button + Pair + Direction */}
           <div className="flex items-center gap-2 shrink-0 min-w-0">
             <button
               onClick={onClose}
-              className="flex items-center justify-center w-11 h-11 min-w-[44px] min-h-[44px] rounded-full hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200 transition-all active:scale-95 shrink-0"
+              className="flex items-center justify-center w-11 h-11 min-w-[44px] min-h-[44px] rounded-full hover:bg-white/10 text-zinc-400 hover:text-white transition-all active:scale-95 shrink-0"
               aria-label="Close replay"
             >
               <X size={18} />
             </button>
             <div className="flex items-center gap-1.5 min-w-0">
               <FlaskConical size={18} className="text-indigo-400 shrink-0" />
-              <span className="text-[11px] font-black uppercase tracking-widest text-zinc-200 leading-none truncate">
+              <span className="text-[14px] sm:text-[15px] font-black tracking-tight text-white leading-none truncate whitespace-nowrap">
                 {trade.pair}
               </span>
               <span className={`px-1.5 py-0.5 rounded text-[8px] font-black uppercase tracking-widest shrink-0 ${
@@ -1753,14 +1753,14 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
                 }}
                 aria-haspopup="menu"
                 aria-expanded={isTFMenuOpen}
-                className="flex items-center gap-1 px-3 min-h-[44px] rounded-lg text-[11px] font-black uppercase tracking-widest bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-800 transition-all"
+                className="flex items-center gap-1 px-1.5 py-1 rounded-lg text-[10px] sm:text-xs font-bold transition-all text-zinc-300 hover:text-white hover:bg-white/5 active:scale-95"
                 title="Switch timeframe"
               >
                 <span>{timeframe}</span>
                 {isFetchingTimeframe ? (
                   <Loader2 size={12} className="animate-spin text-indigo-400 ml-0.5" />
                 ) : (
-                  <ChevronDown size={12} className="text-zinc-400" />
+                  <ChevronDown size={11} className="text-zinc-400" />
                 )}
               </button>
 
@@ -1771,7 +1771,7 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
                     role="menu"
                     aria-label="Switch timeframe"
                     style={tfMenuPos ? { top: tfMenuPos.top, right: tfMenuPos.right } : undefined}
-                    className="fixed z-[500] rounded-xl border bg-zinc-950/95 backdrop-blur-xl border-white/10 shadow-2xl overflow-hidden min-w-[148px] animate-sheet-fade origin-top"
+                    className="fixed z-[500] rounded-2xl border shadow-2xl p-1.5 overflow-visible min-w-[64px] backdrop-blur-xl animate-sheet-fade origin-top bg-black/85 border-white/10"
                   >
                     {TIMEFRAMES.map((tf) => (
                       <button
@@ -1784,13 +1784,14 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
                             onTimeframeChange?.(tf);
                           }
                         }}
-                        className={`flex w-full items-center justify-between text-left px-4 min-h-[44px] text-[11px] font-black uppercase tracking-widest transition-colors ${
+                        className={`flex w-full items-center justify-center gap-1 px-1 py-2 rounded-xl text-[11px] font-bold transition-colors ${
                           tf === timeframe
-                            ? 'bg-zinc-800 text-white'
-                            : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+                            ? 'bg-[#FF4F01] text-white'
+                            : 'text-zinc-400 hover:bg-white/5 hover:text-white'
                         }`}
                       >
                         {tf}
+                        {tf === timeframe && <Check size={12} className="text-white shrink-0" />}
                       </button>
                     ))}
                   </div>
@@ -1804,10 +1805,10 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
               onClick={() => {
                 setIsAutoFollow(v => !v);
               }}
-              className={`flex items-center justify-center min-w-[44px] min-h-[44px] p-1.5 rounded-lg border transition-all shrink-0 ${
+              className={`p-1.5 rounded-lg transition-all shrink-0 active:scale-95 ${
                 isAutoFollow
-                  ? 'bg-[#FF4F01]/15 text-[#FF4F01] border-[#FF4F01]/40'
-                  : 'bg-zinc-900 text-zinc-500 hover:text-zinc-300 border-zinc-800'
+                  ? 'bg-white/15 text-white'
+                  : 'text-zinc-400 hover:text-white hover:bg-white/10'
               }`}
               title={isAutoFollow ? 'Auto-follow ON: Chart follows replay (tap to lock)' : 'Auto-follow OFF: View locked (tap to follow)'}
               aria-label="Auto-follow replay cursor"

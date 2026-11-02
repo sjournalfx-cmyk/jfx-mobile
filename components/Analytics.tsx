@@ -284,7 +284,7 @@ interface AnalyticsProps {
   hideTopChrome?: boolean;
 }
 
-const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [], userProfile, eaSession, lastKnownBridgeBalance, isBridgeOnline = false, cashTransactions = [], dailyPsychologyInsights = null, onRefreshPsychologyInsights, isRefreshingPsychologyInsights = false, psychologyAnalyzeLimitReached = false, isDemoMode = false, activeTabOverride, hideTopChrome = false }) => {
+const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [], userProfile, eaSession, lastKnownBridgeBalance, isBridgeOnline = false, cashTransactions = [], dailyPsychologyInsights = null, onRefreshPsychologyInsights, isRefreshingPsychologyInsights = false, psychologyAnalyzeLimitReached = false, isDemoMode = false, activeTabOverride, hideTopChrome = false, onViewChange }) => {
     const trades = useMemo(() => {
         return sortTradesChronologically(rawTrades);
     }, [rawTrades]);
@@ -801,6 +801,8 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                     currencySymbol={currencySymbol}
                     userProfile={userProfile}
                     onInfoClick={(id) => handleOpenHelp(id)}
+                    onUpgrade={() => onViewChange('settings')}
+                    onCta={() => onViewChange('history')}
                 />
             )}
 

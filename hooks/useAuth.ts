@@ -9,6 +9,39 @@ import { normalizePlan } from '../lib/constants';
 import { setDefaultTimezone, getDefaultTimezone } from '../lib/timeUtils';
 
 const AUTH_BOOT_TIMEOUT_MS = 8000;
+const PROFILE_CACHE_KEY = 'jfx_profile_cache';
+
+// Last-known onboarded profile for this device. Used to seed/bail the app
+// when the Supabase profile fetch fails or the 8s bootstrap window closes
+// (offline launch / slow network) — otherwise the onboarding gate
+// (`!userProfile?.onboarded`) would resurrect onboarding for users who
+// already finished it and make them redo setup.
+const readCachedProfile = (): UserProfile | null => {
+  try {
+    const raw = localStorage.getItem(PROFILE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && parsed.onboarded ? parsed as UserProfile : null;
+  } catch {
+    return null;
+  }
+};
+
+const cacheProfile = (profile: UserProfile): void => {
+  try {
+    localStorage.setItem(PROFILE_CACHE_KEY, JSON.stringify(profile));
+  } catch {
+    /* storage blocked — fallback simply won't be available */
+  }
+};
+
+const clearCachedProfile = (): void => {
+  try {
+    localStorage.removeItem(PROFILE_CACHE_KEY);
+  } catch {
+    /* storage blocked */
+  }
+};
 
 const withTimeout = <T,>(promise: Promise<T>, label: string, timeoutMs = AUTH_BOOT_TIMEOUT_MS): Promise<T> => {
   return new Promise<T>((resolve, reject) => {
@@ -31,7 +64,10 @@ const withTimeout = <T,>(promise: Promise<T>, label: string, timeoutMs = AUTH_BO
 
 export const useAuth = () => {
   const [userId, setUserId] = useState<string | null>(null);
-  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  // Seeded from the device profile cache synchronously: an onboarded user
+  // never sees onboarding again during a slow/failed bootstrap — the
+  // fetched profile overwrites the cache-backed value as soon as it lands.
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(() => readCachedProfile());
   const [userEmail, setUserEmail] = useState<string>('');
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [isInitialLoading, setIsInitialLoading] = useState(true);
@@ -78,11 +114,15 @@ export const useAuth = () => {
         }
 
         setUserProfile(mappedProfile);
+        cacheProfile(mappedProfile);
       }
       return mappedProfile;
     } catch (error) {
       console.error("Error loading user data:", error);
-      return null;
+      // Profile fetch failed mid-session (offline / Supabase hiccup): keep
+      // the app running on the last known onboarded profile instead of
+      // dropping state and re-entering onboarding.
+      return readCachedProfile();
     }
   };
 
@@ -121,6 +161,7 @@ export const useAuth = () => {
         setUserProfile(null);
         setUserId(null);
         setUserEmail('');
+        clearCachedProfile();
       }
     });
 
@@ -145,10 +186,15 @@ export const useAuth = () => {
     setUserProfile(null);
     setUserId(null);
     setUserEmail('');
+    clearCachedProfile();
   };
 
   const handleOnboardingComplete = async (profile: UserProfile) => {
     const normalizedProfile = { ...profile, plan: normalizePlan(profile.plan) };
+    setUserProfile(normalizedProfile);
+    // Persist locally immediately: even if the DB write below fails, a
+    // relaunch must not force the user through onboarding again.
+    cacheProfile(normalizedProfile);
     setUserProfile(normalizedProfile);
     try {
       const { timezone: _timezone, ...profileWithoutTimezone } = normalizedProfile;

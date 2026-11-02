@@ -36,9 +36,52 @@ const stripLegacySeedRules = (templates: ChecklistTemplate[]): ChecklistTemplate
     return { ...t, items: t.items.filter((i) => !LEGACY_SEED_IDS.has(i.id)) };
   });
 
+/** The auto-created empty template never overwrites real cloud templates. */
+const isBlankSeed = (t: ChecklistTemplate): boolean => t.items.length === 0 && t.name === 'My Checklist';
+
+const timestampOf = (t: ChecklistTemplate): number => Date.parse(t.updatedAt || '') || 0;
+
 /**
- * Single active checklist template (P1). Templates persist in localStorage so
- * they work offline in the APK; a future Supabase sync can adopt these keys.
+ * Merge the local cache with the cloud copy. Both sides are kept — the newer
+ * `updatedAt` wins per template — so an edit made on the phone and one made
+ * on the desktop both survive.
+ */
+const mergeTemplates = (local: ChecklistTemplate[], remote: ChecklistTemplate[]): ChecklistTemplate[] => {
+  const byId = new Map<string, ChecklistTemplate>();
+  for (const t of remote) {
+    if (t && typeof t.id === 'string') byId.set(t.id, t);
+  }
+  for (const t of local) {
+    if (!t || typeof t.id !== 'string') continue;
+    // A blank local seed must never resurrect itself next to real templates.
+    if (remote.length > 0 && isBlankSeed(t) && !byId.has(t.id)) continue;
+    const existing = byId.get(t.id);
+    if (!existing) {
+      byId.set(t.id, t);
+      continue;
+    }
+    if (timestampOf(t) > timestampOf(existing)) byId.set(t.id, t);
+  }
+  return [...byId.values()].sort((a, b) => (Date.parse(a.createdAt || '') || 0) - (Date.parse(b.createdAt || '') || 0));
+};
+
+/** The active template is whichever side was edited last. */
+const resolveActiveId = (
+  merged: ChecklistTemplate[],
+  localActiveId: string,
+  remoteActiveId: string
+): string => {
+  const local = merged.find((t) => t.id === localActiveId);
+  const remote = merged.find((t) => t.id === remoteActiveId);
+  if (!remote) return localActiveId || merged.find((t) => t.isActive)?.id || merged[0]?.id || '';
+  if (!local) return remote.id;
+  return timestampOf(remote) >= timestampOf(local) ? remote.id : local.id;
+};
+
+/**
+ * Checklist templates with an offline-first local cache plus a Supabase
+ * mirror, so agents can read and update the user's checklists through the
+ * API. Local edits always apply instantly; the cloud copy catches up.
  */
 export const useChecklistTemplates = () => {
   const [stored, setStored] = useLocalStorage<ChecklistTemplate[]>(TEMPLATES_KEY, []);
@@ -71,20 +114,80 @@ export const useChecklistTemplates = () => {
     return templates.find((t) => t.isActive) ?? templates[0];
   }, [templates, activeId]);
 
+  // Latest active id without re-creating the persist callback on every change.
+  const activeIdRef = useRef(activeId);
+  useEffect(() => {
+    activeIdRef.current = activeId;
+  }, [activeId]);
+
+  const pushToCloud = useCallback(async (next: ChecklistTemplate[], nextActiveId: string) => {
+    // Nothing meaningful to publish yet (a blank seed is not a checklist).
+    const meaningful = next.some((t) => t.items.length > 0 || !isBlankSeed(t));
+    if (!meaningful) return;
+    try {
+      const m = await import('../services/dataService');
+      await m.dataService.saveDisciplineSettings({
+        checklistTemplates: next,
+        activeChecklistTemplateId: nextActiveId,
+      });
+    } catch {
+      // Offline or table missing — the local cache stays authoritative.
+    }
+  }, []);
+
+  // Pull the cloud copy once and merge it into the local cache.
+  const cloudLoadedRef = useRef(false);
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const m = await import('../services/dataService');
+        const remote = await m.dataService.getDisciplineSettings();
+        if (!alive || !remote) return;
+        cloudLoadedRef.current = true;
+        const remoteTemplates = Array.isArray(remote.checklistTemplates) ? remote.checklistTemplates : [];
+        const localTemplates = ensureSeeded(stored);
+        const merged = stripLegacySeedRules(mergeTemplates(localTemplates, remoteTemplates));
+        if (merged.length === 0) return;
+        const mergedActiveId = resolveActiveId(merged, activeIdRef.current, remote.activeChecklistTemplateId || '');
+        setStored(merged);
+        setActiveId(mergedActiveId);
+        // The local copy may be newer than the cloud one (e.g. edited while
+        // offline) — publish the merged state so both sides agree.
+        const localNewest = localTemplates.some((t) => {
+          const counterpart = remoteTemplates.find((r) => r.id === t.id);
+          return !counterpart || timestampOf(t) > timestampOf(counterpart);
+        });
+        if (localNewest) await pushToCloud(merged, mergedActiveId);
+      } catch {
+        // Cloud unreachable — keep the local cache.
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+    // Runs once on mount: later changes flow through persist().
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const persist = useCallback(
     (next: ChecklistTemplate[]) => {
       const stamped = next.map((t) => ({ ...t, updatedAt: new Date().toISOString() }));
       setStored(stamped);
+      void pushToCloud(stamped, activeIdRef.current);
     },
-    [setStored],
+    [pushToCloud, setStored],
   );
 
   const setActiveTemplate = useCallback(
     (id: string) => {
       setActiveId(id);
-      persist(templates.map((t) => ({ ...t, isActive: t.id === id })));
+      activeIdRef.current = id;
+      const stamped = templates.map((t) => ({ ...t, isActive: t.id === id, updatedAt: new Date().toISOString() }));
+      setStored(stamped);
+      void pushToCloud(stamped, id);
     },
-    [setActiveId, persist, templates],
+    [pushToCloud, setActiveId, setStored, templates],
   );
 
   const addItem = useCallback(

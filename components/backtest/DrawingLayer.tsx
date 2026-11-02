@@ -528,30 +528,10 @@ export const DrawingLayer = React.memo<DrawingLayerProps>(({
     // the chart and new drawings start on top of old ones (mouse + touch).
     const creationArmed = activeTool !== 'cursor';
 
-    // Render active tool preview (follows mouse before click)
-    const renderActiveToolPreview = useCallback(() => {
-        if (!mousePos) return null;
-
-        // Select Bar is rendered by CustomChart canvas (draggable TradingView-style line + shading).
-        // Suppress the old SVG preview to avoid a duplicate line.
-        if (isSelectBarMode) {
-            return null;
-        }
-
-        // Block previews only while a drawing gesture is in progress (sticky mode keeps selection + preview).
-        if (currentDrawing) return null;
-
-        const color = "#2962ff";
-        // Clamped to the plot: previews must never spill onto the price scale.
-        const previewX = Math.max(0, Math.min(mousePos.x, stableContainerWidth));
-        if (activeTool === 'vertical') {
-            return <line x1={previewX} y1={0} x2={previewX} y2={plotHeight} stroke={color} strokeWidth={1} strokeDasharray="5,5" opacity={0.5} />;
-        }
-        if (activeTool === 'horizontal') {
-            return <line x1={0} y1={mousePos.y} x2={stableContainerWidth} y2={mousePos.y} stroke={color} strokeWidth={1} strokeDasharray="5,5" opacity={0.5} />;
-        }
-        return null;
-    }, [mousePos, currentDrawing, isSelectBarMode, activeTool, stableContainerWidth, plotHeight]);
+    // NOTE: the live drawing preview ("ghost") is rendered exclusively by the
+    // CustomChart canvas. This SVG layer is hit-area only — rendering the
+    // preview here as well produced a second dashed copy of the shape that
+    // the user was drawing.
 
     // Memoize common props for DrawingItem to prevent unnecessary re-renders.
     // NOTE: containerHeight is the plot height (date axis excluded) so
@@ -610,16 +590,6 @@ export const DrawingLayer = React.memo<DrawingLayerProps>(({
                         {...itemProps}
                     />
                 ))}
-                {currentDrawing && (
-                    <DrawingItem
-                        key={`preview-${currentDrawing.id}`}
-                        drawing={currentDrawing}
-                        isPreview={true}
-                        mousePos={mousePos}
-                        {...itemProps}
-                    />
-                )}
-                {renderActiveToolPreview()}
             </g>
         </svg>
     );

@@ -30,9 +30,9 @@ export const MobileTopHeader: React.FC<MobileTopHeaderProps> = ({
   const isHome = activeMainTab === 'dashboard' || activeMainTab === 'home';
 
   return (
-    <header className="sticky top-0 z-40 bg-[#000000]/95 border-b border-zinc-800/80 backdrop-blur-xl select-none safe-area-inset-top">
+    <header className="sticky top-0 z-40 bg-[#000000]/95 border-b border-zinc-800/80 backdrop-blur-xl select-none">
       {/* Top Bar: Hamburger, Portfolio Selector, Actions */}
-      <div className="flex items-center justify-between px-3.5 pt-3 pb-2.5">
+      <div className="flex items-center justify-between px-3.5 py-2">
         {/* Left: Drawer button */}
         <div className="flex items-center gap-2">
           <button
@@ -76,7 +76,6 @@ export const MobileTopHeader: React.FC<MobileTopHeaderProps> = ({
             { id: 'session' as const, label: 'Session' },
             { id: 'comparison' as const, label: 'Reports' },
             { id: 'reports' as const, label: 'Comparison' },
-            { id: 'cash' as const, label: 'Transactions' },
           ].map((tab) => {
             const isActive = homeSubTab === tab.id;
             return (

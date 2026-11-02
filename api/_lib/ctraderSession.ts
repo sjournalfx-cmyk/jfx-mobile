@@ -51,15 +51,15 @@ export function openCtraderSession(
 
     let msgId = 0;
     const pending = new Map<string, { resolve: (v: any) => void; reject: (err: any) => void }>();
+    const eventListeners = new Set<(payloadType: number, payload: Record<string, any>) => void>();
 
     const send = (payloadType: number, payload: Record<string, any>): Promise<any> =>
       new Promise((res, rej) => {
         const clientMsgId = `api_${++msgId}_${Date.now()}`;
         pending.set(clientMsgId, { resolve: res, reject: rej });
-        ws.send(JSON.stringify({ clientMsgId, payloadType, payload }));
-      });
+      ws.send(JSON.stringify({ clientMsgId, payloadType, payload }));
+    });
 
-    const eventListeners = new Set<(payloadType: number, payload: Record<string, any>) => void>();
     const onEvent = (listener: (payloadType: number, payload: Record<string, any>) => void) => {
       eventListeners.add(listener);
       return () => eventListeners.delete(listener);
@@ -82,6 +82,9 @@ export function openCtraderSession(
         // Server-push events (no clientMsgId): fan out to onEvent listeners.
         for (const listener of eventListeners) {
           try { listener(msg.payloadType, msg.payload); } catch {}
+        }
+        for (const listener of eventListeners) {
+          try { listener(Number(msg.payloadType), msg.payload || {}); } catch { /* listener isolation */ }
         }
       } catch {}
     });

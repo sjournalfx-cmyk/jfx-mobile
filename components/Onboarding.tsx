@@ -1,7 +1,6 @@
 
 import React, { useState, useRef, useEffect } from 'react';
-import { User, DollarSign, Zap, ChevronRight, CheckCircle2, ArrowRight, ArrowLeft, Terminal, Shield, Flame, Check, Wallet, Lock, Newspaper, LineChart, Layers } from 'lucide-react';
-import type { LucideIcon } from 'lucide-react';
+import { User, DollarSign, Zap, ChevronRight, CheckCircle2, ArrowRight, ArrowLeft, Terminal, Shield, Check, Wallet, Lock } from 'lucide-react';
 import { UserProfile } from '../types';
 import { dataService } from '../services/dataService';
 
@@ -18,43 +17,10 @@ const CURRENCIES = [
   { code: 'ZAR', symbol: 'R', name: 'South African Rand' },
 ];
 
-// Strategy Selector Matrix — pick an analytical engine and instantly know
-// which metrics must be logged for every single trade.
+// Strategy Selector Matrix — pick an analytical engine.
 type StrategyProfileId = 'Fundamental' | 'Technical' | 'Blended';
 
-const STRATEGY_PROFILES: { id: StrategyProfileId; tagline: string; requires: string[]; icon: LucideIcon }[] = [
-  {
-    id: 'Fundamental',
-    tagline: 'Trade the "why" — central banks & data',
-    requires: [
-      'Central bank bias per trade (Hawkish vs Dovish)',
-      'Unexpected report overrides (#NFP, #CPI, #FOMC)',
-      'Event tag on every entry',
-    ],
-    icon: Newspaper,
-  },
-  {
-    id: 'Technical',
-    tagline: 'Trade the "when" — structure & patterns',
-    requires: [
-      'Exact chart pattern per trade',
-      'Rigid Risk-to-Reward (planned vs actual)',
-      'Multi-timeframe structural alignment',
-      'Before / After screenshots',
-    ],
-    icon: LineChart,
-  },
-  {
-    id: 'Blended',
-    tagline: 'Macro reason + technical trigger',
-    requires: [
-      'Macro reason — the "Why" (bias aligned?)',
-      'Pattern trigger — the "When" (valid setup?)',
-      'Trade valid only if BOTH pass',
-    ],
-    icon: Layers,
-  },
-];
+const STRATEGY_PROFILES: StrategyProfileId[] = ['Fundamental', 'Technical', 'Blended'];
 
 // Mirror the selection locally so it survives reloads even before the
 // profiles table gains a strategy_profile column.
@@ -102,7 +68,6 @@ const premiumAvatars = [
 const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExploreDemo }) => {
   const [step, setStep] = useState(1);
   const [agreedToTerms, setAgreedToTerms] = useState(false);
-  const [selectedPlan, setSelectedPlan] = useState<string | null>(null);
 
   const [formData, setFormData] = useState<Partial<UserProfile>>({
     name: '',
@@ -134,46 +99,12 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
     }
   };
 
-  const isFreePlan = selectedPlan === 'FREE TIER (JOURNALER)';
-
   const nextStep = () => {
-    if (step === 4 && isFreePlan) {
-      setFormData(prev => ({ ...prev, syncMethod: 'Manual', plan: 'FREE TIER (JOURNALER)' }));
-      setStep(5);
-    } else if (step === 4) {
-      setStep(6);
-    } else {
-      setStep(s => Math.min(s + 1, 6));
-    }
+    setStep(s => Math.min(s + 1, 5));
   };
 
   const prevStep = () => {
-    if (step === 5 && isFreePlan) {
-      setStep(4);
-    } else if (step === 6 && !isFreePlan) {
-      setStep(4);
-    } else {
-      setStep(s => Math.max(s - 1, 1));
-    }
-  };
-
-  const handleSelectPlan = (planName: string) => {
-    setSelectedPlan(planName);
-    const defaultAvatar = planName === 'FREE TIER (JOURNALER)' ? freeAvatars[0] : 
-                         planName === 'PRO TIER (ANALYSTS)' ? proAvatars[0] : premiumAvatars[0];
-    
-    setFormData(prev => ({ ...prev, plan: planName, avatarUrl: defaultAvatar }));
-    
-    if (planName === 'FREE TIER (JOURNALER)') {
-      setFormData(prev => ({ ...prev, syncMethod: 'Manual', plan: 'FREE TIER (JOURNALER)', avatarUrl: freeAvatars[0] }));
-      setStep(5); // Jump to Account Config
-    } else {
-      setFormData(prev => ({
-        ...prev,
-        syncMethod: planName === 'PRO TIER (ANALYSTS)' ? 'EA_CONNECT' : 'BROKER_SYNC',
-      }));
-      setStep(6); // Paid tiers use their plan's default sync method
-    }
+    setStep(s => Math.max(s - 1, 1));
   };
 
   const handleFinish = () => {
@@ -187,7 +118,11 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
   const subTextColor = isDarkMode ? 'text-zinc-500' : 'text-[#666666]';
 
   // Total steps for UI display
-  const totalStepsUI = 6;
+  const totalStepsUI = 5;
+  const stepsLeft = Math.max(0, totalStepsUI - step);
+  const stepsLeftLabel = stepsLeft === 0
+    ? 'Final step'
+    : `${stepsLeft} quick step${stepsLeft === 1 ? '' : 's'} left`;
 
   const currentAvatars = formData.plan === 'FREE TIER (JOURNALER)' ? freeAvatars : 
                         formData.plan === 'PRO TIER (ANALYSTS)' ? proAvatars : premiumAvatars;
@@ -207,7 +142,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
         {/* Header Navigation */}
         <div className="flex items-center justify-between mb-12">
           <div className="flex gap-1.5 items-center">
-            {[1, 2, 3, 4, 5, 6].map((s) => (
+            {[1, 2, 3, 4, 5].map((s) => (
               <div
                 key={s}
                 className={`h-2.5 rounded-full transition-all duration-300 ${s === step ? 'w-8 bg-[#FF4F01]' : s < step ? 'w-2.5 bg-[#FF4F01]/40' : 'w-2.5 bg-zinc-200 dark:bg-black'
@@ -215,8 +150,9 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
               />
             ))}
           </div>
+            <p className="text-[11px] font-bold uppercase tracking-widest opacity-50">{stepsLeftLabel}</p>
           <div className="flex items-center gap-4">
-            {step === 6 && (
+            {step === 5 && (
               <div className="flex gap-2">
                 <span className="border border-[#FF4F01] text-[10px] font-bold px-2 py-1 rounded text-[#FF4F01] uppercase tracking-widest animate-pulse">Final Step</span>
               </div>
@@ -285,32 +221,19 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
 
                 <div>
                   <label className="text-[11px] font-black uppercase tracking-[0.2em] mb-6 block opacity-60">Select your strategy profile</label>
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                     {STRATEGY_PROFILES.map((profile) => {
-                      const Icon = profile.icon;
-                      const isActive = activeStrategy === profile.id;
+                      const isActive = activeStrategy === profile;
                       return (
                         <button
-                          key={profile.id}
-                          onClick={() => selectStrategyProfile(profile.id)}
+                          key={profile}
+                          onClick={() => selectStrategyProfile(profile)}
                           className={`p-6 rounded-xl border-2 text-left transition-all relative ${isActive
                               ? 'border-[#FF4F01] bg-[#FF4F01]/5'
                               : isDarkMode ? 'border-zinc-800 bg-[#111]' : 'border-zinc-100 bg-white shadow-sm'
                             }`}
                         >
-                          <div className="flex items-center gap-2 mb-1">
-                            <Icon size={16} className={isActive ? 'text-[#FF4F01]' : 'opacity-50'} />
-                            <div className="font-bold text-sm">{profile.id}</div>
-                          </div>
-                          <div className={`text-xs mb-4 ${subTextColor}`}>{profile.tagline}</div>
-                          <ul className="space-y-2">
-                            {profile.requires.map((req) => (
-                              <li key={req} className="flex items-start gap-2 text-xs opacity-80">
-                                <Check size={12} className="text-[#FF4F01] shrink-0 mt-0.5" />
-                                <span className="leading-snug">{req}</span>
-                              </li>
-                            ))}
-                          </ul>
+                          <div className="font-bold text-sm mb-1">{profile}</div>
                           {isActive && <div className="absolute top-3 right-3 text-[#FF4F01]"><Check size={14} /></div>}
                         </button>
                       );
@@ -399,104 +322,6 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
           )}
 
           {step === 4 && (
-            <div className="animate-in fade-in slide-in-from-bottom-4 duration-500 w-full">
-              <h1 className="text-5xl font-bold tracking-tight mb-4">Choose your plan</h1>
-              <p className={`text-lg mb-12 ${subTextColor}`}>Select a plan to access professional metrics. You can always change later.</p>
-
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                {[
-                  { 
-                    name: 'FREE TIER (JOURNALER)', 
-                    focus: 'Lightweight journaling for beginners.',
-                    features: [
-                      'Manual Trade Logging',
-                      'Basic Journal & Daily Bias',
-                      'Essential Analytics',
-                      'Notebook (Max 1 note)',
-                      'No image uploads'
-                    ],
-                    price: '0', 
-                    limit: '50 trades / mo', 
-                    highlight: false, 
-                    tag: 'Starter' 
-                  },
-                  { 
-                    name: 'PRO TIER (ANALYSTS)', 
-                    focus: 'Data-driven automated trading.',
-                    features: [
-                      'Everything in FREE',
-                      'Automated Trade Import',
-                      'Advanced Analytics',
-                      '1 Custom Chart Layout',
-                      'Strategy Mapper',
-                      'Goals & Calculators',
-                      'Attach up to 1000 images'
-                    ],
-                    price: '0', 
-                    limit: '500 trades / mo', 
-                    highlight: false, 
-                    tag: 'Free for Beta' 
-                  },
-                  { 
-                    name: 'PREMIUM (MASTERS)', 
-                    focus: 'Professional-grade trading journal.',
-                    features: [
-                      'Everything in PRO',
-                      'Unlimited Monthly Trades',
-                      'High-Capacity Image Storage',
-                      'Multiple Chart Layouts',
-                      'Priority Infrastructure',
-                      'Professional Playbooks',
-                      'Unlimited Notebooks'
-                    ],
-                    price: '0', 
-                    limit: 'Unlimited trades', 
-                    highlight: true, 
-                    tag: 'Beta: Free Access' 
-                  }
-                ].map((plan, idx) => (
-                  <div key={idx} className={`p-8 rounded-2xl border-2 flex flex-col h-full relative ${plan.highlight ? 'border-[#FF4F01]' : isDarkMode ? 'bg-[#111] border-zinc-800' : 'bg-white border-zinc-100 shadow-sm'}`}>
-                    {plan.highlight && <div className="absolute -top-3 left-1/2 -translate-x-1/2 bg-[#FF4F01] text-white text-[10px] font-black uppercase px-3 py-1 rounded-full tracking-widest">{plan.tag}</div>}
-                    
-                    <h3 className="font-bold text-xl mb-1">{plan.name}</h3>
-                    <p className="text-[10px] font-bold text-[#FF4F01] uppercase tracking-wider mb-6 opacity-80">{plan.focus}</p>
-                    
-                    <ul className="space-y-3 mb-8 flex-1">
-                      {plan.features.map((feat, fidx) => (
-                        <li key={fidx} className="flex items-start gap-2.5 text-[13px] opacity-70">
-                          <Check size={14} className="text-[#FF4F01] shrink-0 mt-0.5" />
-                          <span className="leading-tight">{feat}</span>
-                        </li>
-                      ))}
-                    </ul>
-
-                    <div className="flex items-center gap-2 mb-8 text-zinc-500">
-                      <Flame size={18} className={plan.highlight ? 'text-[#FF4F01]' : ''} />
-                      <span className="text-xs font-bold uppercase tracking-widest">{plan.limit}</span>
-                    </div>
-
-                    <div className="mt-auto">
-                      <div className="mb-6">
-                        {plan.price === '0' && idx !== 0 ? (
-                          <div className="flex flex-col">
-                            <span className="text-3xl font-black text-[#FF4F01]">FREE TO USE</span>
-                            <span className="text-[10px] font-bold opacity-50 uppercase tracking-widest">FOR BETA TESTING</span>
-                          </div>
-                        ) : (
-                          <><span className="text-5xl font-black">{formData.currencySymbol}{plan.price}</span> <span className="text-xs opacity-50 uppercase font-bold tracking-widest">{idx === 0 ? 'one-time' : '/monthly'}</span></>
-                        )}
-                      </div>
-                      <button onClick={() => handleSelectPlan(plan.name)} className={`w-full py-4 rounded-xl font-bold text-sm transition-all ${plan.highlight ? 'bg-[#FF4F01] text-white hover:bg-[#e64601] shadow-lg shadow-[#FF4F01]/20' : 'bg-zinc-100 dark:bg-black text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-black'}`}>
-                        {idx === 0 ? 'Get started' : 'Join Beta'}
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {step === 5 && formData.plan !== 'PREMIUM (MASTERS)' && (
             <div className="animate-in fade-in slide-in-from-bottom-4 duration-500 max-w-4xl">
               <h1 className="text-5xl font-bold tracking-tight mb-4">Account Configuration</h1>
               <p className={`text-lg mb-12 ${subTextColor}`}>Define your primary trading account details and base currency.</p>
@@ -552,7 +377,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
             </div>
           )}
 
-          {step === 6 && (
+          {step === 5 && (
             <div className="animate-in fade-in slide-in-from-bottom-4 duration-500 max-w-4xl">
               <h1 className="text-5xl font-bold tracking-tight mb-4">Choose Your Avatar</h1>
               <p className={`text-lg mb-8 ${subTextColor}`}>Select a persona that represents your trading style.</p>
@@ -618,9 +443,9 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
           </button>
 
           <div className="flex items-center gap-4">
-            {step < 6 ? (
+            {step < 5 ? (
               <div className="flex items-center gap-4">
-                {step < 6 && (
+                {step < 5 && (
                   <button
                     onClick={nextStep}
                     disabled={(step === 1 && (!formData.name || !formData.country)) || (step === 3 && !agreedToTerms)}

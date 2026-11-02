@@ -210,7 +210,7 @@ const getColor = (pnl: number) => {
     );
 
     const fullscreenOverlayContent = (
-        <div className="fixed inset-0 z-[600] bg-black flex flex-col p-4 pb-[max(1.5rem,env(safe-area-inset-bottom))] pt-[max(1rem,env(safe-area-inset-top))] sm:p-6" role="dialog" aria-modal="true" aria-label="Pair Distribution fullscreen preview">
+        <div className="fixed inset-0 z-[600] bg-black flex flex-col p-4 pb-[max(1.5rem,var(--safe-area-inset-bottom,env(safe-area-inset-bottom,0px)))] pt-[max(1rem,var(--safe-area-inset-top,env(safe-area-inset-top,0px)))] sm:p-6" role="dialog" aria-modal="true" aria-label="Pair Distribution fullscreen preview">
             <button
                 type="button"
                 onClick={closeFullscreen}

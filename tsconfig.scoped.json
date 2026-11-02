@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node", "vite/client"]
+  },
+  "include": [
+    "lib/orderTicketMath.ts",
+    "lib/orderTicketMath.test.ts",
+    "components/mobile/CtraderTradeTab.tsx",
+    "components/mobile/CtraderTradeDetail.tsx",
+    "components/mobile/CtraderChartView.tsx",
+    "components/mobile/CtraderQuickTradeBar.tsx"
+  ],
+  "exclude": ["supabase", "dist", "build", "node_modules"]
+}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Candle } from '../types';
-import { applyTick, LIVE_TF_SECONDS, MAX_LIVE_BARS, mergeHistory } from '../lib/liveCandles';
+import { applyTick, LIVE_TF_SECONDS, MAX_HISTORY_BARS, mergeHistory } from '../lib/liveCandles';
 
 export interface LiveCandlesState {
   bars: Candle[];
@@ -11,9 +11,12 @@ export interface LiveCandlesState {
   /** True when no tick arrived within the freshness window. */
   isStale: boolean;
   reload: () => void;
+  loadOlderBars: () => Promise<number>;
+  isLoadingOlder: boolean;
 }
 
-const HISTORY_COUNT = 500;
+const HISTORY_COUNT = 2000;
+const OLDER_CHUNK = 1000;
 const FLUSH_MS = 250;
 const TOPUP_INTERVAL_MS = 30_000;
 
@@ -57,6 +60,9 @@ export const useLiveCandles = (
   const barsRef = useRef<Candle[]>([]);
   const flushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadSeq = useRef(0);
+  const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+  const loadingOlderRef = useRef(false);
+  const hasMoreOlderRef = useRef(true);
   const subKey = `${validAccountId ?? ''}|${isDemo ? 'd' : 'l'}|${validSymbolId ?? ''}|${timeframe}`;
 
   const flush = useCallback(() => {
@@ -81,6 +87,7 @@ export const useLiveCandles = (
     }
     setIsLoading(true);
     setError(null);
+    hasMoreOlderRef.current = true;
     try {
       const svc = await import('../services/ctraderService');
       if (loadSeq.current !== seq) return;
@@ -89,7 +96,7 @@ export const useLiveCandles = (
       );
       if (loadSeq.current !== seq) return;
       const clean = Array.isArray(data) ? data : [];
-      barsRef.current = clean.slice(-MAX_LIVE_BARS);
+      barsRef.current = clean.slice(-MAX_HISTORY_BARS);
       setBars(barsRef.current);
       if (clean.length === 0) setError('No candles returned for this symbol.');
     } catch (e: any) {
@@ -105,6 +112,38 @@ export const useLiveCandles = (
     setLastTickAt(0);
     void loadHistory();
   }, [loadHistory]);
+
+  const loadOlderBars = useCallback(async (): Promise<number> => {
+    if (validAccountId === null || validSymbolId === null) return 0;
+    if (loadingOlderRef.current || !hasMoreOlderRef.current) return 0;
+    const oldest = barsRef.current[0];
+    if (!oldest) return 0;
+    loadingOlderRef.current = true;
+    setIsLoadingOlder(true);
+    try {
+      const svc = await import('../services/ctraderService');
+      const older = await svc.fetchCtraderCandles(
+        validAccountId, symbolName, timeframe, OLDER_CHUNK, isDemo, 1,
+        undefined, Number(oldest.time) * 1000
+      );
+      const clean = (Array.isArray(older) ? older : []).filter(
+        (b) => Number.isFinite(Number(b?.time)) && Number(b.time) < Number(oldest.time)
+      );
+      if (clean.length === 0) {
+        hasMoreOlderRef.current = false;
+        return 0;
+      }
+      const prevLen = barsRef.current.length;
+      barsRef.current = mergeHistory(barsRef.current, clean, MAX_HISTORY_BARS);
+      setBars(barsRef.current);
+      return barsRef.current.length - prevLen;
+    } catch {
+      return 0;
+    } finally {
+      loadingOlderRef.current = false;
+      setIsLoadingOlder(false);
+    }
+  }, [validAccountId, validSymbolId, symbolName, timeframe, isDemo]);
 
   // Spot tail: hold a bus feed, fold ticks, throttled flush. The bus is
   // reference-counted — Quotes unmounting (chart replaces it) no longer
@@ -126,7 +165,8 @@ export const useLiveCandles = (
             { bid: tick.bid, ask: tick.ask },
             Date.now(),
             timeframe,
-            digits
+            digits,
+            MAX_HISTORY_BARS
           );
           if (next !== barsRef.current) {
             barsRef.current = next;
@@ -169,7 +209,7 @@ export const useLiveCandles = (
             1, Number(last.time) * 1000
           );
           if (Array.isArray(tail) && tail.length > 0) {
-            barsRef.current = mergeHistory(barsRef.current, tail);
+            barsRef.current = mergeHistory(barsRef.current, tail, MAX_HISTORY_BARS);
             setBars(barsRef.current);
           }
         } catch {
@@ -191,5 +231,5 @@ export const useLiveCandles = (
   // applies once the tail has ticked at least once.
   const isStale = lastTickAt !== 0 && Date.now() - lastTickAt > staleAfterMs(timeframe);
 
-  return { bars, isLoading, error, lastTickAt, isStale, reload: loadHistory };
+  return { bars, isLoading, error, lastTickAt, isStale, reload: loadHistory, loadOlderBars, isLoadingOlder };
 };

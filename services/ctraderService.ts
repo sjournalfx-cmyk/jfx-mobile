@@ -4,8 +4,6 @@ import { apiBaseUrl, apiUrl, isNative } from '../lib/capacitor';
 import { CapacitorHttp } from '@capacitor/core';
 
 const CTRADER_ID_BASE = 'https://id.ctrader.com';
-const WS_DEMO = 'wss://demo.ctraderapi.com:5036';
-const WS_LIVE = 'wss://live.ctraderapi.com:5036';
 
 /**
  * Wrapper around fetch/CapacitorHttp.request for calls to /api/ctrader/* endpoints.
@@ -45,11 +43,9 @@ async function nativeFetch(
 }
 
 // The client ID is a public OAuth identifier (safe to ship to the browser).
-// The client secret is required by the cTrader Open API web flow for the direct
-// WebSocket application auth (ProtoOAApplicationAuthReq) and is supplied via the
-// VITE_CTRADER_CLIENT_SECRET env var only — never hardcoded in source.
+// Application auth uses the server proxy, so the client secret never enters
+// the app bundle or the native WebView.
 const CLIENT_ID = import.meta.env.VITE_CTRADER_CLIENT_ID || '';
-const CLIENT_SECRET = import.meta.env.VITE_CTRADER_CLIENT_SECRET || '';
 const CTRADER_VOLUME_CENTS_PER_UNIT = 100;
 const CTRADER_UNITS_PER_LOT = 100000;
 const CTRADER_VOLUME_CENTS_PER_LOT = CTRADER_VOLUME_CENTS_PER_UNIT * CTRADER_UNITS_PER_LOT;
@@ -130,7 +126,7 @@ export interface CtraderPosition {
   takeProfit?: number;
 }
 
-const SCOPE = 'trading'; // cTrader OAuth scope: trading includes accounts + trade execution (was 'accounts' → read-only, caused TRADE permission required)
+const SCOPE = 'trading'; // Includes account data and trade execution.
 
 // ------------------------------------------------------------------
 // Token storage — memory only.
@@ -269,21 +265,20 @@ export async function getActiveAccessToken(): Promise<string | null> {
   return t ? t.accessToken : null;
 }
 
-let wsDemo: WebSocket | null = null;
-let wsLive: WebSocket | null = null;
-let pendingReqs: Map<string, { resolve: (v: any) => void; reject: (e: any) => void; payloadType: number }> = new Map();
-let msgCounter = 0;
-let heartbeatIntervalDemo: ReturnType<typeof setInterval> | null = null;
-let heartbeatIntervalLive: ReturnType<typeof setInterval> | null = null;
-const appAuthDone = new Set<WebSocket>();
-const appAuthPromises = new Map<WebSocket, Promise<void>>();
-const accountAuthPromises = new Map<WebSocket, Map<number, Promise<void>>>();
-let connectPromiseDemo: Promise<WebSocket> | null = null;
-let connectPromiseLive: Promise<WebSocket> | null = null;
+interface SpotStream {
+  symbols: Set<number>;
+  controller: AbortController;
+  version: number;
+}
 
-function nextMsgId(): string {
-  msgCounter++;
-  return `jfx_${msgCounter}_${Date.now()}`;
+const spotStreams = new Map<string, SpotStream>();
+const spotStreamKey = (accountId: number, isDemo: boolean) => `${isDemo ? 'demo' : 'live'}:${accountId}`;
+
+async function getSupabaseJwt(): Promise<string> {
+  const sessionRes = await supabase.auth.getSession();
+  const jwt = sessionRes?.data?.session?.access_token;
+  if (!jwt) throw new Error('Sign in again before using cTrader.');
+  return jwt;
 }
 
 // Payload types from cTrader ProtoOAPayloadType — official proto values
@@ -355,193 +350,82 @@ export function addCtraderListener(listener: CtraderEventListener) {
   };
 }
 
-async function ensureConnected(isDemo: boolean = true): Promise<WebSocket> {
-  const existingWs = isDemo ? wsDemo : wsLive;
-  if (existingWs && existingWs.readyState === WebSocket.OPEN) return existingWs;
+async function startSpotStream(accountId: number, isDemo: boolean): Promise<void> {
+  const key = spotStreamKey(accountId, isDemo);
+  const stream = spotStreams.get(key);
+  if (!stream || stream.symbols.size === 0) return;
 
-  // If a connection is already being established, piggyback on that promise
-  // This prevents concurrent callers from each opening (and closing) their own socket
-  const activePromise = isDemo ? connectPromiseDemo : connectPromiseLive;
-  if (activePromise) return activePromise;
+  const version = stream.version;
+  const symbolIds = [...stream.symbols];
+  stream.controller.abort();
+  const controller = new AbortController();
+  stream.controller = controller;
 
-  const newPromise: Promise<WebSocket> = (async () => {
-    const tokens = await getTokens();
-    if (!tokens) throw new Error('Not authenticated with cTrader');
-
-    // Close any stale socket before creating a new one
-    if (existingWs) {
-      try { existingWs.close(); } catch { /* ignore */ }
-      appAuthDone.delete(existingWs);
-      appAuthPromises.delete(existingWs);
-      accountAuthPromises.delete(existingWs);
-      if (isDemo) wsDemo = null;
-      else wsLive = null;
-    }
-
-    const url = isDemo ? WS_DEMO : WS_LIVE;
-    const socket = new WebSocket(url);
-    socket.binaryType = 'blob';
-    if (isDemo) wsDemo = socket;
-    else wsLive = socket;
-
-    await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        if (isDemo) connectPromiseDemo = null;
-        else connectPromiseLive = null;
-        reject(new Error(`WebSocket connection timeout (30s) - ${isDemo ? 'Demo' : 'Live'}`));
-      }, 30000);
-
-      socket.onopen = () => {
-        clearTimeout(timeout);
-        resolve();
-      };
-      socket.onerror = () => {
-        clearTimeout(timeout);
-        if (isDemo) connectPromiseDemo = null;
-        else connectPromiseLive = null;
-        reject(new Error(`WebSocket connection failed - ${isDemo ? 'Demo' : 'Live'}`));
-      };
-      socket.onclose = () => {
-        clearTimeout(timeout);
-        stopHeartbeat(isDemo);
-        appAuthDone.delete(socket);
-        appAuthPromises.delete(socket);
-        accountAuthPromises.delete(socket);
-        if (isDemo) connectPromiseDemo = null;
-        else connectPromiseLive = null;
-        if (isDemo && wsDemo === socket) wsDemo = null;
-        if (!isDemo && wsLive === socket) wsLive = null;
-        reject(new Error(`WebSocket closed before open - ${isDemo ? 'Demo' : 'Live'}`));
-      };
+  let jwt: string;
+  try {
+    jwt = await getSupabaseJwt();
+    const response = await fetch(apiUrl('/api/ctrader/trade'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        action: 'stream_spots',
+        ctidTraderAccountId: accountId,
+        isDemo,
+        payload: { symbolIds },
+      }),
+      signal: controller.signal,
     });
+    if (stream.version !== version) {
+      controller.abort();
+      return;
+    }
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data?.message || data?.error || `Spot stream failed (HTTP ${response.status})`);
+    }
+    if (!response.body) throw new Error('Spot stream returned no response body.');
 
-    // Connection succeeded — clear the cached promise so future reconnects work
-    if (isDemo) connectPromiseDemo = null;
-    else connectPromiseLive = null;
-
-    // Keep the connection alive. cTrader drops sockets that stop exchanging
-    // heartbeats, which used to leave a dead cached socket behind by the time
-    // the user returned to the terminal (surfacing as CANT_ROUTE_REQUEST).
-    startHeartbeat(socket, isDemo);
-
-    socket.onmessage = async (event) => {
+    void (async () => {
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
       try {
-        let dataStr: string;
-        if (typeof event.data === 'string') {
-          dataStr = event.data;
-        } else if (event.data instanceof Blob) {
-          if (typeof event.data.text === 'function') {
-            dataStr = await event.data.text();
-          } else {
-            dataStr = await new Promise<string>((resolve, reject) => {
-              const reader = new FileReader();
-              reader.onload = () => resolve(reader.result as string);
-              reader.onerror = () => reject(reader.error || new Error('Blob read error'));
-              reader.readAsText(event.data);
-            });
-          }
-        } else if (event.data instanceof ArrayBuffer) {
-          dataStr = new TextDecoder().decode(event.data);
-        } else {
-          dataStr = String(event.data);
-        }
-
-        const msg = JSON.parse(dataStr);
-        const clientId = msg.clientMsgId;
-        if (clientId && pendingReqs.has(clientId)) {
-          const pending = pendingReqs.get(clientId)!;
-          pendingReqs.delete(clientId);
-          if (msg.payloadType === PT.ERROR_RES) {
-            const errorCode = msg.payload?.errorCode || 'cTrader error';
-            // ProtoOAErrorRes carries a human-readable description alongside
-            // the machine code — surface both for diagnosability.
-            const description = msg.payload?.description;
-            pending.reject(new Error(description ? `${errorCode}: ${description}` : String(errorCode)));
-          } else {
-            pending.resolve(msg.payload);
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() || '';
+          for (const frame of frames) {
+            const event = /^event:\s*([^\n]+)/m.exec(frame)?.[1];
+            const rawData = /^data:\s*(.+)$/m.exec(frame)?.[1];
+            if (event !== 'spot' || !rawData) continue;
+            try {
+              const payload = JSON.parse(rawData);
+              for (const listener of eventListeners) {
+                try { listener(PT.SPOT_EVENT, payload, isDemo); } catch { /* listener isolation */ }
+              }
+            } catch { /* ignore malformed stream frame */ }
           }
         }
-
-        // Broadcast to registered event listeners
-        for (const listener of eventListeners) {
-          try { listener(msg.payloadType, msg.payload, isDemo); } catch { /* ignore listener errors */ }
-        }
-      } catch { /* ignore parse errors */ }
-    };
-
-    return socket;
-  })();
-
-  if (isDemo) connectPromiseDemo = newPromise;
-  else connectPromiseLive = newPromise;
-
-  return newPromise;
-}
-
-
-function sendWsMessage(socket: WebSocket, payloadType: number, payload: Record<string, any>, timeoutMs: number = 20000): Promise<any> {
-  return new Promise((resolve, reject) => {
-    const clientMsgId = nextMsgId();
-    // Without a timeout a request sent into a dead/zombie socket would hang
-    // forever (the server is gone, so no response ever arrives).
-    const timer = setTimeout(() => {
-      pendingReqs.delete(clientMsgId);
-      reject(new Error(`Request timed out (payloadType ${payloadType})`));
-    }, timeoutMs);
-    pendingReqs.set(clientMsgId, {
-      resolve: (value: any) => { clearTimeout(timer); resolve(value); },
-      reject: (reason: any) => { clearTimeout(timer); reject(reason); },
-      payloadType,
-    });
-    try {
-      socket.send(JSON.stringify({
-        clientMsgId,
-        payloadType,
-        payload,
-      }));
-    } catch (e) {
-      clearTimeout(timer);
-      pendingReqs.delete(clientMsgId);
-      reject(new Error(`WebSocket send failed: ${String((e as any)?.message || e)}`));
-    }
-  });
-}
-
-function startHeartbeat(socket: WebSocket, isDemo: boolean) {
-  stopHeartbeat(isDemo);
-  const interval = setInterval(() => {
-    if (socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({
-        clientMsgId: nextMsgId(),
-        payloadType: PT.HEARTBEAT_EVENT,
-        payload: {},
-      }));
-    }
-  }, 10000);
-
-  if (isDemo) heartbeatIntervalDemo = interval;
-  else heartbeatIntervalLive = interval;
-}
-
-function stopHeartbeat(isDemo?: boolean) {
-  if (isDemo === undefined || isDemo === true) {
-    if (heartbeatIntervalDemo) {
-      clearInterval(heartbeatIntervalDemo);
-      heartbeatIntervalDemo = null;
-    }
-  }
-  if (isDemo === undefined || isDemo === false) {
-    if (heartbeatIntervalLive) {
-      clearInterval(heartbeatIntervalLive);
-      heartbeatIntervalLive = null;
-    }
+      } catch (error) {
+        if (!controller.signal.aborted) console.warn('cTrader spot stream disconnected:', error);
+      }
+    })();
+  } catch (error) {
+    controller.abort();
+    throw error;
   }
 }
 
 /** OAuth redirect target registered in the Spotware app settings.
  * Web: same-origin callback. Native: the WebView origin (https://localhost)
- * is NOT registered with Spotware, so always use the hosted callback — it
- * bounces native logins (state=jfx-native) back via deep link. */
+ * is NOT registered with Spotware, so always use the hosted callback. The
+ * callback recognises the native random state prefix and bounces back via
+ * deep link. */
 export function getCallbackUri(): string {
   if (isNative) return `${apiBaseUrl}/api/ctrader/callback`;
   return `${window.location.origin}/api/ctrader/callback`;
@@ -551,13 +435,25 @@ export function getAuthorizeUrl(): string {
   if (!CLIENT_ID) throw new Error('cTrader client ID is not configured (VITE_CTRADER_CLIENT_ID).');
   const redirectUri = getCallbackUri();
   const url = new URL(`${CTRADER_ID_BASE}/my/settings/openapi/grantingaccess/`);
+  const random = (typeof crypto !== 'undefined' && 'randomUUID' in crypto)
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const state = isNative ? 'jfx-native' : random;
+  try {
+    localStorage.setItem(OAUTH_STATE_KEY, state);
+  } catch {
+    throw new Error('Browser storage is required to start cTrader authorization.');
+  }
   url.searchParams.set('client_id', CLIENT_ID);
   url.searchParams.set('redirect_uri', redirectUri);
   url.searchParams.set('scope', SCOPE);
   url.searchParams.set('product', 'web');
   if (isNative) {
-    // The installed app uses its registered deep-link state.
+    // The installed app uses its registered deep-link state. Store it so the
+    // callback host can route the return trip and the client can recognize
+    // the flow later.
     url.searchParams.set('state', 'jfx-native');
+    try { localStorage.setItem(OAUTH_STATE_KEY, 'jfx-native'); } catch { /* blocked */ }
   } else {
     // One-time CSRF state for the web redirect flow, verified in exchangeCode.
     const state = (typeof crypto !== 'undefined' && 'randomUUID' in crypto)
@@ -576,24 +472,21 @@ export function getAuthorizeUrl(): string {
 export async function exchangeCode(code: string, state: string | null = null): Promise<{ ok: boolean; error?: string }> {
   const redirectUri = getCallbackUri();
   try {
-    // CSRF protection: when this flow generated a one-time state, the
-    // callback must present it back. The native deep-link state and manual
-    // code-paste flows (no stored state) bypass this check.
-    const isNativeCallback = state === 'jfx-native';
+    // Every flow uses a one-time CSRF state stored before redirect. The
+    // callback must present the exact value, including in the native app.
     let expectedState: string | null = null;
-    try { expectedState = sessionStorage.getItem(OAUTH_STATE_KEY); } catch { /* blocked */ }
-    if (!isNativeCallback && expectedState && (!state || state !== expectedState)) {
+    try { expectedState = localStorage.getItem(OAUTH_STATE_KEY); } catch { /* blocked */ }
+    const isStateValid = Boolean(state && (state === expectedState || (isNative && state.startsWith('jfx-native'))));
+    if (!isStateValid) {
       return { ok: false, error: 'Invalid or expired cTrader authorization state. Please try connecting again.' };
     }
-    if (expectedState) {
-      try { sessionStorage.removeItem(OAUTH_STATE_KEY); } catch { /* blocked */ }
-    }
+    try { localStorage.removeItem(OAUTH_STATE_KEY); } catch { /* blocked */ }
     const sessionRes = await supabase.auth.getSession();
     const jwt = sessionRes?.data?.session?.access_token;
     if (!jwt) return { ok: false, error: 'Sign in again before connecting cTrader.' };
     const headers: Record<string, string> = { Authorization: `Bearer ${jwt}` };
 
-    const res = await nativeFetch(apiUrl(`/api/ctrader/exchange?code=${encodeURIComponent(code)}&redirect_uri=${encodeURIComponent(redirectUri)}`), { headers });
+    const res = await nativeFetch(apiUrl(`/api/ctrader/exchange?code=${encodeURIComponent(code)}&redirect_uri=${encodeURIComponent(redirectUri)}${state ? `&state=${encodeURIComponent(state)}` : ''}`), { headers });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const msg = data?.error || data?.errorCode || `HTTP ${res.status}`;
@@ -601,8 +494,8 @@ export async function exchangeCode(code: string, state: string | null = null): P
       return { ok: false, error: String(msg) };
     }
     if (data.ok === true) {
-      // Production: tokens stay server-side; pull a short-lived access token
-      // into memory for direct WebSocket broker calls.
+      // Production: tokens stay server-side. Pull a short-lived token into
+      // memory for the account-list endpoint; broker traffic uses the proxy.
       markSession();
       const refreshed = await refreshTokensFromCookie().catch(() => false);
       if (typeof window !== 'undefined') {
@@ -666,13 +559,27 @@ export function clearSelectedAccountId() {
 }
 
 export async function logout(): Promise<void> {
+  clearCtraderCaches();
   memoryTokens = null;
   clearSelectedAccountId();
   try { localStorage.removeItem(SESSION_FLAG_KEY); } catch { /* blocked */ }
   try { localStorage.removeItem(DEV_REFRESH_KEY); } catch { /* blocked */ }
+  try { localStorage.removeItem(OAUTH_STATE_KEY); } catch { /* blocked */ }
   try { localStorage.removeItem('ctrader_just_authorized'); } catch { /* blocked */ }
   try { sessionStorage.removeItem('ctrader_just_authorized'); } catch { /* blocked */ }
+  // Clear any cached balance keys so balance doesn't persist after logout
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (key?.startsWith('jfx_ctrader_last_balance_')) keys.push(key);
+    }
+    keys.forEach(k => localStorage.removeItem(k));
+  } catch { /* storage blocked */ }
   markLoggedOut();
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('ctrader_auth_logout'));
+  }
   // Clear the server-side refresh credential (httpOnly cookie + Supabase
   // user_ctrader_tokens row). Best-effort — local state is already cleared
   // so the UI stays logged out even if the network call fails.
@@ -684,135 +591,107 @@ export async function logout(): Promise<void> {
     } catch { /* session unavailable */ }
     const headers: Record<string, string> = {};
     if (supabaseJwt) headers['Authorization'] = `Bearer ${supabaseJwt}`;
-    await nativeFetch(apiUrl('/api/ctrader/logout'), { method: 'POST', headers });
+    await nativeFetch(apiUrl('/api/ctrader/trade?action=logout'), { method: 'POST', headers });
   } catch { /* ignore */ }
-  appAuthDone.clear();
-  appAuthPromises.clear();
-  accountAuthPromises.clear();
-  connectPromiseDemo = null;
-  connectPromiseLive = null;
-  if (wsDemo) {
-    wsDemo.close();
-    wsDemo = null;
-  }
-  if (wsLive) {
-    wsLive.close();
-    wsLive = null;
-  }
-  stopHeartbeat();
+  for (const stream of spotStreams.values()) stream.controller.abort();
+  spotStreams.clear();
 }
 
 export async function getAccounts(): Promise<CtraderAccount[]> {
-  const tokens = await getTokens();
-  if (!tokens) throw new Error('Not authenticated with cTrader');
-
-  const res = await nativeFetch(apiUrl('/api/ctrader/accounts'), {
-    headers: { Authorization: `Bearer ${tokens.accessToken}` },
+  const data = await ctraderApiRequest({ action: 'get_accounts' });
+  const accounts = (data.accounts || []).map((account: any) => {
+    const accountId = account.accountId ?? account.ctidTraderAccountId;
+    return {
+      ctidTraderAccountId: Number(accountId),
+      login: String(account.traderLogin || account.login || accountId),
+      server: String(account.broker || account.server || ''),
+      isDemo: account.isDemo !== undefined ? Boolean(account.isDemo) : !account.isLive,
+      currency: String(account.currency || 'USD'),
+      balance: Number(account.balance || 0),
+      equity: Number(account.equity || 0),
+      profit: Number(account.profit || 0),
+      margin: Number(account.margin || 0),
+      freeMargin: Number(account.freeMargin || 0),
+      name: String(account.name || `Account #${account.traderLogin || account.login || accountId}`),
+      depositAssetId: Number(account.depositAssetId || 0),
+    };
   });
-
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(data?.error || `Server returned ${res.status}`);
-  }
-
-  const data = await res.json();
-  return dedupeAccountsByTraderId((data.accounts || []) as CtraderAccount[]);
-}
-export async function authAccount(ctidTraderAccountId: number, isDemo: boolean = true): Promise<void> {
-  const tokens = await getTokens();
-  if (!tokens) throw new Error('Not authenticated with cTrader');
-
-  if (!CLIENT_ID || !CLIENT_SECRET) {
-    throw new Error('cTrader app credentials are not configured (VITE_CTRADER_CLIENT_ID / VITE_CTRADER_CLIENT_SECRET).');
-  }
-
-  const socket = await ensureConnected(isDemo);
-
-  // 1. Application Auth (Single execution per socket)
-  let appPromise = appAuthPromises.get(socket);
-  if (!appPromise) {
-    appPromise = (async () => {
-      if (!appAuthDone.has(socket)) {
-        await sendWsMessage(socket, PT.APPLICATION_AUTH_REQ, {
-          clientId: CLIENT_ID,
-          clientSecret: CLIENT_SECRET,
-        });
-        appAuthDone.add(socket);
-      }
-    })();
-    // A failed app auth must not stay cached, otherwise every future call on
-    // this socket reuses the stale rejection (same as account auth below).
-    const currentApp = appPromise;
-    currentApp.catch(() => { appAuthPromises.delete(socket); });
-    appAuthPromises.set(socket, appPromise);
-  }
-  await appPromise;
-
-  // 2. Account Auth (Single execution per socket + accountId)
-  let socketAccountMap = accountAuthPromises.get(socket);
-  if (!socketAccountMap) {
-    socketAccountMap = new Map<number, Promise<void>>();
-    accountAuthPromises.set(socket, socketAccountMap);
-  }
-
-  let accPromise = socketAccountMap.get(ctidTraderAccountId);
-  if (!accPromise) {
-    accPromise = (async () => {
-      await sendWsMessage(socket, PT.ACCOUNT_AUTH_REQ, {
-        ctidTraderAccountId,
-        accessToken: tokens.accessToken,
-      });
-    })();
-    // A failed auth must not stay cached, otherwise every future call on this
-    // socket reuses the stale rejection (e.g. after a transient disconnect).
-    const current = accPromise;
-    current.catch(() => { socketAccountMap.delete(ctidTraderAccountId); });
-    socketAccountMap.set(ctidTraderAccountId, accPromise);
-  }
-  await accPromise;
+  return dedupeAccountsByTraderId(accounts as CtraderAccount[]);
 }
 
-const isCantRouteError = (e: any) => String(e?.message || e).includes('CANT_ROUTE_REQUEST');
+const ACCOUNTS_TTL_MS = 60 * 1000;
+let accountsCache: { at: number; accounts: CtraderAccount[] } | null = null;
+
+export async function getAccountsCached(force: boolean = false): Promise<CtraderAccount[]> {
+  if (!force && accountsCache && Date.now() - accountsCache.at < ACCOUNTS_TTL_MS) {
+    return accountsCache.accounts;
+  }
+  const accounts = await getAccounts();
+  accountsCache = { at: Date.now(), accounts };
+  return accounts;
+}
+
+export function invalidateAccountsCache(): void {
+  accountsCache = null;
+}
+
+const isCantRouteError = (e: any) => {
+  const text = `${String(e?.message || e)} ${String(e?.code || '')} ${JSON.stringify(e?.data || {})}`;
+  return text.includes('CANT_ROUTE_REQUEST');
+};
 
 /**
  * Public predicate: the request reached the wrong cTrader host (demo vs
- * live). The spot bus uses it to retry a SUBSCRIBE on the opposite
- * environment — history calls already get this via allowEnvironmentFallback,
- * but streaming subscriptions need it explicitly so the live tail keeps
- * ticking when the account's env flag is wrong.
+ * live). The spot bus uses it to retry a subscription on the opposite
+ * environment.
  */
 export const isCantRouteRequestError = (e: any): boolean => isCantRouteError(e);
 
-const isRecoverableConnectionError = (e: any) => {
-  const msg = String(e?.message || e);
-  return msg.includes('timed out')
-    || msg.includes('WebSocket closed')
-    || msg.includes('WebSocket send failed')
-    || msg.includes('WebSocket connection');
-};
-
-// Tears down a cached socket and its auth state so the next request
-// reconnects from scratch (used to self-heal stale/zombie connections).
-function forceReconnect(isDemo: boolean) {
-  const socket = isDemo ? wsDemo : wsLive;
-  if (socket) {
-    appAuthDone.delete(socket);
-    appAuthPromises.delete(socket);
-    accountAuthPromises.delete(socket);
-    try { socket.close(); } catch { /* ignore */ }
-  }
-  if (isDemo) { wsDemo = null; connectPromiseDemo = null; }
-  else { wsLive = null; connectPromiseLive = null; }
-  stopHeartbeat(isDemo);
+interface ProxyError extends Error {
+  code?: string;
+  status?: number;
+  data?: unknown;
 }
 
-// ensureConnected → authAccount → send, with self-healing: a stale socket
-// (connection died while the user was away — the usual cause of
-// CANT_ROUTE_REQUEST when returning to the terminal) triggers one clean
-// reconnect + retry. Read-only callers may also allow a final retry on the
-// opposite environment, since CANT_ROUTE almost always means the account
-// lives on the other cTrader host (demo vs live). Trading mutations never
-// fall back — silently switching environments there would be dangerous.
+async function ctraderApiRequest(body: Record<string, unknown>): Promise<any> {
+  const jwt = await getSupabaseJwt();
+  const res = await nativeFetch(apiUrl('/api/ctrader/trade'), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${jwt}`,
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const error = new Error(
+      data?.message || data?.error || `cTrader request failed (HTTP ${res.status})`
+    ) as ProxyError;
+    error.code = typeof data?.error === 'string' ? data.error : undefined;
+    error.status = res.status;
+    error.data = data;
+    throw error;
+  }
+  return data;
+}
+
+async function proxyRequest(
+  ctidTraderAccountId: number,
+  payloadType: number,
+  payload: Record<string, any>,
+  isDemo: boolean
+): Promise<any> {
+  const data = await ctraderApiRequest({
+    action: 'proxy',
+    ctidTraderAccountId,
+    isDemo,
+    payloadType,
+    payload,
+  });
+  return data.result;
+}
+
 async function authenticatedRequest(
   ctidTraderAccountId: number,
   payloadType: number,
@@ -820,24 +699,11 @@ async function authenticatedRequest(
   isDemo: boolean,
   options: { allowEnvironmentFallback?: boolean } = {}
 ): Promise<any> {
-  const send = (envIsDemo: boolean) => (async () => {
-    const socket = await ensureConnected(envIsDemo);
-    await authAccount(ctidTraderAccountId, envIsDemo);
-    return sendWsMessage(socket, payloadType, payload);
-  })();
-
   try {
-    return await send(isDemo);
+    return await proxyRequest(ctidTraderAccountId, payloadType, payload, isDemo);
   } catch (e) {
-    if (!isCantRouteError(e) && !isRecoverableConnectionError(e)) throw e;
-    forceReconnect(isDemo);
-    try {
-      return await send(isDemo);
-    } catch (retryError) {
-      if (!options.allowEnvironmentFallback || !isCantRouteError(retryError)) throw retryError;
-      forceReconnect(!isDemo);
-      return await send(!isDemo);
-    }
+    if (!options.allowEnvironmentFallback || !isCantRouteError(e)) throw e;
+    return proxyRequest(ctidTraderAccountId, payloadType, payload, !isDemo);
   }
 }
 export interface CtraderPositionUnrealizedPnL {
@@ -869,20 +735,73 @@ export async function getPositionUnrealizedPnL(
   }
 }
 
-export async function getPositions(ctidTraderAccountId: number, isDemo: boolean = true): Promise<CtraderPosition[]> {
-  const [data, pnlList] = await Promise.all([
-    authenticatedRequest(ctidTraderAccountId, PT.RECONCILE_REQ, {
-      ctidTraderAccountId,
-    }, isDemo, { allowEnvironmentFallback: true }),
-    getPositionUnrealizedPnL(ctidTraderAccountId, isDemo).catch(() => [] as CtraderPositionUnrealizedPnL[]),
-  ]);
+const RECONCILE_MEMO_MS = 750;
+const reconcileCache = new Map<string, { at: number; data: any }>();
+const reconcileInflight = new Map<string, Promise<any>>();
+let reconcileGeneration = 0;
 
+const reconcileKey = (ctidTraderAccountId: number, isDemo: boolean) =>
+  `${ctidTraderAccountId}:${isDemo ? 1 : 0}`;
+
+export function invalidateReconcileCache(ctidTraderAccountId?: number, isDemo?: boolean): void {
+  reconcileGeneration += 1;
+  if (ctidTraderAccountId === undefined) {
+    reconcileCache.clear();
+    reconcileInflight.clear();
+    return;
+  }
+  if (isDemo === undefined) {
+    const prefix = `${ctidTraderAccountId}:`;
+    for (const key of Array.from(reconcileCache.keys())) {
+      if (key.startsWith(prefix)) reconcileCache.delete(key);
+    }
+    for (const key of Array.from(reconcileInflight.keys())) {
+      if (key.startsWith(prefix)) reconcileInflight.delete(key);
+    }
+    return;
+  }
+  const key = reconcileKey(ctidTraderAccountId, isDemo);
+  reconcileCache.delete(key);
+  reconcileInflight.delete(key);
+}
+
+async function getReconcileData(ctidTraderAccountId: number, isDemo: boolean): Promise<any> {
+  const key = reconcileKey(ctidTraderAccountId, isDemo);
+  const hit = reconcileCache.get(key);
+  if (hit && Date.now() - hit.at < RECONCILE_MEMO_MS) return hit.data;
+
+  const pending = reconcileInflight.get(key);
+  if (pending) return pending;
+
+  const generation = reconcileGeneration;
+  const request = (async () => {
+    const data = await authenticatedRequest(ctidTraderAccountId, PT.RECONCILE_REQ, {
+      ctidTraderAccountId,
+    }, isDemo, { allowEnvironmentFallback: true });
+    if (generation === reconcileGeneration) {
+      reconcileCache.set(key, { at: Date.now(), data });
+    }
+    return data;
+  })();
+
+  reconcileInflight.set(key, request);
+  request
+    .finally(() => {
+      if (reconcileInflight.get(key) === request) reconcileInflight.delete(key);
+    })
+    .catch(() => {
+      /* callers handle request failures */
+    });
+  return request;
+}
+
+function mapReconcilePositions(data: any, pnlList: CtraderPositionUnrealizedPnL[]): CtraderPosition[] {
   const pnlMap = new Map<number, { gross: number; net: number }>();
   for (const item of pnlList) {
     pnlMap.set(item.positionId, { gross: item.grossUnrealizedPnL, net: item.netUnrealizedPnL });
   }
 
-  return (data.position || []).map((pos: any) => {
+  return (data?.position || []).map((pos: any) => {
     // cTrader positions have nested tradeData for symbol/volume/side
     const tradeData = pos.tradeData || pos;
     const posId = Number(pos.positionId);
@@ -909,6 +828,43 @@ export async function getPositions(ctidTraderAccountId: number, isDemo: boolean 
       takeProfit: pos.takeProfit ? Number(pos.takeProfit) : undefined,
     };
   });
+}
+
+function mapReconcileOrders(data: any): CtraderOrder[] {
+  return (data?.order || []).map((ord: any) => ({
+    orderId: Number(ord.orderId),
+    symbolId: ord.symbolId !== undefined ? Number(ord.symbolId) : undefined,
+    symbol: ord.symbolName || ord.symbol || String(ord.symbolId || ''),
+    volume: Number(ord.volume ?? 0) / 10000000,
+    tradeSide: ord.tradeSide === 1 ? 'buy' : 'sell',
+    orderType: ord.orderType === 1 ? 'market' : ord.orderType === 2 ? 'limit' : ord.orderType === 3 ? 'stop' : 'stop_limit',
+    limitPrice: ord.limitPrice ? Number(ord.limitPrice) : undefined,
+    stopPrice: ord.stopPrice ? Number(ord.stopPrice) : undefined,
+    stopLoss: ord.stopLoss ? Number(ord.stopLoss) : undefined,
+    takeProfit: ord.takeProfit ? Number(ord.takeProfit) : undefined,
+  })) as CtraderOrder[];
+}
+
+export async function getPositions(ctidTraderAccountId: number, isDemo: boolean = true): Promise<CtraderPosition[]> {
+  const [data, pnlList] = await Promise.all([
+    getReconcileData(ctidTraderAccountId, isDemo),
+    getPositionUnrealizedPnL(ctidTraderAccountId, isDemo).catch(() => [] as CtraderPositionUnrealizedPnL[]),
+  ]);
+  return mapReconcilePositions(data, pnlList);
+}
+
+export async function getReconcileSnapshot(
+  ctidTraderAccountId: number,
+  isDemo: boolean = true
+): Promise<{ positions: CtraderPosition[]; orders: CtraderOrder[] }> {
+  const [data, pnlList] = await Promise.all([
+    getReconcileData(ctidTraderAccountId, isDemo),
+    getPositionUnrealizedPnL(ctidTraderAccountId, isDemo).catch(() => [] as CtraderPositionUnrealizedPnL[]),
+  ]);
+  return {
+    positions: mapReconcilePositions(data, pnlList),
+    orders: mapReconcileOrders(data),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -949,23 +905,14 @@ export const scalePrice = (
   return n / Math.pow(10, digits);
 };
 
-export async function getClosedDeals(ctidTraderAccountId: number, fromTimestamp?: number, toTimestamp?: number, isDemo: boolean = true, digitsById?: SymbolDigitsMap): Promise<CtraderDeal[]> {
-  const payload: Record<string, any> = {
-    ctidTraderAccountId,
-  };
-  // cTrader expects timestamps in MILLISECONDS
-  if (fromTimestamp) payload.fromTimestamp = fromTimestamp;
-  if (toTimestamp) payload.toTimestamp = toTimestamp;
+const parseMapTimestamp = (value: unknown): number | undefined => {
+  if (value === undefined || value === null || value === '') return undefined;
+  const numericValue = Number(value);
+  const timestamp = Number.isFinite(numericValue) ? numericValue : new Date(String(value)).getTime();
+  return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : undefined;
+};
 
-  const data = await authenticatedRequest(ctidTraderAccountId, PT.DEAL_LIST_REQ, payload, isDemo, { allowEnvironmentFallback: true });
-
-  const rawDeals = data.deal || [];
-  const parseTimestamp = (value: unknown): number | undefined => {
-    if (value === undefined || value === null || value === '') return undefined;
-    const numericValue = Number(value);
-    const timestamp = Number.isFinite(numericValue) ? numericValue : new Date(String(value)).getTime();
-    return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : undefined;
-  };
+const mapRawDealRows = (rawDeals: any[], digitsById?: SymbolDigitsMap): CtraderDeal[] => {
   const getPositionId = (deal: any): string | undefined => {
     const positionId = deal.positionId ?? deal.tradeData?.positionId ?? deal.closePositionDetail?.positionId;
     return positionId === undefined || positionId === null ? undefined : String(positionId);
@@ -977,7 +924,7 @@ export async function getClosedDeals(ctidTraderAccountId: number, fromTimestamp?
   const earliestPositionExecution = new Map<string, number>();
   rawDeals.forEach((deal: any) => {
     const positionId = getPositionId(deal);
-    const executionTime = parseTimestamp(deal.executionTimestamp ?? deal.createTimestamp);
+    const executionTime = parseMapTimestamp(deal.executionTimestamp ?? deal.createTimestamp);
     if (!positionId || !executionTime) return;
     const currentEarliest = earliestPositionExecution.get(positionId);
     if (!currentEarliest || executionTime < currentEarliest) {
@@ -1000,13 +947,13 @@ export async function getClosedDeals(ctidTraderAccountId: number, fromTimestamp?
     const rawSymbolId = deal.symbolId ?? tradeData.symbolId ?? deal.closePositionDetail?.symbolId;
     const symbolId = rawSymbolId !== undefined && rawSymbolId !== null ? Number(rawSymbolId) : undefined;
     const positionOpenTime = earliestPositionExecution.get(getPositionId(deal) || '');
-    const openTime = parseTimestamp(
+    const openTime = parseMapTimestamp(
       closePositionDetail.entryTimestamp ??
       closePositionDetail.openTimestamp ??
       tradeData.openTimestamp ??
       deal.openTimestamp
-    ) ?? positionOpenTime ?? parseTimestamp(deal.createTimestamp);
-    const closeTime = parseTimestamp(deal.executionTimestamp) ?? parseTimestamp(deal.createTimestamp);
+    ) ?? positionOpenTime ?? parseMapTimestamp(deal.createTimestamp);
+    const closeTime = parseMapTimestamp(deal.executionTimestamp) ?? parseMapTimestamp(deal.createTimestamp);
 
     return {
       dealId: Number(deal.dealId),
@@ -1036,6 +983,115 @@ export async function getClosedDeals(ctidTraderAccountId: number, fromTimestamp?
         : undefined,
     };
   });
+};
+
+export async function getClosedDeals(ctidTraderAccountId: number, fromTimestamp?: number, toTimestamp?: number, isDemo: boolean = true, digitsById?: SymbolDigitsMap): Promise<CtraderDeal[]> {
+  const payload: Record<string, any> = {
+    ctidTraderAccountId,
+  };
+  // cTrader expects timestamps in MILLISECONDS
+  if (fromTimestamp) payload.fromTimestamp = fromTimestamp;
+  if (toTimestamp) payload.toTimestamp = toTimestamp;
+
+  const data = await authenticatedRequest(ctidTraderAccountId, PT.DEAL_LIST_REQ, payload, isDemo, { allowEnvironmentFallback: true });
+
+  return mapRawDealRows(data.deal || [], digitsById);
+}
+
+// ---------------------------------------------------------------------------
+// One-time full closed-deal history (auto-import on connect)
+// ---------------------------------------------------------------------------
+
+export const DEAL_HISTORY_WINDOW_MS = 30 * 24 * 3600 * 1000;
+const DEAL_HISTORY_TS_CEILING = 2147483646000; // 19 Jan 2038 — server-enforced ceiling
+
+/** Oldest-first, non-overlapping windows between startMs and endMs (pure; tested). */
+export const buildDealHistoryWindows = (
+  startMs: number,
+  endMs: number,
+  maxWindowMs: number = DEAL_HISTORY_WINDOW_MS
+): Array<{ s: number; e: number }> => {
+  const windows: Array<{ s: number; e: number }> = [];
+  for (let windowEnd = endMs; windowEnd > startMs; windowEnd -= maxWindowMs) {
+    windows.push({ s: Math.max(startMs, windowEnd - maxWindowMs + 1), e: windowEnd });
+  }
+  return windows.reverse();
+};
+
+const sortDealsByClose = (deals: CtraderDeal[]): CtraderDeal[] =>
+  deals.slice().sort((a, b) => (a.closeTimestamp || '').localeCompare(b.closeTimestamp || ''));
+
+const takeNewDeals = (seen: Set<number>, collected: CtraderDeal[], deals: CtraderDeal[]): void => {
+  deals.forEach(deal => {
+    if (!Number.isFinite(deal.dealId) || Number(deal.dealId) <= 0 || seen.has(deal.dealId)) return;
+    seen.add(deal.dealId);
+    collected.push(deal);
+  });
+};
+
+export interface DealHistoryResult {
+  deals: CtraderDeal[];
+  /** false ⇒ some windows failed to fetch; the caller must NOT mark import complete. */
+  complete: boolean;
+  failedWindows: number;
+}
+
+/**
+ * Fetches ALL closed deals for an account — the one-time auto-import source
+ * after connecting. Fast path: single full-range DEAL_LIST_REQ (what the
+ * manual "All" import used). Brokers that enforce a per-request span fall
+ * back to a windowed 30-day walk, deduped by dealId, batched gently.
+ * Per-window failures are non-fatal so partial history still lands; the
+ * caller re-runs on a later poll until `complete` is true.
+ */
+export async function getClosedDealHistory(
+  ctidTraderAccountId: number,
+  isDemo: boolean = true,
+  digitsById?: SymbolDigitsMap,
+  onProgress?: (fraction: number) => void
+): Promise<DealHistoryResult> {
+  const seen = new Set<number>();
+  const collected: CtraderDeal[] = [];
+
+  // fromTimestamp=1ms sidesteps the falsy-check that would drop 0.
+  try {
+    const range = await getClosedDeals(ctidTraderAccountId, 1, undefined, isDemo, digitsById);
+    takeNewDeals(seen, collected, range);
+    onProgress?.(1);
+    return { deals: sortDealsByClose(collected), complete: true, failedWindows: 0 };
+  } catch (error) {
+    console.warn('[cTrader] full-range deal list rejected, walking windows instead:', (error as any)?.message || error);
+  }
+
+  const windows = buildDealHistoryWindows(0, Math.min(Date.now(), DEAL_HISTORY_TS_CEILING));
+  const BATCH_SIZE = 4;
+  let failed: Array<{ s: number; e: number }> = [];
+  const walkWindow = (w: { s: number; e: number }): Promise<CtraderDeal[]> =>
+    getClosedDeals(ctidTraderAccountId, w.s, w.e, isDemo, digitsById);
+
+  for (let i = 0; i < windows.length; i += BATCH_SIZE) {
+    const batch = windows.slice(i, i + BATCH_SIZE);
+    const results = await Promise.allSettled(batch.map(walkWindow));
+    for (let j = 0; j < batch.length; j++) {
+      const res = results[j];
+      if (res.status === 'fulfilled') takeNewDeals(seen, collected, res.value);
+      else failed.push(batch[j]);
+    }
+    onProgress?.(Math.min(1, (i + BATCH_SIZE) / Math.max(1, windows.length)));
+  }
+
+  // One gentle retry pass (sequential) for windows that failed in the batch.
+  const retried: Array<{ s: number; e: number }> = [];
+  for (const w of failed) {
+    try {
+      takeNewDeals(seen, collected, await walkWindow(w));
+    } catch {
+      retried.push(w);
+    }
+  }
+  failed = retried;
+
+  return { deals: sortDealsByClose(collected), complete: failed.length === 0, failedWindows: failed.length };
 }
 
 export interface CtraderCashFlow {
@@ -1121,22 +1177,30 @@ export async function getCashFlowHistory(
   // Probes the newest window first so a misrouted/unsupported account fails
   // fast instead of after hundreds of requests.
   const runOnEnvironment = async (envIsDemo: boolean): Promise<void> => {
-    const socket = await ensureConnected(envIsDemo);
-    await authAccount(ctidTraderAccountId, envIsDemo);
-
     const windows: Array<{ s: number; e: number }> = [];
     for (let windowEnd = end; windowEnd > start; windowEnd -= MAX_WINDOW_MS) {
       windows.push({ s: Math.max(start, windowEnd - MAX_WINDOW_MS + 1), e: windowEnd });
     }
 
     const [first, ...rest] = windows;
-    await withTimeout(sendWsMessage(socket, PT.CASH_FLOW_HISTORY_LIST_REQ, buildWindowPayload(first.s, first.e)))
-      .then(collectEntries);
+    await withTimeout(authenticatedRequest(
+      ctidTraderAccountId,
+      PT.CASH_FLOW_HISTORY_LIST_REQ,
+      buildWindowPayload(first.s, first.e),
+      envIsDemo,
+      { allowEnvironmentFallback: false }
+    )).then(collectEntries);
 
     for (let i = 0; i < rest.length; i += BATCH_SIZE) {
       const batch = rest.slice(i, i + BATCH_SIZE);
       const results = await Promise.allSettled(
-        batch.map(w => withTimeout(sendWsMessage(socket, PT.CASH_FLOW_HISTORY_LIST_REQ, buildWindowPayload(w.s, w.e))))
+        batch.map(w => withTimeout(authenticatedRequest(
+          ctidTraderAccountId,
+          PT.CASH_FLOW_HISTORY_LIST_REQ,
+          buildWindowPayload(w.s, w.e),
+          envIsDemo,
+          { allowEnvironmentFallback: false }
+        )))
       );
       results.forEach(res => {
         if (res.status === 'fulfilled') collectEntries(res.value);
@@ -1172,20 +1236,8 @@ export async function getCashFlowHistory(
 }
 
 export function disconnect() {
-  appAuthDone.clear();
-  appAuthPromises.clear();
-  accountAuthPromises.clear();
-  connectPromiseDemo = null;
-  connectPromiseLive = null;
-  if (wsDemo) {
-    wsDemo.close();
-    wsDemo = null;
-  }
-  if (wsLive) {
-    wsLive.close();
-    wsLive = null;
-  }
-  stopHeartbeat();
+  for (const stream of spotStreams.values()) stream.controller.abort();
+  spotStreams.clear();
 }
 
 // Maps a cTrader position to the app's EAPosition shape.
@@ -1231,6 +1283,7 @@ export function mapCtraderDealToEADeal(deal: CtraderDeal): EADeal {
 
 export interface CtraderOrder {
   orderId: number;
+  symbolId?: number;
   symbol: string;
   volume: number;
   tradeSide: 'buy' | 'sell';
@@ -1242,12 +1295,16 @@ export interface CtraderOrder {
 }
 
 export async function getCtidProfile(): Promise<any> {
-  const tokens = await getTokens();
-  if (!tokens) throw new Error('Not authenticated with cTrader');
-  const socket = await ensureConnected(true);
-  const data = await sendWsMessage(socket, PT.GET_CTID_PROFILE_BY_TOKEN_REQ, {
-    accessToken: tokens.accessToken,
-  });
+  const accounts = await getAccounts();
+  const selectedId = getSelectedAccountId();
+  const account = accounts.find(a => a.ctidTraderAccountId === selectedId) || accounts[0];
+  if (!account) throw new Error('No cTrader accounts are available.');
+  const data = await authenticatedRequest(
+    account.ctidTraderAccountId,
+    PT.GET_CTID_PROFILE_BY_TOKEN_REQ,
+    {},
+    account.isDemo
+  );
   return data.profile;
 }
 
@@ -1267,22 +1324,8 @@ export async function getTrader(ctidTraderAccountId: number, isDemo: boolean = t
 }
 
 export async function getPendingOrders(ctidTraderAccountId: number, isDemo: boolean = true): Promise<CtraderOrder[]> {
-  const data = await authenticatedRequest(ctidTraderAccountId, PT.RECONCILE_REQ, {
-    ctidTraderAccountId,
-  }, isDemo, { allowEnvironmentFallback: true });
-  return (data.order || []).map((ord: any) => {
-    return {
-      orderId: Number(ord.orderId),
-      symbol: ord.symbolName || ord.symbol || '',
-      volume: Number(ord.volume ?? 0) / 10000000,
-      tradeSide: ord.tradeSide === 1 ? 'buy' : 'sell',
-      orderType: ord.orderType === 1 ? 'market' : ord.orderType === 2 ? 'limit' : ord.orderType === 3 ? 'stop' : 'stop_limit',
-      limitPrice: ord.limitPrice ? Number(ord.limitPrice) : undefined,
-      stopPrice: ord.stopPrice ? Number(ord.stopPrice) : undefined,
-      stopLoss: ord.stopLoss ? Number(ord.stopLoss) : undefined,
-      takeProfit: ord.takeProfit ? Number(ord.takeProfit) : undefined,
-    };
-  });
+  const data = await getReconcileData(ctidTraderAccountId, isDemo);
+  return mapReconcileOrders(data);
 }
 
 /**
@@ -1340,7 +1383,9 @@ export async function createNewOrder(
   if (takeProfit) payload.takeProfit = takeProfit;
   if (comment) payload.comment = comment;
 
-  return authenticatedRequest(ctidTraderAccountId, PT.NEW_ORDER_REQ, payload, isDemo);
+  const result = await authenticatedRequest(ctidTraderAccountId, PT.NEW_ORDER_REQ, payload, isDemo);
+  invalidateReconcileCache(ctidTraderAccountId);
+  return result;
 }
 
 /**
@@ -1357,11 +1402,13 @@ export async function closePosition(
   isDemo: boolean = true
 ): Promise<any> {
   const volumeCents = volume >= 500 ? unitsToCtraderVolume(volume) : lotsToCtraderVolume(volume);
-  return authenticatedRequest(ctidTraderAccountId, PT.CLOSE_POSITION_REQ, {
+  const result = await authenticatedRequest(ctidTraderAccountId, PT.CLOSE_POSITION_REQ, {
     ctidTraderAccountId,
     positionId,
     volume: volumeCents,
   }, isDemo);
+  invalidateReconcileCache(ctidTraderAccountId);
+  return result;
 }
 
 /**
@@ -1374,10 +1421,12 @@ export async function cancelOrder(
   orderId: number,
   isDemo: boolean = true
 ): Promise<any> {
-  return authenticatedRequest(ctidTraderAccountId, PT.CANCEL_ORDER_REQ, {
+  const result = await authenticatedRequest(ctidTraderAccountId, PT.CANCEL_ORDER_REQ, {
     ctidTraderAccountId,
     orderId,
   }, isDemo);
+  invalidateReconcileCache(ctidTraderAccountId);
+  return result;
 }
 
 /**
@@ -1411,7 +1460,9 @@ export async function amendPositionSltp(
   if (stopLoss !== undefined) payload.stopLoss = stopLoss;
   if (takeProfit !== undefined) payload.takeProfit = takeProfit;
 
-  return authenticatedRequest(ctidTraderAccountId, PT.AMEND_POSITION_SLTP_REQ, payload, isDemo);
+  const result = await authenticatedRequest(ctidTraderAccountId, PT.AMEND_POSITION_SLTP_REQ, payload, isDemo);
+  invalidateReconcileCache(ctidTraderAccountId);
+  return result;
 }
 
 /**
@@ -1449,7 +1500,9 @@ export async function amendOrder(
   if (takeProfit !== undefined) payload.takeProfit = takeProfit;
   if (expirationTimestamp !== undefined) payload.expirationTimestamp = expirationTimestamp;
 
-  return authenticatedRequest(ctidTraderAccountId, PT.AMEND_ORDER_REQ, payload, isDemo);
+  const result = await authenticatedRequest(ctidTraderAccountId, PT.AMEND_ORDER_REQ, payload, isDemo);
+  invalidateReconcileCache(ctidTraderAccountId);
+  return result;
 }
 
 export async function getSymbolsList(ctidTraderAccountId: number, isDemo: boolean = true): Promise<any[]> {
@@ -1460,19 +1513,49 @@ export async function getSymbolsList(ctidTraderAccountId: number, isDemo: boolea
 }
 
 export async function subscribeToSpots(ctidTraderAccountId: number, symbolId: number | number[], isDemo: boolean = true): Promise<any> {
+  const key = spotStreamKey(ctidTraderAccountId, isDemo);
+  let stream = spotStreams.get(key);
+  if (!stream) {
+    stream = { controller: new AbortController(), symbols: new Set(), version: 0 };
+    spotStreams.set(key, stream);
+  }
+  const previous = new Set(stream.symbols);
   const symbolIds = Array.isArray(symbolId) ? symbolId : [symbolId];
-  return authenticatedRequest(ctidTraderAccountId, PT.SUBSCRIBE_SPOTS_REQ, {
-    ctidTraderAccountId,
-    symbolId: symbolIds,
-  }, isDemo);
+  symbolIds.forEach(id => stream!.symbols.add(id));
+  stream.version += 1;
+  try {
+    await startSpotStream(ctidTraderAccountId, isDemo);
+    return {};
+  } catch (error) {
+    const current = spotStreams.get(key);
+    if (current === stream) {
+      current.symbols = previous;
+      current.version += 1;
+      if (current.symbols.size === 0) {
+        current.controller.abort();
+        spotStreams.delete(key);
+      } else {
+        await startSpotStream(ctidTraderAccountId, isDemo).catch(() => {});
+      }
+    }
+    throw error;
+  }
 }
 
 export async function unsubscribeFromSpots(ctidTraderAccountId: number, symbolId: number | number[], isDemo: boolean = true): Promise<any> {
+  const key = spotStreamKey(ctidTraderAccountId, isDemo);
+  const stream = spotStreams.get(key);
+  if (!stream) return {};
   const symbolIds = Array.isArray(symbolId) ? symbolId : [symbolId];
-  return authenticatedRequest(ctidTraderAccountId, PT.UNSUBSCRIBE_SPOTS_REQ, {
-    ctidTraderAccountId,
-    symbolId: symbolIds,
-  }, isDemo);
+  symbolIds.forEach(id => stream.symbols.delete(id));
+  stream.version += 1;
+  if (stream.symbols.size === 0) {
+    stream.controller.abort();
+    spotStreams.delete(key);
+    return {};
+  }
+  await startSpotStream(ctidTraderAccountId, isDemo);
+  return {};
 }
 
 export async function getExpectedMargin(
@@ -1569,6 +1652,12 @@ export async function getTrendbars(
 // account in memory for 10 minutes (symbol definitions rarely change).
 const symbolsListCache = new Map<number, { at: number; symbols: any[] }>();
 const SYMBOLS_LIST_TTL_MS = 10 * 60 * 1000;
+
+export function clearCtraderCaches(): void {
+  accountsCache = null;
+  reconcileCache.clear();
+  symbolsListCache.clear();
+}
 
 export async function getCachedSymbolsList(ctidTraderAccountId: number, isDemo: boolean = true): Promise<any[]> {
   const hit = symbolsListCache.get(ctidTraderAccountId);

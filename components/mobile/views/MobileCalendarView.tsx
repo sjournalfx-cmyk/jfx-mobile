@@ -174,8 +174,8 @@ export const MobileCalendarView: React.FC<MobileCalendarViewProps> = ({ trades, 
           {cells.map((cell, idx) => {
             if (!cell.day) return <div key={`e-${idx}`} />;
             const hasData = (cell.count || 0) > 0;
-            const isProfit = (cell.pnl || 0) > 0;
-            const isLoss = (cell.pnl || 0) < 0;
+            const isProfit = (cell.pnl || 0) > 0.005;
+            const isLoss = (cell.pnl || 0) < -0.005;
             return (
               <div
                 key={`d-${cell.day}`}
@@ -199,8 +199,8 @@ export const MobileCalendarView: React.FC<MobileCalendarViewProps> = ({ trades, 
                     fontWeight: 900,
                     color: isProfit ? '#34d399' : isLoss ? '#f43f5e' : 'var(--jfx-accent)',
                   }}>
-                    {isProfit ? `+${currencySymbol}${Math.round(cell.pnl!)}` :
-                     isLoss   ? `-${currencySymbol}${Math.abs(Math.round(cell.pnl!))}` :
+                    {isProfit ? `+${currencySymbol}${Math.abs(cell.pnl!) >= 1000 ? Math.round(cell.pnl!) : cell.pnl!.toFixed(2)}` :
+                     isLoss   ? `-${currencySymbol}${Math.abs(cell.pnl!) >= 1000 ? Math.abs(Math.round(cell.pnl!)) : Math.abs(cell.pnl!).toFixed(2)}` :
                                 `${cell.count}T`}
                   </span>
                 )}

@@ -22,6 +22,7 @@ import { buildPsychologyInsightsPrompt, extractSectionBody, getPsychologyInsight
 import { dataService, removeTradePortfolioOverlays, isTradeInPortfolio, writeTradePortfolioOverlays, writeTradePortfolioOverlay } from './services/dataService';
 import { modalResearchService } from './services/nvidiaAiService';
 import { ToastProvider, useToast } from './components/ui/Toast';
+import { initTradingNotificationsListener } from './lib/tradingNotifications';
 import { BrandedLoader } from './components/ui/BrandedLoader';
 import { MobileBlocker } from './components/ui/MobileBlocker';
 import { OfflineBlocker, useNetworkStatus } from './components/OfflineBlocker';
@@ -48,8 +49,11 @@ import { recordSaveReceipt, type AddTradeOutcome } from './lib/saveReceipt';
 import { normalizeThemePreference } from './lib/theme';
 import { demoDailyBias, demoEASession, demoNotes, demoTrades, getDemoProfile } from './lib/demoData';
 import { resolveBridgeBackedBalance } from './lib/bridgeBalance';
-import { useCtraderLiveBalance } from './hooks/useCtraderLiveBalance';
+import { DESKTOP_BRIDGE_ENABLED } from './config/features';
+import { viewAfterPortfolioCreate } from './lib/portfolioCreation';
+import { useCtraderLiveBalance, clearCachedCtraderBalances } from './hooks/useCtraderLiveBalance';
 import { useCtraderAutoSync, requestCtraderAutoSync } from './hooks/useCtraderAutoSync';
+
 
 // Lazy load heavy components for performance
 const Analytics = safeLazy(() => import('./components/Analytics'));
@@ -64,6 +68,14 @@ const AppContent: React.FC = () => {
   });
   const [settingsTab, setSettingsTab] = useState<'profile' | 'account' | 'appearance' | 'billing' | 'security' | 'developer-tools' | 'help'>('profile');
   const { addToast } = useToast();
+
+  useEffect(() => {
+    const unsub = initTradingNotificationsListener();
+    return () => {
+      unsub();
+    };
+  }, []);
+
   const [isDemoMode, setIsDemoMode] = useLocalStorage<boolean>('jfx_demo_mode', false);
   const [showBetaSplash, setShowBetaSplash] = useState(() => {
     if (typeof window !== 'undefined') {
@@ -156,34 +168,6 @@ const AppContent: React.FC = () => {
     }
   }, []);
 
-  // Web OAuth return (?code= in URL for cTrader or Google).
-  useEffect(() => {
-    if (window.location.pathname === '/auth/callback') {
-      const searchParams = new URLSearchParams(window.location.search);
-      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-      const code = searchParams.get('code') || hashParams.get('code');
-      const err = searchParams.get('error_description') || searchParams.get('error') || hashParams.get('error_description') || hashParams.get('error');
-
-      // Clear URL synchronously
-      window.history.replaceState({}, '', '/');
-
-      void handleGoogleOAuthReturn(code, err);
-      return;
-    }
-
-    const params = new URLSearchParams(window.location.search);
-    const code = params.get('code');
-    if (!code || params.has('ctrader_ready')) return;
-
-    // ─── CRITICAL: clear the URL synchronously BEFORE the async exchange ───
-    // React 18 StrictMode runs effects twice in dev (mount → unmount → mount).
-    // Clearing the URL here means the second invocation finds no ?code= and
-    // exits via the guard above, so the single-use OAuth code is only sent once.
-    const state = params.get('state');
-    window.history.replaceState({}, '', window.location.pathname);
-    void handleOAuthCode(code, state);
-  }, [handleOAuthCode, handleGoogleOAuthReturn]);
-
   // Google OAuth return (site.jfxjournal.app://auth-callback?code=...).
   // Completes the PKCE code exchange, closes the Custom Tab and signs in.
   const handleGoogleOAuthReturn = React.useCallback(async (code: string | null, oauthError: string | null) => {
@@ -257,6 +241,50 @@ const AppContent: React.FC = () => {
       closeBrowser();
     }
   }, [addToast, loadUserData, setIsAuthenticated, setUserEmail, setUserId]);
+
+  // Web OAuth return (?code= in URL for cTrader or Google).
+  useEffect(() => {
+    if (window.location.pathname === '/auth/callback') {
+      const searchParams = new URLSearchParams(window.location.search);
+      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+      const code = searchParams.get('code') || hashParams.get('code');
+      const err = searchParams.get('error_description') || searchParams.get('error') || hashParams.get('error_description') || hashParams.get('error');
+
+      // Clear URL synchronously
+      window.history.replaceState({}, '', '/');
+
+      void handleGoogleOAuthReturn(code, err);
+      return;
+    }
+
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('code');
+    const oauthError = params.get('error') || params.get('errorCode');
+    const oauthErrorDesc = params.get('error_description') || params.get('errorMessage');
+
+    if (oauthError && !params.has('ctrader_ready')) {
+      window.history.replaceState({}, '', window.location.pathname);
+      setShowBetaSplash(false);
+      addToast({
+        type: 'info',
+        title: 'cTrader Connection Cancelled',
+        message: oauthErrorDesc || 'Authorization was cancelled or denied on cTrader.',
+        duration: 7000,
+      });
+      setCurrentView('ea-setup');
+      return;
+    }
+
+    if (!code || params.has('ctrader_ready')) return;
+
+    // ─── CRITICAL: clear the URL synchronously BEFORE the async exchange ───
+    // React 18 StrictMode runs effects twice in dev (mount → unmount → mount).
+    // Clearing the URL here means the second invocation finds no ?code= and
+    // exits via the guard above, so the single-use OAuth code is only sent once.
+    const state = params.get('state');
+    window.history.replaceState({}, '', window.location.pathname);
+    void handleOAuthCode(code, state);
+  }, [handleOAuthCode, handleGoogleOAuthReturn]);
 
   // Native deep-link OAuth return (jfxjournal://ctrader-callback?code=... or auth-callback).
   // Fired when the system browser bounces back into the installed app.
@@ -332,6 +360,10 @@ const {
   } = useData(userId, userProfile);
 
   const activeUserProfile = isDemoMode ? getDemoProfile(userProfile) : userProfile;
+
+  // Free-tier monthly limit (Infinity for paid plans) used by the usage badge
+  // near the Log Trade entry.
+  const currentPlanFeatures = PLAN_FEATURES[normalizePlan(activeUserProfile?.plan)] || PLAN_FEATURES[APP_CONSTANTS.PLANS.FREE];
   const {
     portfolios,
     activePortfolio,
@@ -383,38 +415,51 @@ const {
     const { from, to } = await removePortfolio(id);
     if (to) setTrades(prev => prev.map(t => (t.portfolio_id === from ? { ...t, portfolio_id: to } : t)));
   }, [removePortfolio, setTrades]);
-  // Link a cTrader/bridge account to afreshly-created portfolio (one account per portfolio).
+  // Link a cTrader/bridge account to a freshly-created portfolio (enforces one account per portfolio).
   const handleLinkPortfolioAccount = useCallback(async (portfolioId: string, account: { provider: string; externalAccountId?: string }) => {
+    if (account.externalAccountId) {
+      const collision = findLinkCollision(account.provider, account.externalAccountId, portfolioId);
+      if (collision) {
+        throw new Error(`That account is already linked to “${collision.name}”. Each broker account can only belong to one portfolio.`);
+      }
+    }
     await updatePortfolio(portfolioId, { accounts: [{ provider: account.provider, externalAccountId: account.externalAccountId }] });
     // Freshly linked broker account: kick off the full-history auto-import
     // immediately instead of waiting for the next 60s poll.
     if (account.provider === 'ctrader') requestCtraderAutoSync(500);
-  }, [updatePortfolio]);
-  // Create → if cTrader/bridge, jump straight to its connector (less confusion).
+  }, [updatePortfolio, findLinkCollision]);
+  const handleCtraderDisconnect = useCallback(async () => {
+    await Promise.all(portfolios.map(portfolio => {
+      const accounts = portfolio.accounts || [];
+      if (!accounts.some(account => account.provider === 'ctrader')) return Promise.resolve();
+      return updatePortfolio(portfolio.id, {
+        accounts: accounts.filter(account => account.provider !== 'ctrader'),
+      });
+    }));
+    clearCachedCtraderBalances();
+  }, [portfolios, updatePortfolio]);
+  // Create -> cTrader jumps straight to Log Trade (its empty state opens the
+  // connector); bridge keeps the legacy connector jump while it is enabled.
+
   const handleAddPortfolioAndConnect = useCallback(async (input: { name: string; description?: string; purpose?: import('./types').Portfolio['purpose']; source?: import('./types').Portfolio['source']; startingBalance?: number; currency?: string }) => {
     const created = await addPortfolio(input);
-    if ((created.source || 'manual') !== 'manual') {
-      setCurrentView('ea-setup');
-    }
+    setActivePortfolioId(created.id);
+    const nextView = viewAfterPortfolioCreate(created.source || 'manual');
+    if (nextView) setCurrentView(nextView);
     return created;
-  }, [addPortfolio]);
+  }, [addPortfolio, setActivePortfolioId]);
   const linkPortfolio = activePortfolio && (activePortfolio.source || 'manual') !== 'manual' ? activePortfolio : null;
   const activeTrades = isDemoMode ? demoTrades : portfolioTrades;
   const activeNotes = isDemoMode ? demoNotes : notes;
   const activeDailyBias = isDemoMode ? demoDailyBias : dailyBias;
   const activeEaSession = isDemoMode ? demoEASession : eaSession;
 
-  // Live cTrader broker balance for the dashboard card. Prefers the cTrader
-  // account linked to the active portfolio; falls back to the account picked
-  // in Connect & Import so a connected broker still matches the card even
-  // before linking. Disabled in demo mode (demo shows demo-session math).
+  // Live cTrader broker balance for the dashboard card. Only accounts linked
+  // to the active portfolio count; a selection made in Connect & Import must
+  // not leak a broker balance into an unrelated portfolio. Disabled in demo
+  // mode (demo shows demo-session math).
   const linkedCtraderAccountId = activePortfolio?.accounts?.find(a => a.provider === 'ctrader')?.externalAccountId ?? null;
-  const selectedCtraderAccountId = useMemo(() => {
-    try { return localStorage.getItem('jfx_ctrader_selected_account'); } catch { return null; }
-    // Re-read when the portfolio or view changes (e.g. back from ea-setup).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activePortfolio?.id, currentView]);
-  const ctraderAccountId = !isDemoMode ? (linkedCtraderAccountId ?? selectedCtraderAccountId) : null;
+  const ctraderAccountId = !isDemoMode ? linkedCtraderAccountId : null;
   const ctraderLive = useCtraderLiveBalance(ctraderAccountId);
 
   useEffect(() => {
@@ -891,8 +936,9 @@ const {
     if (isDemoMode) { blockDemoAction('Cannot save trade'); return; }
     const targetPid = activePortfolioId || defaultPortfolioId || undefined;
     const withPortfolio = (newTrade as any)?.portfolio_id ? newTrade : { ...newTrade, portfolio_id: targetPid };
-    if (userId && withPortfolio.id && targetPid) {
-      writeTradePortfolioOverlay(userId, withPortfolio.id, targetPid);
+    const overlayPid = withPortfolio.portfolio_id || targetPid;
+    if (userId && withPortfolio.id && overlayPid) {
+      writeTradePortfolioOverlay(userId, withPortfolio.id, overlayPid);
     }
     setTrades(prev => [withPortfolio, ...prev.filter(t => t.id !== withPortfolio.id)]);
   }, [isDemoMode, activePortfolioId, defaultPortfolioId, userId]);
@@ -903,8 +949,17 @@ const {
   useCtraderAutoSync({
     portfolios,
     enabled: !isDemoMode && isAuthenticated,
+    onSynced: (count, portfolioName) => {
+      addToast({
+        type: 'success',
+        title: 'cTrader synced',
+        message: `${count} new closed trade${count === 1 ? '' : 's'} added to ${portfolioName}.`,
+        duration: 4000,
+      });
+    },
     onTradeAdded: handleBrokerTradeAdded,
   });
+
 
   // Bulk broker-import sync: ONE state update for all saved rows.
   // Merges into existing rows (fixing realtime echo races) and writes overlay immediately.
@@ -1545,7 +1600,7 @@ const onDirectLogout = async () => {
   if (!userProfile || !userProfile.onboarded) {
     return <Onboarding isDarkMode={isDarkMode} onComplete={async (profile) => {
       await handleOnboardingComplete(profile);
-      setCurrentView(profile.syncMethod === 'EA_CONNECT' ? 'ea-setup' : 'dashboard');
+      setCurrentView(profile.syncMethod === 'EA_CONNECT' && DESKTOP_BRIDGE_ENABLED ? 'ea-setup' : 'dashboard');
       setTrades([]);
     }} onExploreDemo={() => {
       // Enter demo immediately; a real profile gets created when the user
@@ -1727,6 +1782,7 @@ const onDirectLogout = async () => {
           onRemovePortfolio={handleRemovePortfolio}
           onLinkPortfolioAccount={handleLinkPortfolioAccount}
           linkCollisionCheck={findLinkCollision}
+          onCtraderDisconnect={handleCtraderDisconnect}
           portfolioBalances={portfolioBalances}
           activePortfolio={activePortfolio}
           activeInitialBalance={activeInitialBalance}
@@ -1735,6 +1791,7 @@ const onDirectLogout = async () => {
           isLiveBalance={isLiveBalance}
           ctraderAccountId={ctraderAccountId}
           settingsInitialTab={settingsTab}
+          maxTradesPerMonth={currentPlanFeatures.maxTradesPerMonth}
           tradesThisMonth={tradesThisMonth}
           totalNotes={totalNotes}
           totalImages={totalImages}
@@ -1803,6 +1860,10 @@ const onDirectLogout = async () => {
                   trades={activeTrades}
                   userProfile={activeUserProfile}
                   dailyBias={activeDailyBias}
+                  activePortfolio={activePortfolio}
+                  activeInitialBalance={activeInitialBalance}
+                  currentBalance={currentBalance}
+                  balanceSource={balanceSource}
                   onAddNote={handleAddNote}
                   eaSession={activeEaSession}
                   lastKnownBridgeBalance={lastKnownBridgeBalance}
@@ -1933,6 +1994,7 @@ const onDirectLogout = async () => {
                   onLinkAccount={handleLinkPortfolioAccount}
                   linkCollisionCheck={findLinkCollision}
                   onDoneLink={() => setCurrentView('dashboard')}
+                  onCtraderDisconnect={handleCtraderDisconnect}
                   activePortfolioId={activePortfolioId}
                   defaultPortfolioId={defaultPortfolioId}
                   activePortfolioName={activePortfolio?.name}
@@ -1945,7 +2007,7 @@ const onDirectLogout = async () => {
                   userEmail={userEmail}
                   onUpdateProfile={handleUpdateProfile}
                   onLogout={onLogout}
-                  tradesThisMonth={tradesThisMonth}
+           tradesThisMonth={tradesThisMonth}
                   totalNotes={totalNotes}
                   totalImages={totalImages}
                   tradesCount={activeTrades.length}

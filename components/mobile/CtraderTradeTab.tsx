@@ -1,7 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Lock, Minus, Plus, RefreshCw } from 'lucide-react';
+import { ChevronDown, Loader2, Lock, Minus, Plus } from 'lucide-react';
 import { useToast } from '../ui/Toast';
 import { haptic } from '../../lib/haptics';
+import { evaluateTicketRisk, pipSizeFor } from '../../lib/orderTicketMath';
+import {
+  notifyElapsedLockChanges,
+  notifyLockBlock,
+  notifyPositionOpened,
+  handleExecutionFailure,
+  notifyTradeContextBusy,
+  syncNativeLockChangeNotifications,
+} from '../../lib/tradingNotifications';
 import { useCtraderSymbols, type CtraderQuoteSymbol } from '../../hooks/useCtraderSymbols';
 import {
   bumpLockStat,
@@ -9,7 +18,9 @@ import {
   dayKeyInTz,
   evaluateLocks,
   isRuleActive,
+  normalizePortfolioLocks,
   readPortfolioLocks,
+  writePortfolioLocks,
 } from '../../lib/tradingLocks';
 
 interface CtraderTradeTabProps {
@@ -34,20 +45,23 @@ interface CtraderTradeTabProps {
   timezone?: string;
 }
 
-const VOLUME_STEPS: { delta: number; label: string }[] = [
-  { delta: -0.5, label: '-0.5' },
-  { delta: -0.1, label: '-0.1' },
-  { delta: -0.01, label: '-0.01' },
-  { delta: 0.01, label: '+0.01' },
-  { delta: 0.1, label: '+0.1' },
-  { delta: 0.5, label: '+0.5' },
-];
+/** Quick-pick sizes (lots) shown as chips under the size field. */
+const VOLUME_PRESETS = [0.01, 0.05, 0.1, 0.5, 1];
+
+const toDisplayPrice = (value: number | null | undefined, digits: number): number | null => {
+  if (value === null || value === undefined || !Number.isFinite(value)) return null;
+  // cTrader wire values are scaled integers. For JPY pairs (digits=3),
+  // cTrader Open API standardizes spot prices to 5 decimals (e.g. 15726200 for 157.262).
+  // If digits === 3 and value > 1_000_000, scale by 10^5 instead of 10^3.
+  if (digits === 3 && value > 1_000_000) {
+    return value / 100000;
+  }
+  return value / Math.pow(10, digits);
+};
 
 const formatPrice = (value: number | null | undefined, digits: number): string => {
-  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  // Spot wire values are scaled integers — normalize by the symbol's digits.
-  const human = value / Math.pow(10, digits);
-  if (!Number.isFinite(human)) return '—';
+  const human = toDisplayPrice(value, digits);
+  if (human === null || !Number.isFinite(human)) return '—';
   return human.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
 };
 
@@ -105,10 +119,21 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
   const [bid, setBid] = useState<number | null>(null);
   const [ask, setAsk] = useState<number | null>(null);
   const [volume, setVolume] = useState(0.01);
+  // Armed side of the ticket — drives the accent, the CTA and the price the
+  // stop/target distances are measured from (buy fills at ask, sell at bid).
+  const [side, setSide] = useState<'buy' | 'sell'>('buy');
+  // Text mirror of `volume` so the field can be typed into freely.
+  const [volumeDraft, setVolumeDraft] = useState('0.01');
   const [stopLoss, setStopLoss] = useState<string>('');
   const [takeProfit, setTakeProfit] = useState<string>('');
   const [isPlacing, setIsPlacing] = useState<null | 'buy' | 'sell'>(null);
   const [lastResult, setLastResult] = useState<string | null>(null);
+
+  /** Haptic + action helper for every tappable control in the ticket. */
+  const press = useCallback((fn: () => void) => () => {
+    try { haptic.selection(); } catch {}
+    fn();
+  }, []);
 
   const activeSymbol = useMemo(
     () => symbols.find((s) => Number(s.symbolId) === Number(symbolId)) ?? null,
@@ -133,17 +158,49 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
     if (numericAccountId === null) setInternalSymbolId(null);
   }, [numericAccountId]);
 
-  // Trading locks for this portfolio (per-portfolio rules, fail-open).
+  // Trading locks for this portfolio. Cloud is the source of truth; the
+  // local cache is the fallback and the newest updatedAt wins the merge.
   const [locks, setLocks] = useState(() => readPortfolioLocks(portfolioId));
   useEffect(() => {
-    setLocks(readPortfolioLocks(portfolioId));
-  }, [portfolioId]);
+    let alive = true;
+    if (portfolioId) notifyElapsedLockChanges(portfolioId, addToast);
+    const local = readPortfolioLocks(portfolioId);
+    if (portfolioId) syncNativeLockChangeNotifications(portfolioId, local);
+    setLocks(local);
+    if (!portfolioId) {
+      return () => {
+        alive = false;
+      };
+    }
+    void (async () => {
+      try {
+        const m = await import('../../services/dataService');
+        const remote = await m.dataService.loadPortfolioLocks(portfolioId);
+        if (!alive || !remote) return;
+        const currentLocal = readPortfolioLocks(portfolioId);
+        const remoteAt = Date.parse(remote.updatedAt || '') || 0;
+        const localAt = Date.parse(currentLocal.updatedAt || '') || 0;
+        if (remoteAt > localAt) {
+          const normalized = normalizePortfolioLocks(remote);
+          writePortfolioLocks(portfolioId, normalized);
+          syncNativeLockChangeNotifications(portfolioId, normalized);
+          setLocks(normalized);
+        }
+      } catch {
+        // Cloud unavailable: keep the local cache.
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [addToast, portfolioId]);
 
   // Fills opened today (account scope) for the max-trades rule.
-  const [fillsToday, setFillsToday] = useState(0);
+  // null = unknown; never treat a failed count as zero.
+  const [fillsToday, setFillsToday] = useState<number | null>(null);
   const refreshFills = useCallback(async () => {
     if (numericAccountId === null) {
-      setFillsToday(0);
+      setFillsToday(null);
       return;
     }
     const n = await countOpensToday(numericAccountId, isDemo, timezone);
@@ -155,8 +212,8 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
 
   // Current selection against the locks (drives button lock states + banner).
   const lockVerdict = useMemo(
-    () => evaluateLocks(locks, { symbolId, volumeLots: volume, fillsToday }),
-    [locks, symbolId, volume, fillsToday]
+    () => evaluateLocks(locks, { symbolId, volumeLots: volume, fillsToday, timezone }),
+    [locks, symbolId, volume, fillsToday, timezone]
   );
   const anyLockActive =
     isRuleActive(locks.pairWhitelist) || isRuleActive(locks.maxTrades) || isRuleActive(locks.lotGuard);
@@ -198,16 +255,26 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
     };
   }, [numericAccountId, symbolId, isDemo]);
 
+  const setVolumeValue = useCallback((next: number) => {
+    const clamped = Math.max(0.01, Math.min(100, Math.round(next * 100) / 100));
+    setVolume(clamped);
+    setVolumeDraft(clamped.toFixed(2));
+  }, []);
+
   const adjustVolume = useCallback((delta: number) => {
     try {
       haptic.selection();
     } catch {}
-    setVolume((prev) => {
-      const next = Math.round((prev + delta) * 1000) / 1000;
-      if (next < 0.01) return 0.01;
-      if (next > 100) return 100;
-      return next;
-    });
+    setVolumeValue(volume + delta);
+  }, [volume, setVolumeValue]);
+
+  const onVolumeDraftChange = useCallback((text: string) => {
+    const cleaned = text.replace(/[^0-9.]/g, '');
+    setVolumeDraft(cleaned);
+    const parsed = Number(cleaned);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      setVolume(Math.max(0.01, Math.min(100, parsed)));
+    }
   }, []);
 
   const stepPrice = useCallback(
@@ -228,17 +295,37 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
 
   const placeOrder = useCallback(
     async (side: 'buy' | 'sell') => {
+      if (isPlacing) {
+        notifyTradeContextBusy();
+        return;
+      }
       if (numericAccountId === null || symbolId === null) return;
       if (isDemoMode) {
         addToast({ type: 'info', title: 'Demo mode', message: 'Live cTrader orders are disabled in demo mode.', duration: 4000 });
         return;
       }
       // Trading locks gate NEW risk only — closes and SL/TP edits never pass here.
-      const verdict = evaluateLocks(locks, { symbolId, volumeLots: volume, fillsToday });
+      const verdict = evaluateLocks(locks, { symbolId, volumeLots: volume, fillsToday, timezone });
       if (verdict.allowed === false) {
         bumpLockStat(portfolioId, dayKeyInTz(Date.now(), timezone), 'blocks');
         setLastResult(`Locked: ${verdict.message}`);
-        addToast({ type: 'error', title: 'Blocked by trading lock', message: `${verdict.message} Adjust in Rules & Checklists.`, duration: 5000 });
+        notifyLockBlock(
+          {
+            rule: verdict.rule,
+            message: verdict.message,
+            context: {
+              reason: verdict.reason,
+              maxPerDay: locks.maxTrades?.maxPerDay,
+              fillsToday,
+              minLots: locks.lotGuard?.minLots,
+              maxLots: locks.lotGuard?.maxLots,
+              volumeLots: volume,
+            },
+            symbolName: activeSymbol?.symbolName,
+            volumeLots: volume,
+          },
+          { addToast }
+        );
         return;
       }
       setIsPlacing(side);
@@ -258,25 +345,47 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
           isDemo,
           comment: 'jfx-mobile',
         });
+        const currentPrice = side === 'buy' ? ask : bid;
+        const currentHuman = currentPrice !== null && currentPrice !== undefined && resolvedDigits !== null ? toDisplayPrice(currentPrice, resolvedDigits) : null;
+        const currentPriceFormatted = currentHuman !== null && resolvedDigits !== null ? currentHuman.toFixed(resolvedDigits) : undefined;
+        notifyPositionOpened({
+          symbol: activeSymbol?.symbolName ?? `#${symbolId}`,
+          side,
+          volume,
+          price: currentPriceFormatted,
+        });
         const msg = `${side === 'buy' ? 'Buy' : 'Sell'} ${volume.toFixed(2)} ${activeSymbol?.symbolName ?? ''} placed`;
         setLastResult(msg);
-        addToast({ type: 'success', title: 'Order sent', message: msg, duration: 4000 });
         void refreshFills();
       } catch (e: any) {
         const msg = e?.message || 'Order failed. Check connection and retry.';
         setLastResult(msg);
-        addToast({ type: 'error', title: 'Order failed', message: msg, duration: 5000 });
+        if (e?.code === 'locked_by_rule' || e?.data?.error === 'locked_by_rule') {
+          notifyLockBlock(
+            {
+              rule: e.data?.rule,
+              message: msg,
+              context: e.data?.context,
+              symbolName: activeSymbol?.symbolName,
+              volumeLots: volume,
+              portfolioName: e.data?.portfolioName,
+            },
+            { addToast }
+          );
+          return;
+        }
+        handleExecutionFailure(e, { symbol: activeSymbol?.symbolName, volume });
       } finally {
         setIsPlacing(null);
       }
     },
-    [numericAccountId, symbolId, volume, stopLoss, takeProfit, isDemo, isDemoMode, activeSymbol, addToast, locks, fillsToday, portfolioId, timezone, refreshFills]
+    [numericAccountId, symbolId, volume, stopLoss, takeProfit, isDemo, isDemoMode, activeSymbol, addToast, locks, fillsToday, portfolioId, timezone, refreshFills, isPlacing, ask, bid, resolvedDigits]
   );
 
   if (numericAccountId === null) {
     return (
-      <div className="px-4 pt-4 pb-28">
-        <div className="p-5 rounded-2xl border bg-[#0a0a0a] border-zinc-800/80 text-center">
+      <div className="px-4 pt-6 pb-28">
+        <div className="p-6 rounded-2xl bg-zinc-900/30 text-center">
           <p className="text-[15px] font-bold text-white">No cTrader account linked</p>
           <p className="text-[12px] text-zinc-500 mt-1">Link this portfolio to trade live from here.</p>
           <button
@@ -286,7 +395,7 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
               } catch {}
               onGoConnect?.();
             }}
-            className="mt-3 h-11 px-5 rounded-xl bg-[#FF4F01] text-white text-xs font-bold active:scale-95 transition-all"
+            className="mt-4 h-11 px-5 rounded-xl bg-[#FF4F01] text-white text-xs font-bold active:scale-95 transition-all shadow-md shadow-[#FF4F01]/20"
           >
             Connect cTrader
           </button>
@@ -297,182 +406,340 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
 
   const midRaw = bid ?? ask;
   // Human-price seed for the SL/TP steppers (null until digits resolve).
-  const mid = resolvedDigits === null || midRaw === null || midRaw === undefined ? null : midRaw / Math.pow(10, resolvedDigits);
+  const mid = resolvedDigits === null || midRaw === null || midRaw === undefined ? null : toDisplayPrice(midRaw, resolvedDigits);
+
+  // Live prices as human values — a buy fills at ask, a sell at bid.
+  const bidHuman = resolvedDigits === null || bid === null ? null : toDisplayPrice(bid, resolvedDigits);
+  const askHuman = resolvedDigits === null || ask === null ? null : toDisplayPrice(ask, resolvedDigits);
+  const entryPrice = side === 'buy' ? askHuman : bidHuman;
+  const pipSize = pipSizeFor(activeSymbol?.symbolName, resolvedDigits);
+  const stopPrice = stopLoss.trim() === '' ? null : Number(stopLoss);
+  const targetPrice = takeProfit.trim() === '' ? null : Number(takeProfit);
+  const risk = evaluateTicketRisk({
+    side,
+    entry: entryPrice,
+    stopLoss: stopPrice,
+    takeProfit: targetPrice,
+    pipSize,
+  });
+  // FX pairs are quoted in pips; indices/metals/crypto in plain price steps.
+  const symbolKey = (activeSymbol?.symbolName || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const distanceUnit =
+    /^[A-Z]{6}$/.test(symbolKey) && (resolvedDigits === 5 || resolvedDigits === 3) ? 'pips' : 'points';
+
+  const spreadInfo = useMemo(() => {
+    if (bidHuman === null || askHuman === null || resolvedDigits === null) return null;
+    const diff = Math.max(0, askHuman - bidHuman);
+    if (pipSize > 0) {
+      const pips = diff / pipSize;
+      return `${pips.toFixed(1)} ${distanceUnit}`;
+    }
+    return `${diff.toFixed(resolvedDigits)} ${distanceUnit}`;
+  }, [bidHuman, askHuman, resolvedDigits, pipSize, distanceUnit]);
 
   return (
-    <div className={`px-4 pt-3 bg-[#000000] ${compact ? 'pb-4' : 'pb-28'}`}>
-      {/* Symbol header */}
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0 flex-1">
-          <label htmlFor="ctrader-trade-symbol" className="sr-only">
-            Trading symbol
-          </label>
-          <select
-            id="ctrader-trade-symbol"
-            value={symbolId ?? ''}
-            onChange={(e) => setSymbolId(e.target.value === '' ? null : Number(e.target.value))}
-            className="w-full bg-transparent text-[20px] font-black tracking-tight leading-tight text-white truncate outline-none"
+    <div className={`px-4 pt-2 bg-[#000000] ${compact ? 'pb-4' : 'pb-28'}`}>
+      {/* Standalone Symbol Header (only shown if not in compact detail view) */}
+      {!compact && (
+        <div className="flex items-center justify-between pb-3 pt-1">
+          <div className="relative min-w-0 flex-1">
+            <select
+              id="ctrader-trade-symbol"
+              value={symbolId ?? ''}
+              onChange={(e) => setSymbolId(e.target.value === '' ? null : Number(e.target.value))}
+              aria-label="Select trading instrument"
+              className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
+            >
+              {symbols.map((s) => (
+                <option key={s.symbolId} value={s.symbolId} className="bg-black text-white">
+                  {s.symbolName} — {s.description || s.symbolName}
+                </option>
+              ))}
+            </select>
+            <div className="flex items-center gap-1.5">
+              <span className="text-[20px] font-black tracking-tight text-white truncate leading-tight">
+                {activeSymbol?.symbolName ?? 'Select symbol'}
+              </span>
+              <ChevronDown size={16} className="text-zinc-500 shrink-0" />
+            </div>
+            <p className="text-[12px] font-medium text-zinc-500 truncate mt-0.5">
+              {isLoadingSymbols
+                ? 'Loading symbols…'
+                : activeSymbol?.description || (activeSymbol?.symbolName ?? 'Market ticket')}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {symbolsError && <p className="mb-2 text-[12px] font-medium text-rose-400">{symbolsError}</p>}
+
+      {/* Borderless Diagonal Split Buy & Sell Card */}
+      <div className="relative w-full h-24 rounded-2xl overflow-hidden select-none">
+        {/* SELL Button (Red Half) */}
+        <button
+          type="button"
+          onClick={press(() => setSide('sell'))}
+          aria-pressed={side === 'sell'}
+          aria-label={`Sell ${activeSymbol?.symbolName ?? ''} at ${resolvedDigits === null ? 'market' : formatPrice(bid, resolvedDigits)}`}
+          className={`absolute inset-0 flex flex-col justify-center items-start pl-7 text-left transition-all active:scale-[0.99] touch-manipulation ${
+            side === 'sell'
+              ? 'bg-[#DC2626] text-white z-10'
+              : 'bg-[#991B1B] text-white/80 hover:bg-[#B91C1C]'
+          }`}
+          style={{ clipPath: 'polygon(0 0, 61% 0, 39% 100%, 0 100%)' }}
+        >
+          <span className="text-[28px] font-black tracking-tight leading-none">
+            Sell
+          </span>
+          <span className="text-[13px] font-bold tabular-nums text-white/95 mt-1.5">
+            {resolvedDigits === null ? '—' : formatPrice(bid, resolvedDigits)}
+          </span>
+        </button>
+
+        {/* BUY Button (Blue Half) */}
+        <button
+          type="button"
+          onClick={press(() => setSide('buy'))}
+          aria-pressed={side === 'buy'}
+          aria-label={`Buy ${activeSymbol?.symbolName ?? ''} at ${resolvedDigits === null ? 'market' : formatPrice(ask, resolvedDigits)}`}
+          className={`absolute inset-0 flex flex-col justify-center items-end pr-7 text-right transition-all active:scale-[0.99] touch-manipulation ${
+            side === 'buy'
+              ? 'bg-[#2563EB] text-white z-10'
+              : 'bg-[#1E40AF] text-white/80 hover:bg-[#1D4ED8]'
+          }`}
+          style={{ clipPath: 'polygon(60.5% 0, 100% 0, 100% 100%, 38.5% 100%)' }}
+        >
+          <span className="text-[28px] font-black tracking-tight leading-none">
+            Buy
+          </span>
+          <span className="text-[13px] font-bold tabular-nums text-white/95 mt-1.5">
+            {resolvedDigits === null ? '—' : formatPrice(ask, resolvedDigits)}
+          </span>
+        </button>
+      </div>
+
+      {/* Spread Indicator */}
+      {spreadInfo && (
+        <div className="mt-2 flex items-center justify-center">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/[0.04] text-[10px] font-semibold text-zinc-400 tabular-nums">
+            <span className="w-1 h-1 rounded-full bg-zinc-500" />
+            Spread: {spreadInfo}
+          </span>
+        </div>
+      )}
+
+      {/* Order Size Section */}
+      <div className="mt-3.5 rounded-2xl bg-zinc-900/30 p-4">
+        <div className="flex items-center justify-between mb-2.5">
+          <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">
+            Order Size
+          </span>
+          <span className="text-[11px] font-semibold text-zinc-400">
+            {volume.toFixed(2)} {volume === 1 ? 'Lot' : 'Lots'}
+          </span>
+        </div>
+
+        {/* Stepper bar */}
+        <div className="flex items-center justify-between gap-3 bg-black/50 rounded-xl p-1.5">
+          <button
+            type="button"
+            onClick={() => adjustVolume(-0.01)}
+            disabled={volume <= 0.01}
+            aria-label="Decrease lot size"
+            className="h-11 w-11 grid place-items-center rounded-lg bg-white/[0.05] hover:bg-white/[0.08] text-zinc-200 active:scale-95 disabled:opacity-20 transition-all touch-manipulation"
           >
-            {symbols.map((s) => (
-              <option key={s.symbolId} value={s.symbolId} className="bg-black text-white">
-                {s.symbolName}
-              </option>
-            ))}
-          </select>
-          <p className="text-[12px] font-medium text-zinc-500 truncate mt-0.5">
-            {isLoadingSymbols
-              ? 'Loading symbols…'
-              : activeSymbol?.description || `${activeSymbol?.symbolName ?? 'Select a symbol'}${isDemo ? ' · Demo' : ' · Live'}`}
-          </p>
+            <Minus size={16} />
+          </button>
+          <div className="flex-1 text-center">
+            <input
+              id="ctrader-volume-input"
+              name="volume"
+              inputMode="decimal"
+              value={volumeDraft}
+              onChange={(e) => onVolumeDraftChange(e.target.value)}
+              onBlur={() => setVolumeDraft(volume.toFixed(2))}
+              aria-label="Order volume in lots"
+              className="w-full bg-transparent text-center text-[22px] font-black tabular-nums text-white outline-none focus:text-[#FF4F01] transition-colors"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => adjustVolume(0.01)}
+            disabled={volume >= 100}
+            aria-label="Increase lot size"
+            className="h-11 w-11 grid place-items-center rounded-lg bg-white/[0.05] hover:bg-white/[0.08] text-zinc-200 active:scale-95 disabled:opacity-20 transition-all touch-manipulation"
+          >
+            <Plus size={16} />
+          </button>
         </div>
-        <button
-          onClick={() => {
-            try {
-              haptic.selection();
-            } catch {}
-            refreshSymbols();
-          }}
-          aria-label="Refresh symbols"
-          className="p-2 rounded-xl text-zinc-400 active:scale-95 active:bg-zinc-900 shrink-0"
-        >
-          <RefreshCw size={20} />
-        </button>
+
+        {/* Quick presets */}
+        <div className="mt-2.5 grid grid-cols-5 gap-1.5">
+          {VOLUME_PRESETS.map((preset) => {
+            const isActive = Math.abs(volume - preset) < 0.001;
+            return (
+              <button
+                key={preset}
+                type="button"
+                onClick={press(() => setVolumeValue(preset))}
+                aria-pressed={isActive}
+                className={`h-6 rounded-md text-[11px] font-bold transition-all active:scale-95 touch-manipulation ${
+                  isActive
+                    ? 'bg-[#FF4F01]/15 text-[#FF7A38] font-black'
+                    : 'bg-white/[0.04] hover:bg-white/[0.07] text-zinc-400'
+                }`}
+              >
+                {preset}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
-      {symbolsError && <p className="mt-2 text-[12px] font-medium text-rose-400">{symbolsError}</p>}
-
-      {/* Market Execution title */}
-      <div className="mt-4">
-        <p className="text-center text-[17px] font-medium text-white">Market Execution</p>
-        <div className="mt-1 h-px bg-zinc-800 relative">
-          <div className="absolute right-0 -top-[5px] w-0 h-0 border-l-[10px] border-l-transparent border-b-[6px] border-b-zinc-800" />
+      {/* Protection (Risk Management) */}
+      <div className="mt-3.5 rounded-2xl bg-zinc-900/30 p-4">
+        <div className="flex items-center justify-between mb-3">
+          <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">
+            Protection
+          </span>
+          {risk.ratio !== null ? (
+            <span className="px-2 py-0.5 rounded-full bg-white/[0.05] text-zinc-300 text-[10px] font-semibold uppercase tracking-wider">
+              1 : {risk.ratio.toFixed(2)} R:R
+            </span>
+          ) : (
+            <span className="text-[11px] font-medium text-zinc-600">Optional</span>
+          )}
         </div>
-      </div>
 
-      {/* Volume ladder */}
-      <div className="mt-3 border-b border-zinc-800/80 pb-3">
-        <div className="flex items-center justify-between gap-1">
-          {VOLUME_STEPS.slice(0, 3).map((s) => (
+        {/* Stop Loss */}
+        <div className="flex items-center justify-between gap-3 py-1.5">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <span className="px-1.5 py-0.5 rounded bg-white/[0.05] text-[10px] font-bold uppercase text-zinc-400">
+                SL
+              </span>
+              <label htmlFor="ctrader-sl-input" className="text-[13px] font-semibold text-zinc-300">
+                Stop Loss
+              </label>
+            </div>
+            {risk.stopDistance !== null ? (
+              <span className={`block text-[11px] font-medium tabular-nums mt-0.5 ${
+                risk.stopSideValid ? 'text-zinc-500' : 'text-rose-400'
+              }`}>
+                {risk.stopDistance.toFixed(1)} {distanceUnit}
+              </span>
+            ) : (
+              <span className="block text-[11px] text-zinc-600 mt-0.5">Not set</span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 bg-black/50 rounded-xl p-1">
             <button
-              key={s.label}
-              onClick={() => adjustVolume(s.delta)}
-              className="flex-1 py-2 text-[15px] font-medium text-zinc-400 active:scale-95 active:text-white touch-manipulation"
+              type="button"
+              onClick={() => stepPrice(setStopLoss, -1, mid)}
+              aria-label="Decrease stop loss"
+              className="h-9 w-9 grid place-items-center rounded-lg bg-white/[0.05] hover:bg-white/[0.08] text-zinc-300 active:scale-95 touch-manipulation transition-all"
             >
-              {s.label}
+              <Minus size={14} />
             </button>
-          ))}
-          <span className="flex-1 text-center py-2 text-[19px] font-black text-white tabular-nums">{volume.toFixed(2)}</span>
-          {VOLUME_STEPS.slice(3).map((s) => (
+            <input
+              id="ctrader-sl-input"
+              name="stopLoss"
+              inputMode="decimal"
+              placeholder="Price"
+              value={stopLoss}
+              onChange={(e) => setStopLoss(e.target.value.replace(/[^0-9.]/g, ''))}
+              className="w-24 text-center bg-transparent text-[14px] font-bold tabular-nums text-white placeholder:text-zinc-700 outline-none"
+            />
             <button
-              key={s.label}
-              onClick={() => adjustVolume(s.delta)}
-              className="flex-1 py-2 text-[15px] font-medium text-[#5b8def] active:scale-95 touch-manipulation"
+              type="button"
+              onClick={() => stepPrice(setStopLoss, 1, mid)}
+              aria-label="Increase stop loss"
+              className="h-9 w-9 grid place-items-center rounded-lg bg-white/[0.05] hover:bg-white/[0.08] text-zinc-300 active:scale-95 touch-manipulation transition-all"
             >
-              {s.label}
+              <Plus size={14} />
             </button>
-          ))}
+          </div>
+        </div>
+
+        {/* Subtle Separator */}
+        <div className="my-2 h-px bg-white/[0.03]" />
+
+        {/* Take Profit */}
+        <div className="flex items-center justify-between gap-3 py-1.5">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <span className="px-1.5 py-0.5 rounded bg-white/[0.05] text-[10px] font-bold uppercase text-zinc-400">
+                TP
+              </span>
+              <label htmlFor="ctrader-tp-input" className="text-[13px] font-semibold text-zinc-300">
+                Take Profit
+              </label>
+            </div>
+            {risk.targetDistance !== null ? (
+              <span className={`block text-[11px] font-medium tabular-nums mt-0.5 ${
+                risk.targetSideValid ? 'text-zinc-500' : 'text-rose-400'
+              }`}>
+                {risk.targetDistance.toFixed(1)} {distanceUnit}
+              </span>
+            ) : (
+              <span className="block text-[11px] text-zinc-600 mt-0.5">Not set</span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 bg-black/50 rounded-xl p-1">
+            <button
+              type="button"
+              onClick={() => stepPrice(setTakeProfit, -1, mid)}
+              aria-label="Decrease take profit"
+              className="h-9 w-9 grid place-items-center rounded-lg bg-white/[0.05] hover:bg-white/[0.08] text-zinc-300 active:scale-95 touch-manipulation transition-all"
+            >
+              <Minus size={14} />
+            </button>
+            <input
+              id="ctrader-tp-input"
+              name="takeProfit"
+              inputMode="decimal"
+              placeholder="Price"
+              value={takeProfit}
+              onChange={(e) => setTakeProfit(e.target.value.replace(/[^0-9.]/g, ''))}
+              className="w-24 text-center bg-transparent text-[14px] font-bold tabular-nums text-white placeholder:text-zinc-700 outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => stepPrice(setTakeProfit, 1, mid)}
+              aria-label="Increase take profit"
+              className="h-9 w-9 grid place-items-center rounded-lg bg-white/[0.05] hover:bg-white/[0.08] text-zinc-300 active:scale-95 touch-manipulation transition-all"
+            >
+              <Plus size={14} />
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* Bid / Ask */}
-      <div className="mt-3 flex items-center justify-center gap-10">
-        <span className="text-[26px] font-black tabular-nums text-[#e5484d]">{resolvedDigits === null ? '—' : formatPrice(bid, resolvedDigits)}</span>
-        <span className="text-[26px] font-black tabular-nums text-[#e5484d]">{resolvedDigits === null ? '—' : formatPrice(ask, resolvedDigits)}</span>
-      </div>
-
-      {/* SL / TP steppers */}
-      <div className="mt-4 flex items-center justify-between">
-        <button
-          onClick={() => stepPrice(setStopLoss, -1, mid)}
-          aria-label="Decrease stop loss"
-          className="w-10 h-10 flex items-center justify-center text-zinc-400 active:scale-95 text-[22px] font-light touch-manipulation"
-        >
-          <Minus size={18} />
-        </button>
-        <button
-          onClick={() => {
-            const el = document.getElementById('ctrader-sl-input');
-            el?.focus();
-          }}
-          className="text-[16px] font-medium text-zinc-400 tracking-wide"
-        >
-          SL <span className="text-zinc-200 tabular-nums ml-1">{stopLoss === '' ? '' : stopLoss}</span>
-        </button>
-        <button
-          onClick={() => stepPrice(setStopLoss, 1, mid)}
-          aria-label="Increase stop loss"
-          className="w-10 h-10 flex items-center justify-center text-[#5b8def] active:scale-95 text-[22px] font-light touch-manipulation"
-        >
-          <Plus size={18} />
-        </button>
-        <button
-          onClick={() => stepPrice(setTakeProfit, -1, mid)}
-          aria-label="Decrease take profit"
-          className="w-10 h-10 flex items-center justify-center text-zinc-400 active:scale-95 text-[22px] font-light touch-manipulation"
-        >
-          <Minus size={18} />
-        </button>
-        <button
-          onClick={() => {
-            const el = document.getElementById('ctrader-tp-input');
-            el?.focus();
-          }}
-          className="text-[16px] font-medium text-zinc-400 tracking-wide"
-        >
-          TP <span className="text-zinc-200 tabular-nums ml-1">{takeProfit === '' ? '' : takeProfit}</span>
-        </button>
-        <button
-          onClick={() => stepPrice(setTakeProfit, 1, mid)}
-          aria-label="Increase take profit"
-          className="w-10 h-10 flex items-center justify-center text-[#5b8def] active:scale-95 text-[22px] font-light touch-manipulation"
-        >
-          <Plus size={18} />
-        </button>
-      </div>
-      <div className="mt-2 grid grid-cols-2 gap-2">
-        <div>
-          <label htmlFor="ctrader-sl-input" className="sr-only">
-            Stop loss price
-          </label>
-          <input
-            id="ctrader-sl-input"
-            name="stopLoss"
-            inputMode="decimal"
-            placeholder="SL price (optional)"
-            value={stopLoss}
-            onChange={(e) => setStopLoss(e.target.value.replace(/[^0-9.]/g, ''))}
-            className="w-full h-11 rounded-lg border bg-[#000000] border-[#27272a] px-3 text-[13px] tabular-nums text-white placeholder:text-zinc-600 outline-none focus:border-[#FF4F01]"
-          />
-        </div>
-        <div>
-          <label htmlFor="ctrader-tp-input" className="sr-only">
-            Take profit price
-          </label>
-          <input
-            id="ctrader-tp-input"
-            name="takeProfit"
-            inputMode="decimal"
-            placeholder="TP price (optional)"
-            value={takeProfit}
-            onChange={(e) => setTakeProfit(e.target.value.replace(/[^0-9.]/g, ''))}
-            className="w-full h-11 rounded-lg border bg-[#000000] border-[#27272a] px-3 text-[13px] tabular-nums text-white placeholder:text-zinc-600 outline-none focus:border-[#FF4F01]"
-          />
-        </div>
-      </div>
-
-      {/* Warning */}
-      <p className="mt-6 text-center text-[13px] leading-relaxed text-zinc-400 px-2">
-        Attention! The trade will be executed at market conditions, difference with requested price may be significant!
-      </p>
-
-      {lastResult && <p className="mt-3 text-center text-[12px] font-medium text-zinc-400 px-4">{lastResult}</p>}
+      {lastResult && (
+        <p className="mt-3 text-center text-[12px] font-medium text-zinc-300 px-4">{lastResult}</p>
+      )}
 
       {lockVerdict.allowed === false && (
-        <div className="mt-3 flex items-center gap-2 rounded-xl border border-amber-500/25 bg-amber-500/10 px-3 py-2.5">
-          <Lock size={14} className="text-amber-300 shrink-0" />
-          <p className="text-[11px] font-bold text-amber-200 leading-snug">
-            Locked: {lockVerdict.message} Adjust in Rules &amp; Checklists.
-          </p>
+        <div className="mt-3 flex items-start gap-2 rounded-xl bg-amber-500/10 px-3 py-2.5">
+          <Lock size={14} className="text-amber-300 shrink-0 mt-0.5" />
+          <div className="min-w-0 flex-1">
+            <p className="text-[11px] font-bold text-amber-200 leading-snug">
+              {lockVerdict.reason === 'count_unavailable'
+                ? lockVerdict.message
+                : `Locked: ${lockVerdict.message} Adjust in Rules & Checklists.`}
+            </p>
+            {lockVerdict.reason === 'count_unavailable' && (
+              <button
+                type="button"
+                onClick={() => void refreshFills()}
+                className="mt-1.5 text-[11px] font-black text-amber-200 underline active:scale-95"
+              >
+                Retry
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -497,7 +764,7 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
       </div>
       {anyLockActive && lockVerdict.allowed && (
         <p className="mt-2 text-center text-[10px] font-medium text-zinc-600">
-          Trading locks on for this portfolio · {fillsToday} trade(s) opened today
+          Trading locks on for this portfolio · {fillsToday ?? '…'} trade(s) opened today
         </p>
       )}
     </div>

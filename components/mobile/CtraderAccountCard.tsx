@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo } from 'react';
 import { haptic } from '../../lib/haptics';
 import { CtraderPositionRow } from '../CtraderPositionRow';
 import { useCtraderSpots } from '../../hooks/useCtraderSpots';
+import { requestCtraderAutoSync } from '../../hooks/useCtraderAutoSync';
 import { calculateLivePositionProfit } from '../../lib/ctraderPnl';
+import { notifyPositionClosed, notifyPositionModified, notifyMarginWarning, handleExecutionFailure } from '../../lib/tradingNotifications';
 import type { CtraderQuoteSymbol } from '../../hooks/useCtraderSymbols';
-import type { CtraderDeal, CtraderPosition } from '../../services/ctraderService';
+import { refreshCtraderLive, useCtraderLive } from '../../lib/ctraderLiveStore';
 
 interface CtraderAccountCardProps {
   ctidAccountId?: string | null;
@@ -13,8 +15,6 @@ interface CtraderAccountCardProps {
   onGoConnect?: () => void;
 }
 
-const THIRTY_DAYS_MS = 30 * 24 * 3600 * 1000;
-
 const symbolNameFor = (p: { symbol?: unknown; symbolId?: unknown }, symbols: CtraderQuoteSymbol[]): string => {
   if (typeof p.symbol === 'string' && p.symbol && Number.isNaN(Number(p.symbol))) return p.symbol;
   const targetId = p.symbolId !== undefined ? p.symbolId : p.symbol;
@@ -22,7 +22,7 @@ const symbolNameFor = (p: { symbol?: unknown; symbolId?: unknown }, symbols: Ctr
     const found = symbols.find((s) => String(s.symbolId) === String(targetId));
     if (found?.symbolName) return found.symbolName;
   }
-  return String(p.symbol || 'EURUSD');
+  return p.symbol ? String(p.symbol) : 'Unknown';
 };
 
 const digitsFor = (symbolId: number, symbols: CtraderQuoteSymbol[]): number | undefined => {
@@ -32,8 +32,8 @@ const digitsFor = (symbolId: number, symbols: CtraderQuoteSymbol[]): number | un
 
 /**
  * MT5-style Trade tab: account summary (broker, leverage, balance row) plus
- * Positions / Closed Positions tabs. Market execution lives only in the
- * quote-tap detail page — closes and SL/TP edits stay available here.
+ * the opened positions list (pending orders inline). Market execution lives
+ * only in the quote-tap detail page — closes and SL/TP edits stay available here.
  */
 export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
   ctidAccountId,
@@ -46,71 +46,64 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
     return Number.isFinite(n) && n > 0 ? n : null;
   }, [ctidAccountId]);
 
-  const [account, setAccount] = useState<any | null>(null);
-  const [trader, setTrader] = useState<any | null>(null);
-  const [positions, setPositions] = useState<CtraderPosition[]>([]);
-  const [orders, setOrders] = useState<any[]>([]);
-  const [deals, setDeals] = useState<CtraderDeal[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'positions' | 'history'>('positions');
-
-  const loadAll = useCallback(async () => {
-    if (numericAccountId === null) return;
-    try {
-      const svc = await import('../../services/ctraderService');
-      const accs = await svc.getAccounts().catch(() => [] as any[]);
-      const match = (accs || []).find((a: any) => Number(a.ctidTraderAccountId) === numericAccountId) ?? null;
-      if (match) setAccount(match);
-      const [t, pos, ord, dl] = await Promise.all([
-        svc.getTrader(numericAccountId, isDemo).catch(() => null),
-        svc.getPositions(numericAccountId, isDemo).catch(() => [] as CtraderPosition[]),
-        svc.getPendingOrders(numericAccountId, isDemo).catch(() => [] as any[]),
-        svc.getClosedDeals(numericAccountId, Date.now() - THIRTY_DAYS_MS, undefined, isDemo).catch(() => [] as CtraderDeal[]),
-      ]);
-      if (t) setTrader(t);
-      setPositions(pos || []);
-      setOrders(ord || []);
-      setDeals((dl || []).sort((a, b) => Date.parse(b.closeTimestamp || '') - Date.parse(a.closeTimestamp || '')));
-      setError(null);
-    } catch (e: any) {
-      setError(e?.message || 'Could not load account.');
-    }
-  }, [numericAccountId, isDemo]);
+  const live = useCtraderLive(numericAccountId, isDemo);
+  const account = live?.account ?? null;
+  const trader = live?.trader ?? null;
+  const positions = useMemo(() => live?.positions ?? [], [live]);
+  const orders = live?.orders ?? [];
+  const isLoading = numericAccountId !== null && live === null;
+  const error = live?.error ?? null;
 
   const refreshPositions = useCallback(async () => {
     if (numericAccountId === null) return;
-    try {
-      const svc = await import('../../services/ctraderService');
-      const [t, pos, ord] = await Promise.all([
-        svc.getTrader(numericAccountId, isDemo).catch(() => null),
-        svc.getPositions(numericAccountId, isDemo).catch(() => null),
-        svc.getPendingOrders(numericAccountId, isDemo).catch(() => null),
-      ]);
-      if (t) setTrader(t);
-      if (pos) setPositions(pos);
-      if (ord) setOrders(ord);
-    } catch {
-      /* best-effort live refresh */
-    }
+    await refreshCtraderLive(numericAccountId, isDemo, true);
   }, [numericAccountId, isDemo]);
 
-  useEffect(() => {
-    if (numericAccountId === null) {
-      setAccount(null);
-      setTrader(null);
-      setPositions([]);
-      setOrders([]);
-      setDeals([]);
-      return;
-    }
-    setIsLoading(true);
-    void loadAll().finally(() => setIsLoading(false));
-    const intervalId = window.setInterval(() => void refreshPositions(), 15000);
-    return () => window.clearInterval(intervalId);
-  }, [numericAccountId, isDemo, loadAll, refreshPositions]);
+  const handleClosePosition = useCallback(
+    async (pos: any) => {
+      if (numericAccountId === null) throw new Error('No cTrader account selected.');
+      const sName = symbolNameFor(pos, symbols);
+      try {
+        const svc = await import('../../services/ctraderService');
+        await svc.closePosition(numericAccountId, Number(pos.positionId), Number(pos.volume) || 0, isDemo);
+        // Pull the journal auto-sync forward so the closed trade shows in
+        // Trade History within seconds (debounced with the ws event path).
+        requestCtraderAutoSync(1500);
+        notifyPositionClosed({
+          symbol: sName,
+          side: pos.tradeSide === 2 || pos.tradeSide === 'sell' ? 'sell' : 'buy',
+          volume: Number(pos.volume) || 0,
+          pnl: pos.pnl ?? pos.unrealizedPnl,
+        });
+        await refreshPositions();
+      } catch (e: any) {
+        handleExecutionFailure(e, { symbol: sName });
+      }
+    },
+    [numericAccountId, isDemo, refreshPositions, symbols]
+  );
 
-  // Instant refresh on fills/closes + throttled refresh on ticks of held symbols.
+  const handleSaveSltp = useCallback(
+    async (pos: any, stopLoss?: number, takeProfit?: number) => {
+      if (numericAccountId === null) throw new Error('No cTrader account selected.');
+      const sName = symbolNameFor(pos, symbols);
+      try {
+        const svc = await import('../../services/ctraderService');
+        await svc.amendPositionSltp(numericAccountId, Number(pos.positionId), { stopLoss, takeProfit, isDemo });
+        notifyPositionModified({
+          symbol: sName,
+          positionId: pos.positionId,
+          stopLoss,
+          takeProfit,
+        });
+        await refreshPositions();
+      } catch (e: any) {
+        handleExecutionFailure(e, { symbol: sName });
+      }
+    },
+    [numericAccountId, isDemo, refreshPositions, symbols]
+  );
+
   const heldKey = useMemo(
     () =>
       [...new Set(positions.map((p) => Number(p.symbolId)).filter((n) => Number.isFinite(n)))]
@@ -121,44 +114,30 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
   // Live spot ticks for all held symbols — used for real-time P/L in rows.
   const heldIds = useMemo(() => (heldKey === '' ? [] : heldKey.split(',').map(Number)), [heldKey]);
   const spotTicks = useCtraderSpots(ctidAccountId, isDemo, heldIds);
+
+  const balance = Number(trader?.balance ?? (account as any)?.balance ?? 0);
+  // Compute live floating P/L from spot ticks to derive real-time equity.
+  const liveFloatingTotal = useMemo(() => {
+    let total = 0;
+    for (const pos of positions) {
+      const symDigits = digitsFor(Number(pos.symbolId), symbols) ?? 5;
+      const tick = spotTicks[String(pos.symbolId)];
+      const res = calculateLivePositionProfit(pos, tick?.bid, tick?.ask, symDigits);
+      total += res.floating;
+    }
+    return total;
+  }, [positions, spotTicks, symbols]);
+  const equity = positions.length > 0 ? balance + liveFloatingTotal : Number(trader?.equity ?? (account as any)?.equity ?? 0);
+  const margin = Number(trader?.margin ?? 0);
+
   useEffect(() => {
-    if (numericAccountId === null) return;
-    let unsub: (() => void) | null = null;
-    let cancelled = false;
-    import('../../services/ctraderService').then((svc) => {
-      if (cancelled) return;
-      unsub = svc.addCtraderListener((payloadType, _payload, wsIsDemo) => {
-        if (wsIsDemo !== isDemo) return;
-        if (payloadType === svc.PT.EXECUTION_EVENT) {
-          void refreshPositions();
-        }
-      });
-    });
-    return () => {
-      cancelled = true;
-      if (unsub) unsub();
-    };
-  }, [numericAccountId, isDemo, refreshPositions]);
-
-  const handleClosePosition = useCallback(
-    async (pos: any) => {
-      if (numericAccountId === null) throw new Error('No cTrader account selected.');
-      const svc = await import('../../services/ctraderService');
-      await svc.closePosition(numericAccountId, Number(pos.positionId), Number(pos.volume) || 0, isDemo);
-      await refreshPositions();
-    },
-    [numericAccountId, isDemo, refreshPositions]
-  );
-
-  const handleSaveSltp = useCallback(
-    async (pos: any, stopLoss?: number, takeProfit?: number) => {
-      if (numericAccountId === null) throw new Error('No cTrader account selected.');
-      const svc = await import('../../services/ctraderService');
-      await svc.amendPositionSltp(numericAccountId, Number(pos.positionId), { stopLoss, takeProfit, isDemo });
-      await refreshPositions();
-    },
-    [numericAccountId, isDemo, refreshPositions]
-  );
+    if (margin > 0 && equity > 0) {
+      const marginLevel = (equity / margin) * 100;
+      if (marginLevel <= 100) {
+        notifyMarginWarning({ marginLevel, equity, margin });
+      }
+    }
+  }, [margin, equity]);
 
   if (numericAccountId === null) {
     return (
@@ -185,22 +164,7 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
   const server = (account as any)?.server || trader?.brokerName || 'cTrader';
   const leverage = trader?.leverageInCents ? trader.leverageInCents / 100 : 100;
   const depositAsset = trader?.depositAsset || (account as any)?.currency || 'USD';
-  const balance = Number(trader?.balance ?? (account as any)?.balance ?? 0);
-  // Compute live floating P/L from spot ticks to derive real-time equity.
-  const liveFloatingTotal = useMemo(() => {
-    let total = 0;
-    for (const pos of positions) {
-      const symDigits = digitsFor(Number(pos.symbolId), symbols) ?? 5;
-      const tick = spotTicks[String(pos.symbolId)];
-      const res = calculateLivePositionProfit(pos, tick?.bid, tick?.ask, symDigits);
-      total += res.floating;
-    }
-    return total;
-  }, [positions, spotTicks, symbols]);
-  const equity = positions.length > 0 ? balance + liveFloatingTotal : Number(trader?.equity ?? (account as any)?.equity ?? 0);
-  const margin = Number(trader?.margin ?? 0);
   const level = margin > 0 && equity > 0 ? `${Math.round((equity / margin) * 100)}%` : '—';
-  const openCount = positions.length + orders.length;
 
   return (
     <div className="px-2.5 pt-2 pb-28">
@@ -241,34 +205,8 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
           ))}
         </div>
 
-        {/* Tabs */}
-        <div className="flex items-center gap-0.5 p-1 bg-black">
-          {(
-            [
-              { id: 'positions', label: `Positions${openCount > 0 ? ` (${openCount})` : ''}` },
-              { id: 'history', label: 'Closed Positions' },
-            ] as const
-          ).map((t) => (
-            <button
-              key={t.id}
-              onClick={() => {
-                try {
-                  haptic.selection();
-                } catch {}
-                setActiveTab(t.id);
-              }}
-              className={`flex-1 py-1 rounded-md text-[11px] font-semibold transition-all ${
-                activeTab === t.id ? 'bg-white/10 text-white' : 'text-zinc-500 hover:text-zinc-300'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
-
         <div className="px-2.5 pb-2.5 pt-1">
-          {activeTab === 'positions' && (
-            <div>
+          <div>
               {isLoading && positions.length === 0 && orders.length === 0 ? (
                 <p className="text-[11px] text-zinc-500 text-center py-6">Loading account…</p>
               ) : positions.length === 0 && orders.length === 0 ? (
@@ -299,7 +237,7 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
                       <div key={`ord_${o.orderId ?? idx}`} className="flex items-center justify-between py-2 border-b border-white/5 last:border-0">
                         <div className="min-w-0 pr-3 flex-1">
                           <h3 className="text-[13px] font-bold uppercase tracking-tight leading-tight text-white truncate">
-                            {o.symbol || symbolNameFor(o, symbols)}
+                            {symbolNameFor(o, symbols)}
                           </h3>
                           <p className="text-[11px] leading-tight mt-0.5 text-zinc-500 capitalize">
                             {o.tradeSide === 'sell' ? 'Sell' : 'Buy'} {String(o.orderType || '').replace('_', ' ')} · {Number(o.volume || 0).toFixed(2)}
@@ -314,42 +252,7 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
                 </div>
               )}
               {error && <p className="text-[11px] font-medium text-rose-400 pt-1">{error}</p>}
-            </div>
-          )}
-
-          {activeTab === 'history' && (
-            <div>
-              {deals.length === 0 ? (
-                <p className="text-[11px] text-zinc-500 text-center py-6 leading-relaxed">No closed deals in the last 30 days.</p>
-              ) : (
-                <div className="max-h-[320px] overflow-y-auto custom-scrollbar">
-                  {deals.map((d) => {
-                    const net = Number(d.profit ?? 0) + Number(d.swap ?? 0) + Number(d.commission ?? 0);
-                    const when = d.closeTimestamp ? new Date(d.closeTimestamp) : null;
-                    return (
-                      <div key={d.dealId} className="flex items-center justify-between py-2 border-b border-white/5 last:border-0">
-                        <div className="min-w-0 pr-3 flex-1">
-                          <h3 className="text-[13px] font-bold uppercase tracking-tight leading-tight text-white truncate">
-                            {d.symbol || symbolNameFor(d, symbols)}
-                          </h3>
-                          <p className="text-[11px] leading-tight mt-0.5 text-zinc-500">
-                            {d.tradeSide === 'sell' ? 'Short' : 'Long'} · {Number(d.volume || 0).toFixed(2)}
-                            {when && !Number.isNaN(when.getTime())
-                              ? ` · ${when.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`
-                              : ''}
-                          </p>
-                        </div>
-                        <span className={`text-[13px] font-bold tabular-nums shrink-0 ${net >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                          {net > 0 ? '+' : ''}
-                          {net.toFixed(2)}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
+          </div>
         </div>
       </div>
     </div>

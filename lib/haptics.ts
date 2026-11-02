@@ -9,6 +9,20 @@ export const haptic = {
   selection: () => { try { navigator.vibrate?.(8); } catch {} },
   success: () => { try { navigator.vibrate?.([10, 30, 10]); } catch {} },
   error: () => { try { navigator.vibrate?.([30, 15, 30]); } catch {} },
+  impact: (style?: 'light' | 'medium' | 'heavy') => {
+    try {
+      if (style === 'heavy') navigator.vibrate?.([30, 20, 30]);
+      else if (style === 'light') navigator.vibrate?.(10);
+      else navigator.vibrate?.(20);
+    } catch {}
+  },
+  notification: (type?: 'success' | 'warning' | 'error') => {
+    try {
+      if (type === 'error') navigator.vibrate?.([30, 15, 30]);
+      else if (type === 'warning') navigator.vibrate?.([20, 20, 20]);
+      else navigator.vibrate?.([10, 30, 10]);
+    } catch {}
+  },
 };
 export const hapticLight = haptic.light;
 export const hapticMedium = haptic.medium;

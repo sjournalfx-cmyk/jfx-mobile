@@ -54,6 +54,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` },
         },
       );
+      // Clean up legacy service_config entry so API keys cannot reuse the old refresh token
+      await fetch(
+        `${supabaseUrl}/rest/v1/service_config?key=eq.ctrader_refresh_${encodeURIComponent(userId)}`,
+        {
+          method: 'DELETE',
+          headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` },
+        },
+      );
     }
   } catch (err) {
     console.error('[cTrader] logout DB cleanup failed:', err);

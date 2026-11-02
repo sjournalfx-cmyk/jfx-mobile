@@ -92,9 +92,21 @@ export type AiAttemptOptions = {
 
 /** Raw extra inputs the UI may pass for Mentor mode. Everything is optional;
  *  whatever is present gets summarized into the mentor system prompt. */
+export type MentorPortfolioContext = {
+  id?: string | null;
+  name: string;
+  source?: string | null;
+  isDefault?: boolean;
+  startingBalance?: number | null;
+  currentBalance?: number | null;
+  balanceSource?: "bridge" | "ctrader" | null;
+};
+
 export type MentorExtraContextInput = {
   notes?: Note[];
   goals?: Goal[];
+  /** The portfolio the trader currently has selected in the app. */
+  portfolio?: MentorPortfolioContext | null;
   openPositions?: Array<{
     symbol: string;
     side: string;
@@ -423,13 +435,33 @@ const buildMentorDataSummary = (
     return acc;
   }, {} as Record<string, { trades: number; pnl: number }>);
 
+  const rawPortfolio = extra?.portfolio ?? null;
+  const activePortfolio = rawPortfolio
+    ? {
+        id: rawPortfolio.id ? truncateText(rawPortfolio.id, 80) : null,
+        name: truncateText(rawPortfolio.name || "Active Portfolio", 80),
+        source: rawPortfolio.source || "manual",
+        isDefault: Boolean(rawPortfolio.isDefault),
+        startingBalance:
+          typeof rawPortfolio.startingBalance === "number" && Number.isFinite(rawPortfolio.startingBalance)
+            ? rawPortfolio.startingBalance
+            : null,
+        currentBalance:
+          typeof rawPortfolio.currentBalance === "number" && Number.isFinite(rawPortfolio.currentBalance)
+            ? rawPortfolio.currentBalance
+            : null,
+        balanceSource: rawPortfolio.balanceSource ?? null,
+      }
+    : null;
+
   return {
+    portfolio: activePortfolio,
     profile: {
       trader: userProfile?.name || "Trader",
       plan: userProfile?.plan || null,
       experience: userProfile?.experienceLevel || null,
       riskPerTrade: userProfile?.defaultRR || null,
-      startingBalance: userProfile?.initialBalance || null,
+      startingBalance: activePortfolio?.startingBalance ?? userProfile?.initialBalance ?? null,
       currency: userProfile?.currencySymbol || "$",
     },
     overview: {
@@ -585,6 +617,17 @@ GROUNDING (use the full context below — rules, compliance, notebook, goals, tr
   FOMO violations on losing trades means more than either alone).
 - If asked about something not present in the context, say it is unavailable
   rather than inventing it.
+
+ACTIVE PORTFOLIO
+- The MENTOR CONTEXT \`portfolio\` object is the portfolio the trader currently
+  has selected in the app. Treat it as the current account for every question.
+- All balance, P&L, drawdown, risk, and performance answers must refer to the
+  trades and balances for this portfolio only.
+- If \`portfolio.currentBalance\` is present, treat it as the authoritative
+  current balance. Never substitute the Default portfolio, another portfolio,
+  or a balance mentioned in earlier chat messages.
+- If the trader switches portfolios, ignore prior balance figures that conflict
+  with the current \`portfolio\` object.
 
 RESPONSE MODES
 - If this is a deep analysis request (${isSpecialAnalysis}), use exact section tags when the prompt asks for them.

@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useEffect, useRef, Suspense } from 'react';
-import { Trade, UserProfile, DailyBias, EASession, Note, Goal, Portfolio, CashTransaction } from '../../types';
+import { Trade, UserProfile, DailyBias, EASession, Note, Goal, Portfolio, CashTransaction, MAX_PORTFOLIOS } from '../../types';
+import { useToast } from '../ui/Toast';
 import { type PsychologyInsightsEntry } from '../../lib/psychologyInsights';
 import { MobileTopHeader, HomeSubTab } from './MobileTopHeader';
 import { MobileDashboardView } from './views/MobileDashboardView';
@@ -12,7 +13,10 @@ import { MobileFilterModal, MobileFilterState } from './MobileFilterModal';
 import Journal from '../Journal';
 import Notes from '../Notes';
 import LogTrade from '../LogTrade';
+import { NoConnectionState } from '../log-trade/NoConnectionState';
 import { CtraderLogTradeTabs } from './CtraderLogTradeTabs';
+import { CtraderAccountCard } from './CtraderAccountCard';
+import { useCtraderSymbols } from '../../hooks/useCtraderSymbols';
 import EASetup from '../EASetup';
 import AIChat from '../AIChat';
 import Settings from '../Settings';
@@ -21,7 +25,9 @@ import QuickLogModal from '../QuickLogModal';
 import { ChecklistBuilder } from '../discipline/ChecklistBuilder';
 import { TradingLocks } from '../discipline/TradingLocks';
 import { BrandedLoader } from '../ui/BrandedLoader';
+import { useLockChangeNotifications } from '../../hooks/useLockChangeNotifications';
 import { safeLazy } from '../../lib/safeLazy';
+import { viewAfterPortfolioCreate, findReusableCtraderPortfolio, nextCtraderPortfolioName } from '../../lib/portfolioCreation';
 
 const BacktestLab = safeLazy(() => import('../BacktestLab'));
 
@@ -70,9 +76,11 @@ interface MobileLayoutProps {
   onRemovePortfolio?: (id: string) => Promise<void>;
   onLinkPortfolioAccount?: (portfolioId: string, account: { provider: string; externalAccountId?: string }) => Promise<void> | void;
   linkCollisionCheck?: (provider: string, externalAccountId: string, excludeId?: string) => Portfolio | null;
+  onCtraderDisconnect?: () => Promise<void> | void;
   settingsInitialTab?: 'profile' | 'account' | 'appearance' | 'billing' | 'security' | 'developer-tools' | 'help';
   portfolioBalances?: Record<string, number>;
   tradesThisMonth?: number;
+  maxTradesPerMonth?: number;
   totalNotes?: number;
   totalImages?: number;
   tradesCount?: number;
@@ -136,9 +144,11 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   onRemovePortfolio,
   onLinkPortfolioAccount,
   linkCollisionCheck,
+  onCtraderDisconnect,
   portfolioBalances,
   settingsInitialTab = 'profile',
   tradesThisMonth = 0,
+  maxTradesPerMonth = Infinity,
   totalNotes = 0,
   totalImages = 0,
   tradesCount = 0,
@@ -156,8 +166,13 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   isLiveBalance = false,
   ctraderAccountId = null,
 }) => {
+  const { addToast } = useToast();
   // Sub-tabs
   const [homeSubTab, setHomeSubTab] = useState<HomeSubTab>('dashboard');
+
+  // Apply/announce elapsed 24h loosening for every portfolio app-wide.
+  const lockPortfolioIds = useMemo(() => (portfolios || []).map((p) => p.id), [portfolios]);
+  useLockChangeNotifications(lockPortfolioIds, !isDemoMode);
 
   // The single shared scroll container for all mobile views. Tab/view
   // switches only swap children inside it, so reset to top on every switch
@@ -243,34 +258,124 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   // via the Log Trade / Trade tab switcher. Bridge stays connector-only.
   const showLogTrade = activeSource === 'manual' || activeSource === 'ctrader';
   const isCtraderPortfolio = activeSource === 'ctrader';
+  const { symbols: ctraderSymbols, isDemo: ctraderIsDemo } = useCtraderSymbols(ctraderAccountId);
   // The portfolio we are currently linking (only non-manual actives need a connect screen).
   const linkPortfolio = activePortfolio && activeSource !== 'manual' ? activePortfolio : null;
-  // Create → immediately open the connector so users never wonder "now what?".
+  // Create → cTrader lands directly on its connector (the Ready-for-the-next-
+  // step gate replaced the chooser); bridge keeps the legacy connector jump
+  // while it is enabled.
   const handleCreatePortfolio: typeof onAddPortfolio = async (input) => {
     if (!onAddPortfolio) throw new Error('Portfolios unavailable right now.');
     const created = await onAddPortfolio(input);
-    if ((created.source || 'manual') !== 'manual') {
-      onViewChange('ea-setup');
-    }
+    const nextView = viewAfterPortfolioCreate(created.source || 'manual');
+    if (nextView) onViewChange(nextView);
     return created;
+  };
+
+  // Gate ("Ready for the next step?") → Connect cTrader / broker / prop firm:
+  // adopt an unlinked cTrader portfolio or create one, make it active, and
+  // open its connector directly — never the chooser, never the manual form.
+  const connectingCtraderRef = useRef(false);
+  const handleGateConnectCtrader = async () => {
+    if (connectingCtraderRef.current) return;
+    if (isDemoMode) {
+      addToast({ type: 'info', title: 'Demo mode', message: 'Switch back to your real journal before connecting accounts.', duration: 5000 });
+      return;
+    }
+    const existing = findReusableCtraderPortfolio(portfolios || []);
+    if (existing) {
+      onSelectPortfolioId?.(existing.id);
+      onViewChange('ea-setup');
+      return;
+    }
+    if (!onAddPortfolio) {
+      addToast({ type: 'error', title: 'Portfolios unavailable', message: 'Try again in a moment — the portfolio service is still loading.', duration: 5000 });
+      return;
+    }
+    if (!canAddPortfolio) {
+      addToast({
+        type: 'warning',
+        title: 'Portfolio slots full',
+        message: `All ${MAX_PORTFOLIOS} portfolio slots are used. Remove one in Portfolios, then connect again.`,
+        duration: 7000,
+      });
+      return;
+    }
+    connectingCtraderRef.current = true;
+    try {
+      await onAddPortfolio({ name: nextCtraderPortfolioName(portfolios || []), source: 'ctrader', purpose: 'Journal' });
+      // App routes to the connector itself (viewAfterPortfolioCreate → ea-setup).
+    } catch (e: any) {
+      addToast({ type: 'error', title: 'Could not create portfolio', message: e?.message || 'Try again in a moment.', duration: 6000 });
+    } finally {
+      connectingCtraderRef.current = false;
+    }
+  };
+
+  // Gate Import CSV card: MT4/MT5 exports parse straight into the active
+  // portfolio's journal (same parser the chooser screen used to offer).
+  const handleGateImportCsvFile = async (csvText: string) => {
+    if (isDemoMode) {
+      addToast({ type: 'info', title: 'Demo mode', message: 'Switch back to your real journal before importing trades.', duration: 5000 });
+      return;
+    }
+    const { parseMTTradeCSV } = await import('../../lib/trade-import');
+    const importedTrades = parseMTTradeCSV(csvText);
+    if (!importedTrades.length) {
+      addToast({ type: 'error', title: 'Import failed', message: 'No trades found in that file — make sure it is an MT4/MT5 export.', duration: 6000 });
+      return;
+    }
+    if (!onBatchAddTrades) {
+      addToast({ type: 'error', title: 'Import failed', message: 'Import is unavailable right now.', duration: 5000 });
+      return;
+    }
+    addToast({ type: 'success', title: 'Importing…', message: `${importedTrades.length} trade${importedTrades.length === 1 ? '' : 's'} found.`, duration: 4000 });
+    await onBatchAddTrades(importedTrades);
+    onViewChange('history');
   };
 
   // Main active tab mapping
   const isHomeView = currentView === 'dashboard' || currentView === 'home';
   const isBacktestLabView = currentView === 'backtest-lab';
-  const isAiChatView = currentView === 'ai-chat';
+  const isChartView = currentView === 'chart';
+  const isTradeView = currentView === 'trade';
   const isLogTradeView = currentView === 'log-trade' || currentView === 'add-trade';
+  const isAiChatView = currentView === 'ai-chat';
   // True while the cTrader full-screen trade detail is open (from a Quotes row).
   // Hides the global MobileNav island so the detail page owns the screen.
   const [isTradeDetailOpen, setIsTradeDetailOpen] = useState(false);
-  // Leaving the log view unmounts the detail — never trap the nav hidden.
+  // Keep Chart/Trade panes mounted after their first visit so switching back
+  // paints instantly instead of refetching everything from scratch.
+  const [visitedViews, setVisitedViews] = useState<{ chart: boolean; trade: boolean }>({ chart: false, trade: false });
   useEffect(() => {
-    if (currentView !== 'log-trade' && currentView !== 'add-trade') setIsTradeDetailOpen(false);
+    setVisitedViews((prev) => {
+      if (currentView === 'chart' && !prev.chart) return { ...prev, chart: true };
+      if (currentView === 'trade' && !prev.trade) return { ...prev, trade: true };
+      return prev;
+    });
+  }, [currentView]);
+  // Leaving the view that owns the detail — never trap the nav hidden.
+  useEffect(() => {
+    const ownsTradeDetail = currentView === 'chart' || currentView === 'log-trade' || currentView === 'add-trade';
+    if (!ownsTradeDetail) setIsTradeDetailOpen(false);
+  }, [currentView]);
+  // Where the current Log Trade session came from:
+  // - 'gate'  → opened from the Journal empty state; show the connection gate
+  //             ("Ready for the next step?") first, even when a broker is
+  //             linked elsewhere.
+  // - 'manual' → the user picked "Log trade manually" on that gate, so the
+  //             form opens directly instead of the gate's internal check.
+  const [logTradeEntry, setLogTradeEntry] = useState<'gate' | 'manual' | null>(null);
+  useEffect(() => {
+    if (currentView !== 'log-trade' && currentView !== 'add-trade') setLogTradeEntry(null);
   }, [currentView]);
   // True while a Backtest Lab chart is open (welcome menu dismissed).
   // Hides the global MobileDock so the in-chart replay dock replaces it.
   // Reset when leaving the lab so the dock reappears elsewhere.
   const [isBacktestChartOpen, setIsBacktestChartOpen] = useState(false);
+  useEffect(() => {
+    if (!isBacktestLabView && !isChartView) setIsBacktestChartOpen(false);
+  }, [isBacktestLabView, isChartView]);
   // True while an analytics widget (time heatmap / treemap) holds a fullscreen
   // portal overlay. Hides the global MobileNav island so it can't cover the
   // fullscreen SVG/heatmap (z-index alone isn't enough once ancestors trap
@@ -294,7 +399,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   }, [isWidgetFullscreenOpen]);
 
   return (
-    <div className="flex flex-col h-screen w-full bg-[#000000] text-zinc-100 overflow-hidden overflow-x-hidden select-none">
+    <div className="flex flex-col h-screen w-full bg-[#000000] text-zinc-100 overflow-hidden overflow-x-hidden select-none safe-area-inset-top">
       
       {/* 1. Mobile Top Header — hidden on AI chat and Backtest Lab (it has its own header) */}
       {isHomeView && (
@@ -318,7 +423,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
             e.currentTarget.scrollLeft = 0;
           }
         }}
-        className={`flex-1 overflow-y-auto overflow-x-hidden no-scrollbar overscroll-y-contain ${isAiChatView || isLogTradeView ? 'overflow-hidden' : isBacktestLabView ? 'overflow-hidden flex flex-col' : ''}`}
+        className={`flex-1 overflow-y-auto overflow-x-hidden no-scrollbar overscroll-y-contain ${isAiChatView || isLogTradeView || isTradeView ? 'overflow-hidden' : isChartView || isBacktestLabView ? 'overflow-hidden flex flex-col' : ''}`}
       >
         {/* HOME VIEW */}
         {isHomeView && (
@@ -388,18 +493,89 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
           </div>
         )}
 
-        {/* ADD TRADE VIEW — no outer pb, scroll ends at Back/Continue (inner 20px spacer) */}
+        {/* CHART VIEW — cTrader live charts + Quotes switcher (replaces old Log Trade for cTrader users) */}
+        {/* CHART VIEW — cTrader: Quotes + Live Chart; Manual: Backtest Lab */}
+        {isChartView && !isCtraderPortfolio && (
+          <div className="flex-1 min-h-0 w-full flex flex-col overflow-hidden">
+            <Suspense fallback={<BrandedLoader />}>
+              <BacktestLab isDarkMode={true} userProfile={userProfile} onUpdateProfile={onUpdateProfile} onChartOpenChange={setIsBacktestChartOpen} />
+            </Suspense>
+          </div>
+        )}
+
+        {isChartView && isCtraderPortfolio && !ctraderAccountId && (
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            <NoConnectionState
+              onConnect={() => onViewChange('ea-setup')}
+            />
+          </div>
+        )}
+
+        {isCtraderPortfolio && !!ctraderAccountId && (isChartView || visitedViews.chart) && (
+          <div className={isChartView ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
+            <CtraderLogTradeTabs
+              ctidAccountId={ctraderAccountId}
+              isDemoMode={isDemoMode}
+              onGoConnect={() => onViewChange('ea-setup')}
+              currencySymbol={userProfile?.currencySymbol || '$'}
+              onDetailOpenChange={isChartView ? setIsTradeDetailOpen : undefined}
+              portfolioId={activePortfolioId}
+              timezone={userProfile?.timezone}
+            />
+          </div>
+        )}
+
+        {/* TRADE VIEW — cTrader only: Account Card (Broker Server, Currency, Leverage, Balance, Equity, Margin, Margin Level) + Open Positions.
+            Manual portfolio users never see this tab (showTradeTab is false for them). */}
+        {isCtraderPortfolio && (isTradeView || visitedViews.trade) && (
+          <div className={isTradeView ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
+            {ctraderAccountId ? (
+              <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar pb-24">
+                <CtraderAccountCard
+                  ctidAccountId={ctraderAccountId}
+                  isDemo={ctraderIsDemo}
+                  symbols={ctraderSymbols}
+                  onGoConnect={() => onViewChange('ea-setup')}
+                />
+              </div>
+            ) : (
+              <NoConnectionState
+                onConnect={() => onViewChange('ea-setup')}
+              />
+            )}
+          </div>
+        )}
+
+        {/* ADD / LOG TRADE VIEW — for manual/default portfolios (dedicated manual logging form) */}
         {(currentView === 'log-trade' || currentView === 'add-trade') && (
           <div className="flex-1 min-h-0 flex flex-col">
             {isCtraderPortfolio ? (
-              <CtraderLogTradeTabs
-                ctidAccountId={ctraderAccountId}
-                isDemoMode={isDemoMode}
-                onGoConnect={() => onViewChange('ea-setup')}
-                currencySymbol={userProfile?.currencySymbol || '$'}
-                onDetailOpenChange={setIsTradeDetailOpen}
-                portfolioId={activePortfolioId}
-                timezone={userProfile?.timezone}
+              ctraderAccountId ? (
+                <CtraderLogTradeTabs
+                  ctidAccountId={ctraderAccountId}
+                  isDemoMode={isDemoMode}
+                  onGoConnect={() => onViewChange('ea-setup')}
+                  currencySymbol={userProfile?.currencySymbol || '$'}
+                  onDetailOpenChange={setIsTradeDetailOpen}
+                  portfolioId={activePortfolioId}
+                  timezone={userProfile?.timezone}
+                />
+              ) : (
+                <NoConnectionState
+                  onConnect={() => onViewChange('ea-setup')}
+                  onManualLog={() => {
+                    if (defaultPortfolioId && defaultPortfolioId !== activePortfolioId) {
+                      onSelectPortfolioId(defaultPortfolioId);
+                    }
+                  }}
+                />
+              )
+            ) : logTradeEntry === 'gate' && !editingTrade ? (
+              /* Journal empty-state entry: always show the connection gate first */
+              <NoConnectionState
+                onConnect={handleGateConnectCtrader}
+                onManualLog={() => setLogTradeEntry('manual')}
+                onImportFile={handleGateImportCsvFile}
               />
             ) : (
               <LogTrade
@@ -425,6 +601,12 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
                 userProfile={userProfile}
                 initialTrade={editingTrade ?? undefined}
                 portfolioName={activePortfolio?.name}
+                tradesUsedThisMonth={tradesThisMonth}
+                maxTradesThisMonth={maxTradesPerMonth}
+                portfolios={portfolios}
+                ctraderAccountId={ctraderAccountId}
+                onConnectBroker={() => { void handleGateConnectCtrader(); }}
+                forceManualForm={logTradeEntry === 'manual'}
                 onCancel={() => {
                   const wasEditing = !!editingTrade?.id;
                   onClearEditingTrade?.();
@@ -484,6 +666,11 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               defaultPortfolioId={defaultPortfolioId}
               activePortfolioName={activePortfolio?.name || displayPortfolioName}
               onSelectPortfolioId={onSelectPortfolioId}
+              onLogTrade={() => {
+                if (editingTrade?.id) onClearEditingTrade?.();
+                setLogTradeEntry('gate');
+                onViewChange('log-trade');
+              }}
             />
           </div>
         )}
@@ -525,11 +712,14 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               onLinkAccount={onLinkPortfolioAccount}
               linkCollisionCheck={linkCollisionCheck}
               onDoneLink={() => onViewChange('dashboard')}
+              onCtraderDisconnect={onCtraderDisconnect}
               activePortfolioId={activePortfolioId}
               defaultPortfolioId={defaultPortfolioId}
               activePortfolioName={activePortfolio?.name || displayPortfolioName}
               onTradesAddedBatch={onTradesAddedBatch}
               onTradesDeletedBatch={onTradesDeletedBatch}
+              hideMethodChoice={true}
+              onExitSetup={() => onViewChange('dashboard')}
             />
           </div>
         )}
@@ -558,6 +748,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
                   portfolios?.find((p) => p.id === pid)?.accounts?.find((a) => a.provider === 'ctrader')?.externalAccountId ?? null
                 }
                 timezone={userProfile?.timezone}
+                onGoConnect={() => onViewChange('ea-setup')}
               />
             </div>
           </div>
@@ -624,6 +815,10 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               isBridgeOnline={isBridgeOnline}
               notes={notes}
               goals={goals}
+              activePortfolio={activePortfolio}
+              activeInitialBalance={activeInitialBalance}
+              currentBalance={currentBalance}
+              balanceSource={liveBalanceSource}
               onBackToHome={() => onViewChange('dashboard')}
             />
           </div>
@@ -631,18 +826,19 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
       </main>
 
       {/* 3. Bottom Navigation Bar — hidden on AI chat, while a Backtest chart is open (replay dock replaces it), while an analytics fullscreen overlay is open, and while the cTrader trade detail owns the screen */}
-      {!isAiChatView && !isWidgetFullscreenOpen && !isTradeDetailOpen && currentView !== 'discipline' && !(isBacktestLabView && isBacktestChartOpen) && (
+      {!isAiChatView && !isWidgetFullscreenOpen && !isTradeDetailOpen && currentView !== 'discipline' && !(isBacktestLabView && isBacktestChartOpen) && !(isChartView && isBacktestChartOpen) && !(isChartView && isTradeDetailOpen) && (
       <MobileNav
         currentView={currentView}
         onViewChange={(newView) => {
           if (newView === 'home' || newView === 'chats') onViewChange('dashboard');
           else if (newView === 'journal' || newView === 'profile') onViewChange('notes');
-          else if (newView === 'contacts') onViewChange('backtest-lab');
           else if (newView === 'settings') onViewChange('history');
           else onViewChange(newView);
         }}
         onOpenQuickLog={() => setIsQuickLogOpen(true)}
-        showLogTrade={showLogTrade}
+        showChartTab={showLogTrade}
+        showTradeTab={isCtraderPortfolio && !!ctraderAccountId}
+        showManualLogTab={!isCtraderPortfolio}
         onSaveSettings={currentView === 'settings' && settingsTab !== 'security' && settingsTab !== 'developer-tools' ? () => setSettingsSaveSignal((s) => s + 1) : undefined}
         hideFab={currentView === 'settings' && (settingsTab === 'security' || settingsTab === 'developer-tools')}
       />

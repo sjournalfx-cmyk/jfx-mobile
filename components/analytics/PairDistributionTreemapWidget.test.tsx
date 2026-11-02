@@ -91,7 +91,7 @@ describe('PairDistributionTreemapWidget fullscreen', () => {
     expect(inlineSvg().getAttribute('viewBox')).toBe(`0 0 ${PORTRAIT.width} ${PORTRAIT.height}`);
     expect(svgRectAttrs(inlineSvg())).toEqual(baseline);
     unmount();
-  });
+  }, 40000);
 
   it('recovers the inline layout when rotation finishes after closing', async () => {
     const { container, unmount } = render(

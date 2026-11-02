@@ -47,6 +47,14 @@ const buildEffectiveInitialBalance = (
   isDemoMode,
 });
 
+export type SnapshotPortfolioBalance = {
+  startingBalance?: number | null;
+  currentBalance?: number | null;
+};
+
+const isFiniteBalance = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value);
+
 export const buildAnalyticsAiSnapshot = (
   rawTrades: Trade[] = [],
   userProfile: UserProfile | null,
@@ -54,13 +62,29 @@ export const buildAnalyticsAiSnapshot = (
   eaSession?: EASession | null,
   lastKnownBridgeBalance?: import('./bridgeBalance').StoredBridgeBalance | number | null,
   isBridgeOnline = false,
-  isDemoMode = false
+  isDemoMode = false,
+  portfolioBalance?: SnapshotPortfolioBalance | null
 ) => {
   const trades = [...rawTrades].sort((a, b) => getTradeDateTime(a).getTime() - getTradeDateTime(b).getTime());
   const stats = calculateStats(trades);
   const currencySymbol = userProfile?.currencySymbol || '$';
-  const effectiveInitialBalance = buildEffectiveInitialBalance(trades, userProfile, eaSession, lastKnownBridgeBalance, isBridgeOnline, isDemoMode);
-  const currentBalance = round(effectiveInitialBalance + trades.reduce((sum, trade) => sum + getSafePnL(trade.pnl), 0));
+  const computedInitialBalance = buildEffectiveInitialBalance(trades, userProfile, eaSession, lastKnownBridgeBalance, isBridgeOnline, isDemoMode);
+  const totalPnl = trades.reduce((sum, trade) => sum + getSafePnL(trade.pnl), 0);
+  const rawStartingBalance = portfolioBalance?.startingBalance;
+  const rawCurrentBalance = portfolioBalance?.currentBalance;
+  const suppliedStartingBalance = isFiniteBalance(rawStartingBalance) ? rawStartingBalance : null;
+  const suppliedCurrentBalance = isFiniteBalance(rawCurrentBalance) ? rawCurrentBalance : null;
+  // The active portfolio's balances are authoritative. When only the current
+  // balance is known (live cTrader/bridge), derive a coherent starting point so
+  // the equity curve still ends at the same current balance.
+  const effectiveInitialBalance = suppliedStartingBalance !== null
+    ? round(suppliedStartingBalance)
+    : suppliedCurrentBalance !== null
+      ? round(suppliedCurrentBalance - totalPnl)
+      : computedInitialBalance;
+  const currentBalance = suppliedCurrentBalance !== null
+    ? round(suppliedCurrentBalance)
+    : round(effectiveInitialBalance + totalPnl);
 
   let runningBalance = effectiveInitialBalance;
   let peakBalance = effectiveInitialBalance;

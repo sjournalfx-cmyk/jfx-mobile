@@ -16,7 +16,19 @@ type ApiKey = {
   revoked_at: string | null;
 };
 
-type Scope = 'trades:read' | 'trades:write' | 'account:read' | 'calendar:read' | 'checklists:read' | 'checklists:write' | 'locks:read' | 'locks:write' | 'notes:read' | 'notes:write' | 'bridge:read' | 'me:read';
+type Scope =
+  | 'trades:read'
+  | 'trades:write'
+  | 'account:read'
+  | 'calendar:read'
+  | 'checklists:read'
+  | 'checklists:write'
+  | 'locks:read'
+  | 'locks:write'
+  | 'notes:read'
+  | 'notes:write'
+  | 'bridge:read'
+  | 'me:read';
 
 const scopeGroups: Array<{ label: string; items: Array<{ value: Scope; label: string; desc?: string }> }> = [
   {
@@ -35,6 +47,27 @@ const scopeGroups: Array<{ label: string; items: Array<{ value: Scope; label: st
       { value: 'checklists:write', label: 'Write checklists', desc: 'Create/update/delete checklist templates & items' },
       { value: 'locks:read', label: 'Read trading locks', desc: 'Portfolio lock rules & summaries' },
       { value: 'locks:write', label: 'Write trading locks', desc: 'Set/disable portfolio lock rules (24h cooling-off)' },
+    ],
+  },
+  {
+    label: 'Account & Calendar',
+    items: [
+      { value: 'account:read', label: 'Balance & equity', desc: 'Account balance, equity & margin' },
+      { value: 'calendar:read', label: 'Economic calendar', desc: 'Upcoming events with impact & forecasts' },
+    ],
+  },
+  {
+    label: 'Checklists',
+    items: [
+      { value: 'checklists:read', label: 'Read checklists', desc: 'Read strategy checklist templates' },
+      { value: 'checklists:write', label: 'Write checklists', desc: 'Create & edit checklist templates' },
+    ],
+  },
+  {
+    label: 'Trading Locks',
+    items: [
+      { value: 'locks:read', label: 'Read trading locks', desc: 'Per-portfolio locks & cooldowns' },
+      { value: 'locks:write', label: 'Write trading locks', desc: 'Enable, tighten or queue lock changes' },
     ],
   },
   {
@@ -93,13 +126,78 @@ Header: \`X-API-Key: $JFX_KEY\`
 
 - Latest trade: \`GET /v1/trades?limit=1\`
 - Recent trades: \`GET /v1/trades?limit=20\`
+- Trades only open/live now: \`GET /v1/trades?status=open\` (alias \`?is_open=true\`; open trades have \`exit_price\` null)
+- Trades only closed: \`GET /v1/trades?status=closed\`
+- Slim response (drop embedded candles): \`GET /v1/trades?limit=20&include=candles:false\`; projection: \`&fields=id,pair,date,entry_price,exit_price,pnl,portfolio_id\`
+- Portfolio registry (canonical!): \`GET /v1/portfolios\` — \`id\`, \`name\`, linked accounts, trade counts; use these ids for \`/v1/locks/:portfolioId\`. The response also lists \`orphaned\` (portfolio ids referenced by trades but not in the registry) and \`unassigned\` (trades with \`portfolio_id\` null) so data drift is visible instead of silent
 - Trade summary: \`GET /v1/analytics/summary\`
 - Monthly summary: \`GET /v1/analytics/summary?from=YYYY-MM-DD&to=YYYY-MM-DD\`
 - Notes: \`GET /v1/notes?limit=20\`
-- Bridge health: \`GET /v1/bridge/status\` — requires \`bridge:read\`
+- Bridge health: \`GET /v1/bridge/status\` — requires \`bridge:read\`. A fresh state answers within \`stale: false\`; when \`stale: true\` treat the row as historical, not live — the bridge has not pushed for hours, or ever (\`stale_reason\`)
 - Open positions (MT5 bridge): \`GET /v1/positions\` — requires \`bridge:read\` or \`trades:read\`/\`trades:write\`
 
-Scopes: \`trades:read\` for reads, \`trades:write\` for writes and cTrader execution (\`trades:write\` implies \`trades:read\`).
+Scopes: \`trades:read\` for reads, \`trades:write\` for writes and cTrader execution (\`trades:write\` implies \`trades:read\`). Optional scopes: \`account:read\` (balance/equity), \`calendar:read\` (economic calendar), \`checklists:read\`/\`checklists:write\` (strategy checklists), \`locks:read\`/\`locks:write\` (trading locks) — each \`:write\` implies its \`:read\`.
+
+---
+
+## 1b. Economic Calendar (requires \`calendar:read\`)
+
+- This week: \`GET /v1/calendar\`
+- Date range: \`GET /v1/calendar?from=YYYY-MM-DD&to=YYYY-MM-DD\`
+- Response: \`{ data: [{ event, currency, date, time, impact, forecast, previous, actual }] }\` — \`impact\` is \`High\`/\`Medium\`/\`Low\`/\`Holiday\`; \`actual\` is \`null\` until the event is released.
+
+\`\`\`bash
+curl -sS -H "X-API-Key: $JFX_KEY" "$JFX_BASE/v1/calendar"
+\`\`\`
+
+---
+
+## 1c. Checklists (requires \`checklists:read\` / \`checklists:write\`)
+
+The user's strategy checklists. Template shape:
+\`{ id, name, isActive, createdAt, updatedAt, items: [{ id, text, phase }] }\` — \`phase\` is \`pre-entry\`, \`in-trade\` or \`post-trade\`.
+
+- List all templates: \`GET /v1/checklists\`
+- One template: \`GET /v1/checklists/:templateId\`
+- Replace all templates: \`PUT /v1/checklists\` with \`{ "templates": [...] }\`
+- Create a template: \`POST /v1/checklists\` with \`{ "name": "...", "items": [...] }\`
+- Rename / activate: \`PATCH /v1/checklists/:templateId\` with \`{ "name": "...", "isActive": true }\`
+- Delete a template: \`DELETE /v1/checklists/:templateId\`
+- Add an item: \`POST /v1/checklists/:templateId/items\` with \`{ "text": "...", "phase": "pre-entry" }\`
+- Edit an item: \`PATCH /v1/checklists/:templateId/items/:itemId\` with \`{ "text": "...", "phase": "in-trade" }\`
+- Delete an item: \`DELETE /v1/checklists/:templateId/items/:itemId\`
+
+\`\`\`bash
+curl -sS -H "X-API-Key: $JFX_KEY" "$JFX_BASE/v1/checklists"
+\`\`\`
+
+---
+
+## 1d. Trading Locks (requires \`locks:read\` / \`locks:write\`)
+
+Per-portfolio hard limits: allowed pairs, max trades/day and lot-size range.
+Semantics (same as the app): tightening a live rule applies immediately; loosening a live rule is QUEUED for 24h (\`pendingChange\`); switching a rule off starts a 24h cooling countdown — the rule keeps enforcing until it elapses.
+
+- List every portfolio's locks: \`GET /v1/locks\`
+- One portfolio: \`GET /v1/locks/:portfolioId\`
+- Write rules: \`PUT /v1/locks/:portfolioId\` with any of \`pairWhitelist\`, \`maxTrades\`, \`lotGuard\`
+- Remove all locks: \`DELETE /v1/locks/:portfolioId\` (returns \`409 unlock_in_progress\` while a cooling countdown is running)
+
+\`\`\`json
+{
+  "pairWhitelist": { "enabled": true, "symbolIds": [12345, 12346] },
+  "maxTrades": { "enabled": true, "maxPerDay": 2 },
+  "lotGuard": { "enabled": true, "minLots": 0.01, "maxLots": 0.5 }
+}
+\`\`\`
+
+Each rule accepts \`enabled: false\` to request an unlock (24h cooling) — the response shows \`unlockRequestedAt\` and \`cooldownMsRemaining\`. A queued loosening shows up as \`pendingChange: { value, requestedAt }\`; it binds 24h after \`requestedAt\`.
+
+\`\`\`bash
+curl -sS -X PUT -H "X-API-Key: $JFX_KEY" -H "Content-Type: application/json" \\
+  -d '{"maxTrades":{"enabled":true,"maxPerDay":2}}' \\
+  "$JFX_BASE/v1/locks/PORTFOLIO_ID"
+\`\`\`
 
 ---
 
@@ -108,7 +206,7 @@ Scopes: \`trades:read\` for reads, \`trades:write\` for writes and cTrader execu
 Endpoint: \`POST \${JFX_CTRADER_TRADE_URL:-${JFX_CTRADER_TRADE_URL}}\`
 Header: \`X-API-Key: $JFX_KEY\` (No broker access tokens needed — authenticated securely via your JFX key)
 Scopes: any trade execution (\`open\`, \`close\`, \`modify_position\`, \`modify_order\`, \`cancel_order\`, also aliases \`buy\`/\`sell\` and fields \`pair\`/\`instrument\`/\`ticker\` as aliases for \`symbol\`) requires \`trades:write\`. Reading positions requires \`trades:read\` (or \`trades:write\`).
-If you get \`403 insufficient_scope need trades:write\`, tell the user to recreate the key with \`trades:write\` in Settings → Developer Tools. If you get \`400 ctrader_not_connected\`, instruct them to connect cTrader once in the web app on the **Connect & Import** page.
+If you get \`403 insufficient_scope need trades:write\`, tell the user to recreate the key with \`trades:write\` in Settings → Developer Tools. If you get \`400 ctrader_not_connected\`, instruct them to connect cTrader once in the web app on the **Connect cTrader** page.
 
 ### Get Open Positions & Pending Orders
 \`\`\`json
@@ -117,6 +215,7 @@ If you get \`403 insufficient_scope need trades:write\`, tell the user to recrea
   "isDemo": true
 }
 \`\`\`
+Response quality: \`symbol\` is the resolved broker name (raw symbolIds are translated via \`SYMBOLS_LIST\`; the full \`symbolNames\` map is echoed in the response). \`currentPrice\` is a live mid from the broker quote feed. \`profit\` is the broker-deposited value; when the feed hasn't supplied one yet it is a labelled estimate — \`profitEstimated: true\` + \`profitCurrency\` (quote currency), so convert or mark it as approximate.
 
 ### Discover Accounts & Portfolios (call this first)
 Agents cannot guess which account or portfolio an order will hit. Always start with these two reads (both need only \`trades:read\`):
@@ -210,13 +309,16 @@ Feed quirk: moments after a period boundary the first fetch may return \`count: 
 
 - \`401\` — missing/malformed/expired/revoked key (\`revoked_api_key\` means the key was revoked in Settings → Developer Tools)
 - \`403 insufficient_scope need trades:write\` — key lacks \`trades:write\`; ask user to recreate with trading scopes in Settings → Developer Tools
+- \`403 insufficient_scope need account:read | calendar:read | checklists:read | checklists:write | locks:read | locks:write\` — the key was created without that scope; scopes cannot be added to an existing key, so the user has to create a new one
+- \`409 unlock_in_progress\` — a trading-lock rule is still inside its 24h cooling countdown; the response carries \`unlock_available_at\`. Wait for it to elapse or tighten the rule instead
+- \`400 no_rules_provided | maxPerDay_required | maxPerDay_out_of_range | minLots_above_maxLots\` — the lock payload was malformed; send at least one of \`pairWhitelist\`, \`maxTrades\`, \`lotGuard\` with valid values
 - \`403 locked_by_rule\` — the portfolio's trading locks blocked this order. The response names \`portfolioId\`/\`portfolioName\`/\`accountId\` and includes \`context\` (allowed pairs, daily limit + fills so far, or lot range) plus \`cooldownMsRemaining\` when a rule is cooling down; do not retry, tell the user which rule fired and what is allowed
 - \`warnings\` on success — \`account_not_linked_to_portfolio\` (order executed with NO portfolio rules), \`locks_unchecked\` (locks unreachable, fail-open), \`multiple_portfolios_linked\` (account bound twice — first portfolio wins; ask user to fix linking in the app)
 - \`400 idempotency_key_required\` — an \`open\` via API key needs a fresh \`Idempotency-Key\`; generate a UUID and send again
 - \`409 idempotency_conflict\` — that key was already used for a different order; generate a fresh key for new orders
-- \`400 ctrader_not_connected\` — key valid but cTrader not linked; ask user to connect cTrader once on the **Connect & Import** page
-- \`400 no_live_account_connected\` — \`isDemo:false\` but no live account is connected to this Broker Profile; connect one on the Connect & Import page or retry with \`isDemo:true\`
-- \`400 no_account_on_host\` — cTrader says it cannot route the request to that account id; retry without an explicit \`ctidTraderAccountId\` or reconnect the account on the Connect & Import page
+- \`400 no_account_on_host\` — the chosen account id is not on the demo/live host this request targeted; \`get_accounts\` first, pass a matching id, or flip \`isDemo\`
+- \`400 no_live_account_connected\` — the request used \`isDemo: false\` but the user has no live cTrader account connected; ask them to connect a live account on the Connect cTrader page or retry with \`isDemo: true\`
+- \`400 ctrader_not_connected\` — key valid but cTrader not linked; ask user to connect cTrader once on the **Connect cTrader** page
 - \`429\` — rate limited; retry after \`Retry-After\` seconds
 `;
 
@@ -355,14 +457,6 @@ export function ApiKeysPanel({ isDarkMode }: { isDarkMode: boolean }) {
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => void load()}
-            title="Refresh keys"
-            className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-zinc-300 hover:text-white active:scale-95 transition-all"
-          >
-            <RefreshCw size={14} className={loading ? 'animate-spin text-[#FF4F01]' : ''} />
-          </button>
-          <button
-            type="button"
             onClick={() => {
               setModalError(null);
               setCreating(true);
@@ -392,13 +486,13 @@ export function ApiKeysPanel({ isDarkMode }: { isDarkMode: boolean }) {
             Loading keys...
           </div>
         ) : activeKeys.length === 0 ? (
-          <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/10 py-7 px-4 text-center bg-white/[0.01]">
+          <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/10 py-5 px-4 text-center bg-white/[0.01]">
             <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[#FF4F01]/10 text-[#FF4F01] mb-2">
               <KeyRound size={18} />
             </div>
             <p className="text-xs font-bold text-white">No active API keys</p>
-            <p className="mt-1 text-[11px] text-zinc-400 max-w-xs">
-              Generate a key above to give your AI assistants access to your trade journal.
+            <p className="mt-1 text-[11px] text-zinc-400">
+              Generate a key to give your AI assistants journal access.
             </p>
           </div>
         ) : (
@@ -406,13 +500,13 @@ export function ApiKeysPanel({ isDarkMode }: { isDarkMode: boolean }) {
             {activeKeys.map((key) => (
               <div
                 key={key.id}
-                className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3 space-y-2 hover:border-white/[0.14] transition-colors"
+                className="rounded-xl bg-white/[0.06] p-3 space-y-2 transition-colors"
               >
                 {/* Line 1: Name + Active Pill + Revoke button */}
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0 flex-1">
                     <p className="text-xs font-black text-white truncate">{key.name}</p>
-                    <span className="shrink-0 rounded-full bg-emerald-500/15 border border-emerald-500/20 px-2 py-0.5 text-[9px] font-black uppercase text-emerald-400">
+                    <span className="shrink-0 text-[9px] font-black uppercase text-emerald-400">
                       Active
                     </span>
                   </div>
@@ -421,7 +515,7 @@ export function ApiKeysPanel({ isDarkMode }: { isDarkMode: boolean }) {
                     type="button"
                     onClick={() => void handleRevoke(key)}
                     title="Revoke key"
-                    className="shrink-0 flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-500/25 bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 active:scale-95 text-[11px] font-bold transition-all"
+                    className="shrink-0 flex items-center gap-1 px-2.5 py-1 rounded-lg text-rose-400 hover:text-rose-300 active:scale-95 text-[11px] font-bold transition-all"
                   >
                     <Trash2 size={12} />
                     <span>Revoke</span>

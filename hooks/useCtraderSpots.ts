@@ -15,6 +15,9 @@ export interface CtraderSpotTick {
 
 export type CtraderSpotsMap = Record<string, CtraderSpotTick>;
 
+const spotCache = new Map<string, CtraderSpotsMap>();
+const spotKey = (accountId: number, isDemo: boolean) => `${accountId}:${isDemo ? 1 : 0}`;
+
 /**
  * Live spot prices for a batch of symbols. Subscribes to the given ids,
  * tracks bid/ask + tick direction per symbol, and unsubscribes the previous
@@ -34,7 +37,9 @@ export const useCtraderSpots = (
       ? numericAccountId
       : null;
 
-  const [ticks, setTicks] = useState<CtraderSpotsMap>({});
+  const [ticks, setTicks] = useState<CtraderSpotsMap>(() =>
+    validAccountId === null ? {} : spotCache.get(spotKey(validAccountId, isDemo)) ?? {}
+  );
 
   // Stable key for the id set so the effect only reruns on real changes.
   const idsKey = [...symbolIds]
@@ -77,7 +82,7 @@ export const useCtraderSpots = (
               const prevHi = prevTick?.hi;
               const lo = Number.isFinite(bid) ? (prevLo === undefined ? bid : Math.min(prevLo, bid)) : prevLo;
               const hi = Number.isFinite(bid) ? (prevHi === undefined ? bid : Math.max(prevHi, bid)) : prevHi;
-              return {
+              const next = {
                 ...prev,
                 [key]: {
                   bid: Number.isFinite(bid) ? bid : prevTick?.bid,
@@ -88,6 +93,8 @@ export const useCtraderSpots = (
                   time: Date.now(),
                 },
               };
+              spotCache.set(spotKey(validAccountId, isDemo), next);
+              return next;
             });
           });
           if (!alive) handle.release();
@@ -98,7 +105,7 @@ export const useCtraderSpots = (
       }
     })();
 
-    setTicks({});
+    setTicks(spotCache.get(spotKey(validAccountId, isDemo)) ?? {});
 
     return () => {
       alive = false;

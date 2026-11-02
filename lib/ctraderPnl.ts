@@ -164,3 +164,86 @@ export function calculateLivePositionProfit(
     formattedOpenPrice,
   };
 }
+
+export type SymbolPositionStatus = 'profit' | 'loss';
+export type PositionQuoteStatus = SymbolPositionStatus;
+
+export interface SpotQuote {
+  bid?: number;
+  ask?: number;
+}
+
+export function inferDigitsFromSymbol(symbolName: string): number {
+  const clean = (symbolName || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (clean.includes('JPY')) return 3;
+  if (clean.includes('XAU') || clean.includes('GOLD')) return 2;
+  if (clean.includes('XAG') || clean.includes('SILVER')) return 3;
+  if (clean.includes('BTC') || clean.includes('CRYPTO')) return 2;
+  if (
+    clean.includes('US30') || clean.includes('DJ30') ||
+    clean.includes('NAS100') || clean.includes('US100') ||
+    clean.includes('SPX500') || clean.includes('US500') ||
+    clean.includes('GER40') || clean.includes('GER30') || clean.includes('DAX') ||
+    clean.includes('UK100') || clean.includes('FTSE')
+  ) {
+    return 1;
+  }
+  return 5;
+}
+
+export function computePositionStatusBySymbol(
+  positions: Array<any>,
+  quotes: Record<string | number, SpotQuote> = {},
+  digitsMap?: Map<number, number> | Record<number, number>
+): Record<number, SymbolPositionStatus> {
+  const result: Record<number, SymbolPositionStatus> = {};
+  if (!positions || positions.length === 0) return result;
+
+  const positionsBySymbol = new Map<number, Array<any>>();
+  for (const pos of positions) {
+    const rawId = pos?.symbolId;
+    if (rawId === undefined || rawId === null) continue;
+    const symbolId = Number(rawId);
+    if (!Number.isFinite(symbolId) || symbolId <= 0) continue;
+
+    if (!positionsBySymbol.has(symbolId)) {
+      positionsBySymbol.set(symbolId, []);
+    }
+    positionsBySymbol.get(symbolId)!.push(pos);
+  }
+
+  for (const [symbolId, posList] of positionsBySymbol.entries()) {
+    let totalPnl = 0;
+    const quote = quotes[symbolId] || quotes[String(symbolId)];
+
+    for (const pos of posList) {
+      const symbolName = pos.symbol || pos.symbolName || '';
+      let digits: number | undefined;
+      if (digitsMap instanceof Map) {
+        digits = digitsMap.get(symbolId);
+      } else if (digitsMap && typeof digitsMap === 'object') {
+        digits = (digitsMap as Record<number, number>)[symbolId];
+      }
+
+      if (digits === undefined) {
+        digits = inferDigitsFromSymbol(symbolName);
+      }
+
+      if (quote && (quote.bid !== undefined || quote.ask !== undefined)) {
+        const calc = calculateLivePositionProfit(pos, quote.bid, quote.ask, digits);
+        totalPnl += calc.floating;
+      } else {
+        const fallback = Number(pos.profit ?? pos.netProfit ?? 0) + Number(pos.swap ?? 0) + Number(pos.commission ?? 0);
+        totalPnl += fallback;
+      }
+    }
+
+    if (totalPnl > 0.0001) {
+      result[symbolId] = 'profit';
+    } else if (totalPnl < -0.0001) {
+      result[symbolId] = 'loss';
+    }
+  }
+
+  return result;
+}

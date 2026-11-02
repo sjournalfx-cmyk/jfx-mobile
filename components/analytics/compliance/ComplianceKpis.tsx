@@ -7,6 +7,7 @@ import {
   overallComplianceRate,
   snapshotTrades,
   topViolation,
+  tradeGrade,
 } from '../../../lib/disciplineChecklist';
 
 interface ComplianceKpisProps {
@@ -22,7 +23,7 @@ export const ComplianceKpis: React.FC<ComplianceKpisProps> = ({ trades, isDarkMo
   const stats = useMemo(() => {
     const snaps = snapshotTrades(trades);
     const grades = snaps
-      .map((t) => t.executionGrade)
+      .map((t) => tradeGrade(t))
       .filter((g): g is NonNullable<Trade['executionGrade']> => !!g);
     return {
       count: snaps.length,
@@ -80,7 +81,7 @@ export const ComplianceKpis: React.FC<ComplianceKpisProps> = ({ trades, isDarkMo
   );
 };
 
-export const ComplianceEmptyState: React.FC<{ isDarkMode: boolean }> = ({ isDarkMode }) => (
+export const ComplianceEmptyState: React.FC<{ isDarkMode: boolean; onCta?: () => void }> = ({ isDarkMode, onCta }) => (
   <div className={`rounded-[14px] border border-dashed p-8 flex flex-col items-center text-center gap-2 ${isDarkMode ? 'border-zinc-800 text-zinc-500' : 'border-slate-200 text-slate-400'}`}>
     <span className={`w-12 h-12 rounded-xl flex items-center justify-center ${isDarkMode ? 'bg-zinc-900 text-zinc-600' : 'bg-slate-100 text-slate-400'}`}>
       <ListChecks size={20} />

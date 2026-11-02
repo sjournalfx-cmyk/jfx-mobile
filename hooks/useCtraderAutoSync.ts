@@ -10,6 +10,29 @@ const POLL_MS = 60_000;
 const LOOKBACK_MS = 24 * 3600 * 1000;
 const DEALS_KEY_PREFIX = 'jfx_ctrader_saved_deals_';
 const AUTO_SYNC_KEY = 'jfx_ctrader_autosync';
+// One-time full-history import marker per account+portfolio. Same key format
+// the old EASetup guided-import flow used, so both world states agree.
+const IMPORTED_FLAG_PREFIX = 'jfx_ctrader_imported_';
+const HISTORY_CHUNK = 200;
+
+const importedFlagKey = (accountId: number, portfolioId: string) =>
+  `${IMPORTED_FLAG_PREFIX}${accountId}_${portfolioId}`;
+
+const readImportedFlag = (accountId: number, portfolioId: string): boolean => {
+  try {
+    return localStorage.getItem(importedFlagKey(accountId, portfolioId)) === '1';
+  } catch {
+    return false;
+  }
+};
+
+const writeImportedFlag = (accountId: number, portfolioId: string): void => {
+  try {
+    localStorage.setItem(importedFlagKey(accountId, portfolioId), '1');
+  } catch {
+    /* storage blocked */
+  }
+};
 
 // Listeners registered by the (at most one) mounted hook so non-hook code
 // — e.g. a successful positions-card close — can pull the import forward
@@ -62,6 +85,60 @@ const persistSavedDealIds = (accountId: number, portfolioId: string, ids: number
     persistentSet(savedDealsKey(accountId, portfolioId), JSON.stringify(Array.from(saved).slice(-5000)));
   } catch {
     /* storage blocked */
+  }
+};
+
+/**
+ * One-time full-history import for a freshly linked account+portfolio:
+ * walks all closed deals (getClosedDealHistory), imports them chunked via
+ * batchAddTrades (server-side ticket dedupe + __duplicate guard make it
+ * idempotent), tags agent-executed deals for the robot badge, reports the
+ * total once done, and marks the flag only on a fully complete walk so
+ * failed windows retry on a later poll.
+ */
+const runInitialHistoryImport = async (
+  item: LinkedAccount,
+  symbols: any[],
+  symbolNames: Map<number, string>,
+  known: Set<number>,
+  notifyAdded: (trade: Trade) => void,
+  notifySynced: (count: number, portfolioName: string) => void
+): Promise<void> => {
+  const svc = await import('../services/ctraderService');
+  try {
+    const result = await svc.getClosedDealHistory(item.accountId, item.isDemo, svc.buildDigitsMap(symbols));
+    const deals = result.deals.filter(deal => {
+      const id = Number(deal.dealId);
+      return Number.isFinite(id) && !known.has(id);
+    });
+    let added = 0;
+    for (let i = 0; i < deals.length; i += HISTORY_CHUNK) {
+      const chunk = deals.slice(i, i + HISTORY_CHUNK);
+      const built = await Promise.all(
+        chunk.map(deal => withAgentTag(buildDealTrade(deal, item.portfolioId, symbolNames), deal))
+      );
+      const saved = await dataService.batchAddTrades(built as Trade[]);
+      const rows = Array.isArray(saved) ? saved : [];
+      for (const row of rows) {
+        if ((row as Trade & { __duplicate?: boolean }).__duplicate) continue;
+        added += 1;
+        notifyAdded(row as Trade);
+      }
+      persistSavedDealIds(item.accountId, item.portfolioId, chunk.map(deal => Number(deal.dealId)));
+      chunk.forEach(deal => known.add(Number(deal.dealId)));
+    }
+    if (deals.length > 0) {
+      notifySynced(added, item.portfolioName);
+    }
+    if (result.complete) {
+      writeImportedFlag(item.accountId, item.portfolioId);
+    } else {
+      console.warn(
+        `[cTrader] history import incomplete for account ${item.accountId} (${result.failedWindows} window(s) failed); will retry`
+      );
+    }
+  } catch (error) {
+    console.warn('[cTrader] initial history import failed; will retry next poll:', error);
   }
 };
 
@@ -185,18 +262,33 @@ export const useCtraderAutoSync = ({
           const symbolNames = new Map<number, string>(
             symbols.map((symbol: any) => [Number(symbol.symbolId), String(symbol.symbolName || '')])
           );
+          const digitsById = svc.buildDigitsMap(symbols);
           const deals = await svc.getClosedDeals(
             item.accountId,
             Date.now() - LOOKBACK_MS,
             undefined,
             item.isDemo,
-            svc.buildDigitsMap(symbols)
+            digitsById
           );
           if (cancelled) return;
 
           if (!seededRef.current.has(item.scope)) {
             seededRef.current.add(item.scope);
-            deals.forEach(deal => known.add(Number(deal.dealId)));
+            // Replay previously imported ids from storage so re-mounts don't re-add.
+            readSavedDealIds(item.accountId, item.portfolioId).forEach(id => known.add(id));
+            if (isAutoSyncEnabled() && !readImportedFlag(item.accountId, item.portfolioId)) {
+              // Freshly linked: import ALL closed deals once (full history).
+              await runInitialHistoryImport(
+                item,
+                symbols,
+                symbolNames,
+                known,
+                trade => tradeAddedRef.current?.(trade),
+                (count, name) => syncedRef.current?.(count, name)
+              );
+            } else {
+              deals.forEach(deal => known.add(Number(deal.dealId)));
+            }
             continue;
           }
 

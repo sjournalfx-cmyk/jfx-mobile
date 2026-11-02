@@ -9,7 +9,9 @@ lerna-debug.log*
 
 node_modules
 dist
+dist.old
 dist-ssr
+*.old
 *.local
 
 # Editor directories and files
@@ -55,3 +57,12 @@ __pycache__/
 scripts/.cache_calendar.json
 .cache/
 .git.bak/
+
+# Release signing
+*.jks
+*.keystore
+android/keystore.properties
+
+# Local reference dumps
+.ref-audit/
+.ref-web2/

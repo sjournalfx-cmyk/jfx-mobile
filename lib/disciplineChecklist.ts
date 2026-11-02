@@ -2,9 +2,9 @@ import type { ChecklistTemplate, ChecklistTemplateItem, ChecklistPhase, Trade } 
 
 // --- Phase metadata ---
 export const CHECKLIST_PHASES: { id: ChecklistPhase; label: string; hint: string }[] = [
-  { id: 'pre-entry', label: 'Pre-Entry Checks', hint: 'Verification before opening' },
+  { id: 'pre-entry', label: 'Before Entry Checks', hint: 'Verification before opening' },
   { id: 'in-trade', label: 'In-Trade Management', hint: 'Execution steps' },
-  { id: 'post-trade', label: 'Post-Trade Review', hint: 'Reflection questions' },
+  { id: 'post-trade', label: 'After Trade Review', hint: 'Reflection questions' },
 ];
 
 export const phaseLabel = (phase: ChecklistPhase): string =>
@@ -109,7 +109,7 @@ export const isWinningTrade = (t: Trade): boolean => t.result === 'Win';
 const tradeRate = (t: Trade): number | null =>
   typeof t.adherenceRate === 'number' && Number.isFinite(t.adherenceRate) ? t.adherenceRate : null;
 
-const tradeGrade = (t: Trade): ExecutionGrade | null => {
+export const tradeGrade = (t: Trade): ExecutionGrade | null => {
   if (t.executionGrade) return t.executionGrade;
   const rate = tradeRate(t);
   return rate === null ? null : gradeFor(rate);

@@ -1,12 +1,11 @@
 import React from 'react';
-import { Home, Sparkles, History, BookOpen, Plus, FileText, Save } from 'lucide-react';
-import { IconFlask } from '@tabler/icons-react';
+import { Home, Sparkles, History, BookOpen, Save, CandlestickChart, ArrowUpDown, Plus } from 'lucide-react';
 import { haptic } from '../../lib/haptics';
 
-export type MainMobileTab = 'home' | 'backtest-lab' | 'history' | 'journal' | 'log-trade';
+export type MainMobileTab = 'home' | 'chart' | 'trade' | 'log-trade' | 'history' | 'journal';
 
 interface MobileNavItem {
-  id: 'home' | 'backtest-lab' | 'history' | 'journal' | 'log-trade';
+  id: 'home' | 'chart' | 'trade' | 'log-trade' | 'history' | 'journal';
   icon: React.ElementType;
   label: string;
   mappedView: string;
@@ -17,37 +16,52 @@ interface MobileNavProps {
   currentView: string;
   onViewChange: (view: string) => void;
   onOpenQuickLog?: () => void;
-  showLogTrade?: boolean;
+  showChartTab?: boolean;
+  showTradeTab?: boolean;
+  showManualLogTab?: boolean;
   /** Settings view only: when provided, the floating action button becomes Save. */
   onSaveSettings?: () => void;
   /** When true, the floating action button above the island is hidden entirely. */
   hideFab?: boolean;
 }
 
-export const MobileNav: React.FC<MobileNavProps> = ({ currentView, onViewChange, onOpenQuickLog, showLogTrade = false, onSaveSettings, hideFab = false }) => {
+export const MobileNav: React.FC<MobileNavProps> = ({ currentView, onViewChange, showChartTab = false, showTradeTab = false, showManualLogTab = false, onSaveSettings, hideFab = false }) => {
   const baseItems: MobileNavItem[] = [
     { id: 'home', icon: Home, label: 'Home', mappedView: 'dashboard' },
-    { id: 'history', icon: History, label: 'History', mappedView: 'history' },
-    { id: 'backtest-lab', icon: IconFlask, label: 'Lab', mappedView: 'backtest-lab' },
-    { id: 'journal', icon: BookOpen, label: 'Journal', mappedView: 'notes' },
+    { id: 'chart', icon: CandlestickChart, label: 'Chart', mappedView: 'chart' },
+    { id: 'journal', icon: BookOpen, label: 'Notebook', mappedView: 'notes' },
   ];
-  // Log button for manual + cTrader portfolios — inserted between History and Lab so order stays Home | History | Log | Lab | Journal
-  const navItems: MobileNavItem[] = showLogTrade
-    ? [baseItems[0], baseItems[1], { id: 'log-trade', icon: Plus, label: 'Log', mappedView: 'log-trade' }, baseItems[2], baseItems[3]]
-    : baseItems;
+
+  // Build nav dynamically:
+  // - cTrader portfolio: Home | Chart | Trade | History | Journal
+  // - Manual/Default portfolio: Home | History | Log (+) | Chart | Journal
+  let navItems: MobileNavItem[] = [baseItems[0]];
+  if (showTradeTab) {
+    navItems.push(baseItems[1]);
+    navItems.push({ id: 'trade', icon: ArrowUpDown, label: 'Trade', mappedView: 'trade' });
+    if (showChartTab) navItems.push({ id: 'history', icon: History, label: 'History', mappedView: 'history' });
+  } else {
+    if (showChartTab) navItems.push({ id: 'history', icon: History, label: 'History', mappedView: 'history' });
+    if (showManualLogTab) navItems.push({ id: 'log-trade', icon: Plus, label: 'Log', mappedView: 'log-trade' });
+    navItems.push(baseItems[1]);
+  }
+  navItems = [...navItems, baseItems[2]];
 
   const getIsActive = (item: MobileNavItem) => {
     if (item.id === 'home') {
       return currentView === 'home' || currentView === 'dashboard' || currentView === 'chats';
     }
-    if (item.id === 'backtest-lab') {
-      return currentView === 'backtest-lab';
+    if (item.id === 'chart') {
+      return currentView === 'chart';
     }
-    if (item.id === 'history') {
-      return currentView === 'history' || currentView === 'settings';
+    if (item.id === 'trade') {
+      return currentView === 'trade';
     }
     if (item.id === 'log-trade') {
       return currentView === 'log-trade' || currentView === 'add-trade';
+    }
+    if (item.id === 'history') {
+      return currentView === 'history' || currentView === 'settings';
     }
     if (item.id === 'journal') {
       return currentView === 'journal' || currentView === 'notes' || currentView === 'profile';
@@ -93,7 +107,6 @@ export const MobileNav: React.FC<MobileNavProps> = ({ currentView, onViewChange,
           {navItems.map((item) => {
             const Icon = item.icon;
             const isActive = getIsActive(item);
-            const isLog = item.id === 'log-trade';
 
             return (
               <button
@@ -110,7 +123,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({ currentView, onViewChange,
                     : 'text-zinc-400 hover:text-zinc-200'
                 }`}
               >
-                <Icon size={isLog ? 19 : 18} strokeWidth={isActive ? 2.5 : 2} className={isActive ? 'text-white' : 'text-zinc-400'} />
+                <Icon size={18} strokeWidth={isActive ? 2.5 : 2} className={isActive ? 'text-white' : 'text-zinc-400'} />
                 <span className={`text-[10px] tracking-tight leading-none ${isActive ? 'font-bold text-white' : 'font-medium text-zinc-400'}`}>
                   {item.label}
                 </span>

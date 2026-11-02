@@ -158,7 +158,7 @@ export function TradingMistakesBarChartWidget({ trades = [], isDarkMode, onInfoC
   return (
     <Card
       data-chart="trading-mistakes-bar"
-      className="relative flex h-full min-h-[320px] flex-col overflow-hidden !border-0 !bg-[#0a0a0a] !shadow-none text-white rounded-[20px]"
+      className={`relative flex h-full min-h-[320px] flex-col overflow-hidden !border-0 rounded-[20px] !shadow-none ${isDarkMode ? '!bg-[#0a0a0a] text-white' : '!bg-white text-slate-900 border border-slate-100 !shadow-sm'}`}
       isDarkMode={isDarkMode}
     >
       <ChartStyle id="trading-mistakes-bar" config={chartConfig} />
@@ -185,16 +185,16 @@ export function TradingMistakesBarChartWidget({ trades = [], isDarkMode, onInfoC
         </div>
       </CardHeader>
       <CardContent className="flex flex-1 flex-col gap-2 pt-0 pb-0">
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-          <div className="rounded-xl border-0 p-1.5 px-3 bg-white/[0.06]">
+        <div className={`grid grid-cols-1 gap-2.5 sm:grid-cols-3 ${isDarkMode ? '' : 'text-slate-900'}`}>
+          <div className={`rounded-xl border-0 p-1.5 px-3 ${isDarkMode ? 'bg-white/[0.06]' : 'bg-slate-900/[0.05]'}`}>
             <div className="text-[9px] font-black uppercase tracking-widest opacity-50">Total mistakes</div>
             <div className="mt-0.5 text-base font-black">{totalMistakes}</div>
           </div>
-          <div className="rounded-xl border-0 p-1.5 px-3 bg-white/[0.06]">
+          <div className={`rounded-xl border-0 p-1.5 px-3 ${isDarkMode ? 'bg-white/[0.06]' : 'bg-slate-900/[0.05]'}`}>
             <div className="text-[9px] font-black uppercase tracking-widest opacity-50">Unique types</div>
             <div className="mt-0.5 text-base font-black">{mistakeData.length}</div>
           </div>
-          <div className="rounded-xl border-0 p-1.5 px-3 bg-white/[0.06]">
+          <div className={`rounded-xl border-0 p-1.5 px-3 ${isDarkMode ? 'bg-white/[0.06]' : 'bg-slate-900/[0.05]'}`}>
             <div className="text-[9px] font-black uppercase tracking-widest opacity-50">Most common</div>
             <div className="flex items-baseline justify-between gap-2 mt-0.5">
               <div className="truncate text-xs font-black">{mostCommonMistake?.mistake || 'None'}</div>

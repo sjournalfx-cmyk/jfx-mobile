@@ -2,9 +2,12 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { applyCorsHeaders } from '../_lib/cors.js';
 import { requireUser } from '../_lib/auth.js';
 import { persistRotatedCtraderToken } from '../_lib/ctraderTokens.js';
+import { createNativeOAuthState, isNativeOAuthState, verifyNativeOAuthState } from '../_lib/ctraderOAuthState.js';
 
 const CTRADER_TOKEN_URL = 'https://openapi.ctrader.com/apps/token';
+const CTRADER_AUTHORIZE_URL = 'https://id.ctrader.com/my/settings/openapi/grantingaccess/';
 const REFRESH_COOKIE = 'jfx_ctrader_refresh';
+const OAUTH_SCOPE = 'accounts';
 
 function getCredentials() {
   // Client ID is a public OAuth identifier: accept the VITE_ copy as a
@@ -41,6 +44,23 @@ function isAllowedRedirectUri(redirectUri: string): boolean {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
   if (!getAllowedRedirectHosts().has(parsed.hostname.toLowerCase())) return false;
   return parsed.pathname === '/api/ctrader/callback';
+}
+
+function defaultRedirectUri(req: VercelRequest): string {
+  const rawHost = (req.headers['x-forwarded-host'] || req.headers.host || 'www.jfxjournal.site') as string;
+  const host = String(rawHost).split(',')[0].trim() || 'www.jfxjournal.site';
+  const rawProto = (req.headers['x-forwarded-proto'] || 'https') as string;
+  const proto = String(rawProto).split(',')[0].trim() || 'https';
+  return `${proto}://${host}/api/ctrader/callback`;
+}
+
+function buildAuthorizeUrl(clientId: string, redirectUri: string, state: string): string {
+  const url = new URL(CTRADER_AUTHORIZE_URL);
+  url.searchParams.set('client_id', clientId);
+  url.searchParams.set('redirect_uri', redirectUri);
+  url.searchParams.set('scope', OAUTH_SCOPE);
+  url.searchParams.set('state', state);
+  return url.toString();
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {

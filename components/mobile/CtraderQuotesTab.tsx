@@ -4,6 +4,8 @@ import { haptic } from '../../lib/haptics';
 import { groupCtraderSymbol, SYMBOL_GROUP_ORDER, type CtraderSymbolGroup } from '../../lib/ctraderSymbolGroups';
 import type { CtraderQuoteSymbol } from '../../hooks/useCtraderSymbols';
 import { useCtraderSpots } from '../../hooks/useCtraderSpots';
+import { useCtraderOpenPositions } from '../../hooks/useCtraderOpenPositions';
+import { computePositionStatusBySymbol, type PositionQuoteStatus } from '../../lib/ctraderPnl';
 import { useToast } from '../ui/Toast';
 import { isRuleActive, readPortfolioLocks } from '../../lib/tradingLocks';
 
@@ -11,9 +13,10 @@ interface CtraderQuotesTabProps {
   symbols: CtraderQuoteSymbol[];
   isLoading: boolean;
   error: string | null;
-  selectedSymbolId: number | null;
   onSelect: (symbolId: number) => void;
   onRetry?: () => void;
+  /** Navigate to the existing cTrader connect flow when the session is dead. */
+  onReconnect?: () => void;
   ctidAccountId?: string | null;
   isDemo?: boolean;
   portfolioId?: string | null;
@@ -74,30 +77,39 @@ const RangeLine: React.FC<{ lo?: number; hi?: number; digits: number }> = ({ lo,
 
 /**
  * Watchlist row: swipe right / tap opens the quote drawer (New Order /
- * Chart), swipe left removes the pair. Vertical scroll always wins over
- * horizontal swipe.
+ * Chart), swipe left reveals a trash action that must be tapped to remove
+ * the pair. Vertical scroll always wins over horizontal swipe.
  */
+const SWIPE_ACTION_WIDTH = 76;
+
 const WatchRow: React.FC<{
   symbol: CtraderQuoteSymbol;
   tick?: { bid?: number; ask?: number; dir?: 'up' | 'down' | null; lo?: number; hi?: number };
   digits: number;
   down: boolean;
   locked: boolean;
-  isSelected: boolean;
+  status: PositionQuoteStatus | null;
   onOpen: () => void;
   onRemove: () => void;
-}> = ({ symbol: s, tick, digits, down, locked, isSelected, onOpen, onRemove }) => {
+}> = ({ symbol: s, tick, digits, down, locked, status, onOpen, onRemove }) => {
   const [swipeX, setSwipeX] = useState(0);
   const [dragging, setDragging] = useState(false);
+  const swipeXRef = React.useRef(0);
   const touchStartX = React.useRef<number | null>(null);
   const touchStartY = React.useRef<number | null>(null);
+  const touchStartSwipeX = React.useRef(0);
   const touchMoved = React.useRef(false);
+
+  const setSwipe = (x: number) => {
+    swipeXRef.current = x;
+    setSwipeX(x);
+  };
 
   const fire = (action: 'open' | 'remove') => {
     try {
       haptic.selection();
     } catch {}
-    setSwipeX(0);
+    setSwipe(0);
     if (action === 'open') onOpen();
     else onRemove();
   };
@@ -105,19 +117,27 @@ const WatchRow: React.FC<{
   return (
     <div className="relative overflow-hidden rounded-xl">
       {/* Swipe right → trade page (left well) */}
-      {(dragging || swipeX !== 0) && swipeX >= 0 && (
+      {swipeX > 0 && (
         <div className="absolute left-0 top-0 bottom-0 w-[76px] flex items-center justify-start pl-1">
           <div className="w-[60px] h-[44px] rounded-xl bg-[#FF4F01] text-white flex items-center justify-center shadow-lg">
             <Zap size={18} />
           </div>
         </div>
       )}
-      {/* Swipe left → remove (right well) */}
-      {(dragging || swipeX !== 0) && swipeX <= 0 && (
+      {/* Swipe left → remove action (right well); tap the trash to delete */}
+      {swipeX < 0 && (
         <div className="absolute right-0 top-0 bottom-0 w-[76px] flex items-center justify-end pr-1">
-          <div className="w-[60px] h-[44px] rounded-xl bg-[#e5484d] text-white flex items-center justify-center shadow-lg">
+          <button
+            type="button"
+            aria-label={`Remove ${s.symbolName} from watchlist`}
+            onClick={(e) => {
+              e.stopPropagation();
+              fire('remove');
+            }}
+            className="w-[60px] h-[44px] rounded-xl bg-[#e5484d] text-white flex items-center justify-center shadow-lg active:scale-95 transition-transform"
+          >
             <Trash2 size={18} />
-          </div>
+          </button>
         </div>
       )}
       <div
@@ -127,8 +147,8 @@ const WatchRow: React.FC<{
             touchMoved.current = false;
             return;
           }
-          if (swipeX !== 0) {
-            setSwipeX(0);
+          if (swipeXRef.current !== 0) {
+            setSwipe(0);
             return;
           }
           onOpen();
@@ -136,6 +156,7 @@ const WatchRow: React.FC<{
         onTouchStart={(e) => {
           touchStartX.current = e.touches[0].clientX;
           touchStartY.current = e.touches[0].clientY;
+          touchStartSwipeX.current = swipeXRef.current;
           touchMoved.current = false;
           setDragging(true);
         }}
@@ -145,35 +166,57 @@ const WatchRow: React.FC<{
           const dy = e.touches[0].clientY - touchStartY.current;
           if (Math.abs(dx) > 10 || Math.abs(dy) > 10) touchMoved.current = true;
           if (Math.abs(dy) > Math.abs(dx)) {
-            setSwipeX(0);
+            setSwipe(touchStartSwipeX.current);
             return;
           }
-          setSwipeX(Math.max(-90, Math.min(90, dx)));
+          const next = touchStartSwipeX.current + dx;
+          setSwipe(Math.max(-SWIPE_ACTION_WIDTH, Math.min(SWIPE_ACTION_WIDTH, next)));
         }}
         onTouchEnd={() => {
           touchStartX.current = null;
           touchStartY.current = null;
           setDragging(false);
-          setSwipeX((v) => {
-            if (v <= -60) {
-              fire('remove');
-              return 0;
-            }
-            if (v >= 60) {
-              fire('open');
-              return 0;
-            }
-            return 0;
-          });
+          const start = touchStartSwipeX.current;
+          const current = swipeXRef.current;
+          if (start < 0) {
+            setSwipe(current > -SWIPE_ACTION_WIDTH / 2 ? 0 : -SWIPE_ACTION_WIDTH);
+            return;
+          }
+          if (current <= -60) {
+            try {
+              haptic.selection();
+            } catch {}
+            setSwipe(-SWIPE_ACTION_WIDTH);
+            return;
+          }
+          if (current >= 60) {
+            fire('open');
+            return;
+          }
+          setSwipe(0);
         }}
-        aria-label={locked ? `${s.symbolName} locked by trading lock` : `Trade ${s.symbolName}`}
-        className={`relative z-10 bg-[#000000] w-full flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl select-none touch-manipulation active:scale-[0.99] ${
+        aria-label={`${locked ? `${s.symbolName} locked by trading lock` : `Trade ${s.symbolName}`}${
+          status ? `, open positions in ${status === 'profit' ? 'profit' : 'loss'}` : ''
+        }`}
+        className={`relative z-10 w-full flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl select-none touch-manipulation active:scale-[0.99] ${
           dragging ? '' : 'transition-transform duration-200'
-        } ${isSelected && !locked ? 'bg-[#FF4F01]/15' : ''} ${locked ? 'opacity-50' : ''}`}
+        } ${
+          status === 'profit'
+            ? 'bg-[#5b8def]/15'
+            : status === 'loss'
+              ? 'bg-[#e5484d]/15'
+              : 'bg-[#000000]'
+        } ${locked ? 'opacity-50' : ''}`}
       >
         <span
           className={`flex items-center gap-1.5 text-[17px] font-bold tracking-tight truncate ${
-            locked ? 'text-zinc-600' : isSelected ? 'text-[#FF4F01]' : 'text-zinc-200'
+            locked
+              ? 'text-zinc-600'
+              : status === 'profit'
+                ? 'text-[#5b8def]'
+                : status === 'loss'
+                  ? 'text-[#e5484d]'
+                  : 'text-zinc-200'
           }`}
         >
           {locked && <Lock size={13} className="shrink-0 text-zinc-600" />}
@@ -199,15 +242,18 @@ export const CtraderQuotesTab: React.FC<CtraderQuotesTabProps> = ({
   symbols,
   isLoading,
   error,
-  selectedSymbolId,
   onSelect,
   onRetry,
+  onReconnect,
   ctidAccountId,
   isDemo = true,
   portfolioId,
   onAddingChange,
 }) => {
   const { addToast } = useToast();
+
+  // Auth/session failures can't be fixed by retrying the same request.
+  const showReconnect = !!onReconnect && /access[_ ]denied|not authenticated|sign in again|signed out|session[\s\S]{0,40}expired|disconnected|reconnect ctrader/i.test(error || '');
 
   // Pair whitelist for this portfolio (greyed locked rows, never hidden).
   const [whitelist, setWhitelist] = useState(() => readPortfolioLocks(portfolioId).pairWhitelist);
@@ -301,6 +347,18 @@ export const CtraderQuotesTab: React.FC<CtraderQuotesTabProps> = ({
   );
   const visibleIds = useMemo(() => (adding ? [] : watchRows.map((s) => Number(s.symbolId))), [adding, watchRows]);
   const ticks = useCtraderSpots(ctidAccountId, isDemo, visibleIds);
+
+  // Open live positions drive the row colour: net floating P&L above zero is
+  // blue (profit), below zero red (loss), no position/break-even stays black.
+  const { positions: openPositions } = useCtraderOpenPositions(ctidAccountId, isDemo);
+  const digitsBySymbolId = useMemo(
+    () => new Map<number, number>(symbols.map((s) => [Number(s.symbolId), digitsFor(s)] as [number, number])),
+    [symbols]
+  );
+  const positionStatus = useMemo(
+    () => computePositionStatusBySymbol(openPositions, ticks, digitsBySymbolId),
+    [openPositions, ticks, digitsBySymbolId]
+  );
 
   const openBrowser = () => {
     try {
@@ -399,6 +457,14 @@ export const CtraderQuotesTab: React.FC<CtraderQuotesTabProps> = ({
                     Retry
                   </button>
                 )}
+                {showReconnect && (
+                  <button
+                    onClick={onReconnect}
+                    className="mt-3 ml-2 h-11 px-5 rounded-xl border border-[#FF4F01] text-[#FF4F01] text-xs font-bold active:scale-95 transition-all"
+                  >
+                    Reconnect cTrader
+                  </button>
+                )}
               </div>
             ) : browseList.length === 0 ? (
               <div className="py-10 text-center">
@@ -470,11 +536,11 @@ export const CtraderQuotesTab: React.FC<CtraderQuotesTabProps> = ({
               </div>
             ) : (
               watchRows.map((s) => {
-                const isSelected = Number(s.symbolId) === Number(selectedSymbolId);
                 const tick = ticks[String(s.symbolId)];
                 const digits = digitsFor(s);
                 const down = tick?.dir === 'down';
                 const locked = isLockedSymbol(s.symbolId);
+                const status = positionStatus[Number(s.symbolId)] ?? null;
                 return (
                   <WatchRow
                     key={s.symbolId}
@@ -483,7 +549,7 @@ export const CtraderQuotesTab: React.FC<CtraderQuotesTabProps> = ({
                     digits={digits}
                     down={down}
                     locked={locked}
-                    isSelected={isSelected}
+                    status={status}
                     onOpen={() => pickSymbol(s.symbolId, s.symbolName)}
                     onRemove={() => toggleWatch(s.symbolId)}
                   />

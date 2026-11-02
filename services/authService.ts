@@ -1,6 +1,6 @@
 import { supabase } from '../lib/supabase';
 
-const withAuthTimeout = async <T>(promise: Promise<T>, timeoutMs = 15000): Promise<T> => {
+const withAuthTimeout = async <T>(promise: PromiseLike<T>, timeoutMs = 15000): Promise<T> => {
   let timer: any;
   const timeoutPromise = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
@@ -8,7 +8,7 @@ const withAuthTimeout = async <T>(promise: Promise<T>, timeoutMs = 15000): Promi
     }, timeoutMs);
   });
   try {
-    return await Promise.race([promise, timeoutPromise]);
+    return await Promise.race([Promise.resolve(promise), timeoutPromise]);
   } finally {
     clearTimeout(timer);
   }
@@ -145,7 +145,7 @@ export const authService = {
 
   async getCurrentUser() {
     try {
-      const result = await withAuthTimeout(supabase.auth.getUser(), 8000);
+      const result: any = await withAuthTimeout(supabase.auth.getUser(), 8000);
       return result.data?.user || null;
     } catch (e) {
       console.warn('getCurrentUser timed out or failed:', e);
@@ -155,12 +155,12 @@ export const authService = {
 
   async getProfile(userId: string) {
     try {
-      const result = await withAuthTimeout(
+      const result: any = await withAuthTimeout(
         supabase
           .from('profiles')
           .select('*')
           .eq('id', userId)
-          .single(),
+          .single() as unknown as Promise<{ data: any; error: any }>,
         10000
       );
       return { data: result.data, error: result.error };

@@ -1,6 +1,6 @@
-
 import React, { createContext, useContext, useState, useCallback, ReactNode, useRef, useEffect } from 'react';
-import { X, CheckCircle2, AlertCircle, Info, AlertTriangle, Clock } from 'lucide-react';
+import { X, CheckCircle2, AlertCircle, Info, AlertTriangle } from 'lucide-react';
+import { isNative, showNativeNotification } from '../../lib/capacitor';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning';
 
@@ -11,6 +11,8 @@ export interface Toast {
   message?: string;
   duration?: number;
   timestamp: number;
+  /** Keep the in-app toast but skip the automatic native schedule. */
+  silent?: boolean;
   action?: {
     label: string;
     onClick: () => void;
@@ -29,6 +31,21 @@ interface ToastContextType {
 const ToastContext = createContext<ToastContextType | undefined>(undefined);
 
 const noop = () => {};
+
+let globalAddToast: ((toast: Omit<Toast, 'id' | 'timestamp'>) => void) | null = null;
+
+export const setGlobalToastHandler = (handler: ((toast: Omit<Toast, 'id' | 'timestamp'>) => void) | null) => {
+  globalAddToast = handler;
+};
+
+export const dispatchToast = (toast: Omit<Toast, 'id' | 'timestamp'>) => {
+  if (globalAddToast) {
+    globalAddToast(toast);
+  } else if (isNative && !toast.silent) {
+    showNativeNotification(toast.title, toast.message);
+  }
+};
+
 const fallbackToastContext: ToastContextType = {
   addToast: noop,
   removeToast: noop,
@@ -213,10 +230,10 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     setToasts((prev) => prev.filter((toast) => toast.id !== id));
   }, []);
 
-  const addToast = useCallback(({ type, title, message, duration = 5000, action }: Omit<Toast, 'id' | 'timestamp'>) => {
+  const addToast = useCallback(({ type, title, message, duration = 5000, action, silent = false }: Omit<Toast, 'id' | 'timestamp'>) => {
     const now = Date.now();
-    const cleanTitle = title.trim().replace(/\s+/g, ' ');
-    const cleanMessage = message?.trim().replace(/\s+/g, ' ');
+    const cleanTitle = (typeof title === 'string' ? title : String(title || '')).trim().replace(/\s+/g, ' ');
+    const cleanMessage = typeof message === 'string' ? message.trim().replace(/\s+/g, ' ') : (message ? String(message) : undefined);
     const fingerprint = getToastFingerprint({ type, title: cleanTitle, message: cleanMessage });
 
     const lastSeenAt = recentNotificationsRef.current[fingerprint];
@@ -224,7 +241,7 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       return;
     }
 
-    if (activeToastsRef.current.some((toast) => getToastFingerprint(toast) === fingerprint)) {
+    if (!isNative && activeToastsRef.current.some((toast) => getToastFingerprint(toast) === fingerprint)) {
       return;
     }
 
@@ -242,16 +259,23 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       id, 
       type, 
       title: cleanTitle, 
-      message: cleanMessage || undefined,
+      message: cleanMessage || undefined, 
       duration, 
       action, 
+      silent,
       timestamp: now 
     };
-    
+
+    // Always render in-app toast popup so the user sees immediate feedback on-screen.
     setToasts((prev) => {
       if (prev.some((toast) => getToastFingerprint(toast) === fingerprint)) return prev;
       return [...prev, newToast];
     });
+
+    // On native APK: also schedule an Android/iOS system notification in the device notification tray.
+    if (isNative && !silent) {
+      showNativeNotification(cleanTitle, cleanMessage);
+    }
 
     setHistory((prev) => {
       if (prev.some((toast) => getToastFingerprint(toast) === fingerprint)) {
@@ -260,6 +284,13 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       return [{ ...newToast, read: false }, ...prev].slice(0, 20);
     });
   }, []);
+
+  useEffect(() => {
+    setGlobalToastHandler(addToast);
+    return () => {
+      setGlobalToastHandler(null);
+    };
+  }, [addToast]);
 
   const markNotificationsRead = useCallback(() => {
     setHistory((prev) => prev.map((notification) => (
@@ -285,15 +316,18 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       clearNotifications
     }}>
       {children}
-      <div className="fixed inset-x-3 bottom-[calc(5.25rem+env(safe-area-inset-bottom)+12px)] sm:inset-x-auto sm:bottom-6 sm:right-6 z-[100] flex flex-col gap-3 pointer-events-none pb-[env(safe-area-inset-bottom)] sm:pb-0" role="region" aria-label="Notifications">
-        {toasts.map((toast) => (
-          <ToastItem 
-            key={toast.id} 
-            toast={toast} 
-            onRemove={() => removeToast(toast.id)}
-          />
-        ))}
-      </div>
+      {/* In-app floating toast banners: only shown on web, never inside native APK */}
+      {!isNative && (
+        <div className="fixed inset-x-3 bottom-[calc(5.25rem+env(safe-area-inset-bottom)+12px)] sm:inset-x-auto sm:bottom-6 sm:right-6 z-[100] flex flex-col gap-3 pointer-events-none pb-[env(safe-area-inset-bottom)] sm:pb-0" role="region" aria-label="Notifications">
+          {toasts.map((toast) => (
+            <ToastItem 
+              key={toast.id} 
+              toast={toast} 
+              onRemove={() => removeToast(toast.id)}
+            />
+          ))}
+        </div>
+      )}
     </ToastContext.Provider>
   );
 };

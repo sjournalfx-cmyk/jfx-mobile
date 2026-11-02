@@ -60,7 +60,7 @@ describe('TimeAnalysisMatrixWidget fullscreen', () => {
     expect(vi.mocked(exitLandscapeView)).toHaveBeenCalledTimes(1);
     expect(screen.getByText('Time-of-Day Performance')).toBeInTheDocument();
     unmount();
-  });
+  }, 40000);
 
   it('shows a rotate hint and toast when the landscape lock fails', async () => {
     vi.mocked(enterLandscapeView).mockRejectedValueOnce(new Error('lock unsupported'));

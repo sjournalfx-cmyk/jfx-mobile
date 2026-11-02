@@ -140,7 +140,7 @@ export const MobileEconomicCalendarWidget: React.FC = () => {
   }, [events]);
 
   return (
-    <div className="jfx-card p-4 flex flex-col">
+    <div className="p-4 rounded-[16px] border-0 bg-[#0a0a0a] flex flex-col">
       <div className="flex items-center justify-between gap-2 mb-3">
         <h3 className="jfx-label flex items-center gap-2 min-w-0 truncate">
           <CalendarDays size={14} className="text-sky-500 shrink-0" />
@@ -193,7 +193,7 @@ export const MobileEconomicCalendarWidget: React.FC = () => {
             const previousVal = event.previous || event.Previous || '--';
             const isToday = event.date === todayStr;
             return (
-              <div key={`${currency}-${event.date}-${eventName}-${index}`} className="p-3 rounded-xl border border-zinc-800 bg-white/[0.02]">
+              <div key={`${currency}-${event.date}-${eventName}-${index}`} className="p-3 rounded-xl bg-white/[0.06]">
                 <div className="flex items-start justify-between gap-2 mb-2">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 flex-wrap">

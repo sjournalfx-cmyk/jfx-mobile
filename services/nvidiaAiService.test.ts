@@ -142,6 +142,37 @@ describe('nvidiaAiService payload builder', () => {
     expect(payload.messages.at(-3)?.content).toBe('history-10');
   });
 
+  it('uses the active portfolio as the balance source in mentor context', () => {
+    const payload = buildAiRequestPayload({
+      query: 'What is my balance?',
+      trades: [sampleTrade],
+      userProfile: sampleProfile,
+      modelType: 'kimi',
+      extraContext: {
+        portfolio: {
+          id: 'portfolio-2',
+          name: 'Funded 50K',
+          source: 'ctrader',
+          isDefault: false,
+          startingBalance: 5000,
+          currentBalance: 6200,
+          balanceSource: 'ctrader',
+        },
+      },
+    });
+
+    const systemPrompt = payload.messages
+      .filter((message) => message.role === 'system')
+      .map((message) => message.content)
+      .join('\n');
+
+    expect(systemPrompt).toContain('ACTIVE PORTFOLIO');
+    expect(systemPrompt).toContain('"name": "Funded 50K"');
+    expect(systemPrompt).toContain('"currentBalance": 6200');
+    expect(systemPrompt).toContain('"startingBalance": 5000');
+    expect(systemPrompt).not.toContain('"startingBalance": 10000');
+  });
+
   it('sends full mentor context: trade notes, mechanics, compliance, notebook, goals, positions', () => {
     const mentorTrade: Trade = {
       ...sampleTrade,

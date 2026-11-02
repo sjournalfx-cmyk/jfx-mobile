@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { 
   Mail, Lock, ArrowRight,
   User, CheckCircle2, AlertCircle, Eye, EyeOff, KeyRound, RefreshCw, ArrowLeft
@@ -31,7 +31,15 @@ const Auth: React.FC<AuthProps> = ({ isDarkMode, onLogin, onRegister }) => {
 
   // Forgot Password State
   const [isForgotPassword, setIsForgotPassword] = useState(false);
-  const [resetEmailSent, setResetEmailSent] = useState(false);
+  const [resetCooldown, setResetCooldown] = useState(0);
+
+  useEffect(() => {
+    if (resetCooldown <= 0) return;
+    const timer = setTimeout(() => setResetCooldown((s) => s - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [resetCooldown]);
+
+  const isRateLimitError = (msg: string) => /rate limit|over_request_rate_limit|too many/i.test(msg || '');
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -97,7 +105,29 @@ const Auth: React.FC<AuthProps> = ({ isDarkMode, onLogin, onRegister }) => {
         res = await authService.verifyOtp(email, otpCode.trim(), 'email');
       }
 
-      if (res.error) throw res.error;
+      if (res.error) {
+        // A confirmation token is consumed the moment its email link is opened.
+        // Mail clients like Gmail pre-fetch links, which invalidates the 6-digit
+        // code before it is ever typed. If the address is already confirmed at
+        // that point, signing in with the still-held password recovers the flow.
+        const { error: pwError } = await authService.signIn(email, password);
+        if (!pwError) {
+          if (isLoginView) {
+            onLogin();
+          } else {
+            onRegister();
+          }
+          return;
+        }
+
+        if (pwError.message?.toLowerCase().includes('email not confirmed')) {
+          try {
+            await authService.resendOtp(email, 'signup');
+            setInfoMessage('That code is no longer valid. A fresh 6-digit code has been sent to your email.');
+          } catch { /* rate limit or network — show original error below */ }
+        }
+        throw res.error;
+      }
 
       // Successfully verified
       if (isLoginView) {
@@ -107,7 +137,12 @@ const Auth: React.FC<AuthProps> = ({ isDarkMode, onLogin, onRegister }) => {
       }
     } catch (err: any) {
       console.error(err);
-      setError(err.message || "Invalid or expired verification code.");
+      const raw = err?.message || '';
+      if (/expired or is invalid|expired or invalid/i.test(raw)) {
+        setError('That code is invalid or has expired. Double-check the latest email, or tap "Resend code".');
+      } else {
+        setError(raw || "Invalid or expired verification code.");
+      }
     } finally {
       setIsLoading(false);
     }
@@ -121,7 +156,11 @@ const Auth: React.FC<AuthProps> = ({ isDarkMode, onLogin, onRegister }) => {
       if (error) throw error;
       setInfoMessage("A new 6-digit verification code has been sent to your email.");
     } catch (err: any) {
-      setError(err.message || "Failed to resend code. Please try again shortly.");
+      if (isRateLimitError(err?.message)) {
+        setError('Email limit reached — Supabase throttles verification emails per hour. Use the newest code in your inbox, or try again in a few minutes.');
+      } else {
+        setError(err.message || "Failed to resend code. Please try again shortly.");
+      }
     } finally {
       setIsResending(false);
     }
@@ -138,11 +177,15 @@ const Auth: React.FC<AuthProps> = ({ isDarkMode, onLogin, onRegister }) => {
     try {
       const { error } = await authService.resetPassword(email);
       if (error) throw error;
-      setResetEmailSent(true);
+      setResetCooldown(60);
       setInfoMessage(`Password reset link sent to ${email}. Check your inbox.`);
     } catch (err: any) {
       console.error(err);
-      setError(err.message || "Failed to send reset email. Please try again.");
+      if (isRateLimitError(err?.message)) {
+        setError('Email limit reached — Supabase throttles auth emails per hour. Check your inbox (and spam folder), or try again in a few minutes.');
+      } else {
+        setError(err.message || "Failed to send reset email. Please try again.");
+      }
     } finally {
       setIsLoading(false);
     }
@@ -204,7 +247,7 @@ const Auth: React.FC<AuthProps> = ({ isDarkMode, onLogin, onRegister }) => {
     setIsLoginView(!isLoginView);
     setIsVerifyingOtp(false);
     setIsForgotPassword(false);
-    setResetEmailSent(false);
+    setResetCooldown(0);
     setError(null);
     setInfoMessage(null);
     setEmail('');
@@ -329,7 +372,7 @@ const Auth: React.FC<AuthProps> = ({ isDarkMode, onLogin, onRegister }) => {
                     value={otpCode}
                     onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ''))}
                     placeholder="123456"
-                    className={`w-full ${inputBg} border-2 ${borderColor} rounded-2xl py-2 pl-12 pr-4 font-black tracking-[0.3em] text-[18px] text-center outline-none focus:border-indigo-500 transition-all placeholder:tracking-normal placeholder:font-normal placeholder:opacity-30`}
+                    className={`w-full ${inputBg} border-2 ${borderColor} rounded-2xl py-2 pl-12 pr-12 font-black tracking-[0.3em] text-[18px] text-center indent-[0.3em] outline-none focus:border-indigo-500 transition-all placeholder:tracking-normal placeholder:indent-[0px] placeholder:font-normal placeholder:opacity-30`}
                     autoFocus
                   />
                 </div>
@@ -391,17 +434,15 @@ const Auth: React.FC<AuthProps> = ({ isDarkMode, onLogin, onRegister }) => {
                 </div>
               </div>
 
-              <button 
-                type="submit" 
-                disabled={isLoading || resetEmailSent}
+              <button
+                type="submit"
+                disabled={isLoading || resetCooldown > 0}
                 className="w-full py-3 bg-[#FF4F01] hover:bg-[#E64601] text-white rounded-2xl font-black text-[13px] shadow-xl shadow-[#FF4F01]/20 transition-all hover:scale-[1.02] active:scale-[0.98] disabled:opacity-70 disabled:cursor-not-allowed flex items-center justify-center gap-2 mt-4"
               >
                 {isLoading ? (
                   <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                ) : resetEmailSent ? (
-                  <>
-                    <CheckCircle2 size={18} /> RESET LINK SENT
-                  </>
+                ) : resetCooldown > 0 ? (
+                  `RETRY IN ${resetCooldown}s`
                 ) : (
                   <>
                     SEND RESET LINK <ArrowRight size={18} />
@@ -414,7 +455,7 @@ const Auth: React.FC<AuthProps> = ({ isDarkMode, onLogin, onRegister }) => {
                   type="button"
                   onClick={() => {
                     setIsForgotPassword(false);
-                    setResetEmailSent(false);
+                    setResetCooldown(0);
                     setError(null);
                     setInfoMessage(null);
                   }}

@@ -6,9 +6,12 @@ echo "Node: $(node -v)"
 echo "NPM: $(npm -v)"
 
 # Auto-detect Java 21 if default java is an older version
-if [ -d "$HOME/.local/share/mise/installs/java/21.0.2" ]; then
-  export JAVA_HOME="$HOME/.local/share/mise/installs/java/21.0.2"
-  export PATH="$JAVA_HOME/bin:$PATH"
+if java -version 2>&1 | grep -q ' version "17\| version "11\| version "8'; then
+  J21_DIR=$(ls -d "$HOME"/.local/share/mise/installs/java/21* 2>/dev/null | sort -r | head -n1)
+  if [ -n "$J21_DIR" ] && [ -d "$J21_DIR/bin" ]; then
+    export JAVA_HOME="$J21_DIR"
+    export PATH="$JAVA_HOME/bin:$PATH"
+  fi
 fi
 
 echo "Java: $(java -version 2>&1 | head -n 1)"
@@ -24,8 +27,8 @@ npx cap sync android
 echo ""
 echo "=== 3/3 Building APK with Gradle ==="
 cd android
-./gradlew assembleDebug
+./gradlew assembleRelease
 
 echo ""
 echo "=== Build Complete! ==="
-ls -lh app/build/outputs/apk/debug/app-debug.apk
+ls -lh app/build/outputs/apk/release/app-release.apk

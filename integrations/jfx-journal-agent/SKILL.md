@@ -110,6 +110,67 @@ curl -sS -X PUT -H "X-API-Key: $JFX_KEY" -H "Content-Type: application/json" \
 
 ## 2. cTrader Live Trading (Open, Close, Modify)
 
+- This week: `GET /v1/calendar`
+- Date range: `GET /v1/calendar?from=YYYY-MM-DD&to=YYYY-MM-DD`
+- Response: `{ data: [{ event, currency, date, time, impact, forecast, previous, actual }] }` — `impact` is `High`/`Medium`/`Low`/`Holiday`; `actual` is `null` until the event is released.
+
+```bash
+curl -sS -H "X-API-Key: $JFX_KEY" "$JFX_BASE/v1/calendar"
+```
+
+---
+
+## 1c. Checklists (requires `checklists:read` / `checklists:write`)
+
+The user's strategy checklists. Template shape:
+`{ id, name, isActive, createdAt, updatedAt, items: [{ id, text, phase }] }` — `phase` is `pre-entry`, `in-trade` or `post-trade`.
+
+- List all templates: `GET /v1/checklists`
+- One template: `GET /v1/checklists/:templateId`
+- Replace all templates: `PUT /v1/checklists` with `{ "templates": [...] }`
+- Create a template: `POST /v1/checklists` with `{ "name": "...", "items": [...] }`
+- Rename / activate: `PATCH /v1/checklists/:templateId` with `{ "name": "...", "isActive": true }`
+- Delete a template: `DELETE /v1/checklists/:templateId`
+- Add an item: `POST /v1/checklists/:templateId/items` with `{ "text": "...", "phase": "pre-entry" }`
+- Edit an item: `PATCH /v1/checklists/:templateId/items/:itemId` with `{ "text": "...", "phase": "in-trade" }`
+- Delete an item: `DELETE /v1/checklists/:templateId/items/:itemId`
+
+```bash
+curl -sS -H "X-API-Key: $JFX_KEY" "$JFX_BASE/v1/checklists"
+```
+
+---
+
+## 1d. Trading Locks (requires `locks:read` / `locks:write`)
+
+Per-portfolio hard limits: allowed pairs, max trades/day and lot-size range.
+Semantics (same as the app): tightening a live rule applies immediately; loosening a live rule is QUEUED for 24h (`pendingChange`); switching a rule off starts a 24h cooling countdown — the rule keeps enforcing until it elapses.
+
+- List every portfolio's locks: `GET /v1/locks`
+- One portfolio: `GET /v1/locks/:portfolioId`
+- Write rules: `PUT /v1/locks/:portfolioId` with any of `pairWhitelist`, `maxTrades`, `lotGuard`
+- Remove all locks: `DELETE /v1/locks/:portfolioId` (returns `409 unlock_in_progress` while a cooling countdown is running)
+
+```json
+{
+  "pairWhitelist": { "enabled": true, "symbolIds": [12345, 12346] },
+  "maxTrades": { "enabled": true, "maxPerDay": 2 },
+  "lotGuard": { "enabled": true, "minLots": 0.01, "maxLots": 0.5 }
+}
+```
+
+Each rule accepts `enabled: false` to request an unlock (24h cooling) — the response shows `unlockRequestedAt` and `cooldownMsRemaining`. A queued loosening shows up as `pendingChange: { value, requestedAt }`; it binds 24h after `requestedAt`. When trading, `locked_by_rule` responses already tell you which rule fired, so prefer reading `GET /v1/locks` once instead of polling `get_portfolios`.
+
+```bash
+curl -sS -X PUT -H "X-API-Key: $JFX_KEY" -H "Content-Type: application/json" \
+  -d '{"maxTrades":{"enabled":true,"maxPerDay":2}}' \
+  "$JFX_BASE/v1/locks/PORTFOLIO_ID"
+```
+
+---
+
+## 2. cTrader Live Trading (Open, Close, Modify)
+
 Endpoint: `POST /api/ctrader/trade` (or `POST https://jfxjournal.site/api/ctrader/trade`)
 Auth: `X-API-Key: $JFX_KEY` (or `Authorization: Bearer $JFX_KEY`). No broker access tokens needed — the server mints cTrader tokens from the stored OAuth grant.
 Always include header: `Content-Type: application/json`.
@@ -134,7 +195,7 @@ curl -sS -H "X-API-Key: $JFX_KEY" \
   -d '{"action":"check_auth"}' \
   "${JFX_CTRADER_TRADE_URL:-https://jfxjournal.site/api/ctrader/trade}"
 ```
-Returns: `{"ok": true, "accountId": 47876400, "isDemo": true, "userId": "..."}`
+Response quality: `symbol` is the resolved broker name (raw symbolIds are translated via `SYMBOLS_LIST`; the full `symbolNames` map is echoed in the response). `currentPrice` is a live mid from the broker quote feed. `profit` is the broker-deposited value; when the feed hasn't supplied one yet it is a labelled estimate — `profitEstimated: true` + `profitCurrency` (quote currency), so convert or mark it as approximate.
 
 #### Step 2: List All Available Accounts (Multi-Account Discovery)
 If the user specifies a specific broker or account, query all linked accounts first:
@@ -245,9 +306,14 @@ curl -sS -H "X-API-Key: $JFX_KEY" -H "Content-Type: application/json" \
 
 Reads the connected cTrader account: `{ balance, equity, margin, depositAssetId, swapFree, traderLogin, broker }` (amounts in the deposit currency). Pass `ctidTraderAccountId`/`isDemo` to target a specific account; otherwise the user's default account is used.
 
-## 2b. cTrader Live Candles (OHLC) — GET only
+Endpoint: `GET /api/ctrader/candles?symbol=EURUSD&timeframe=H1&count=500` (or `GET https://jfxjournal.site/api/ctrader/candles?...`) — **GET only**; a `POST` returns `405 { error: "Method not allowed" }` by design.
+Header: `X-API-Key: $JFX_KEY` — requires `trades:read` (or `trades:write`).
+Reads live trendbars from the user's own broker account (their cTrader must be connected), unlike the shared backtest store.
 
-Fetch broker trendbars for chart/replay context; requires `trades:read`:
+Query params: `symbol` (e.g. `EURUSD`) **or `symbolId`** (e.g. the raw id that `get_positions` returns — both accepted; name wins when both are sent), `timeframe` (default `H1`; `M1 M5 M15 M30 H1 H4 D1 W1 MN1`), `count` (default 500, max 5000), optional `from`/`to` (ms), `ctidTraderAccountId`, `isDemo` (default true).
+Response: `{ ok, symbol, symbolId, timeframe, digits, unit, accountId, isDemo, count, bars: [{ time, open, high, low, close }] }` (`time` is unix seconds).
+Units: all bar values are **real price units already scaled by 10^digits** (`digits: 3` for USDJPY → bars read `157.217`, never `157217`); `unit: "price"` is echoed so no caller re-scales. `openPrice` and `currentPrice` from positions are in the same units.
+Feed quirk: moments after a period boundary the first fetch may return `count: 0`; the server retries once and adds the warning `first_fetch_returned_no_bars_retried_ok`. A persistent `no_bars_for_window` means the window itself has no data.
 
 ```bash
 curl -sS -H "X-API-Key: $JFX_KEY" \

@@ -41,6 +41,8 @@ interface JournalProps {
   defaultPortfolioId?: string;
   activePortfolioName?: string;
   onSelectPortfolioId?: (id: string) => void;
+  /** Empty-state Log Trade entry: always lands on the connection gate ("Ready for the next step?"). */
+  onLogTrade?: () => void;
 }
 
 interface GroupedTrade {
@@ -478,12 +480,10 @@ const MiniCalendar = ({ year, month, trades, isDarkMode, onClick }: any) => {
         
         const pnl = dayTrades.reduce((acc: number, t: Trade) => acc + safePnL(t.pnl), 0);
         
-        // Match main calendar logic
-        if (Math.abs(pnl) < 5) return { bg: 'bg-zinc-400/80 shadow-sm shadow-zinc-400/10', text: 'text-white font-bold' };
-        if (pnl > 0) return { bg: 'bg-emerald-700/65 shadow-sm shadow-emerald-900/10', text: 'text-white font-bold' };
-        if (pnl < 0) return { bg: 'bg-rose-700/65 shadow-sm shadow-rose-900/10', text: 'text-white font-bold' };
-        
-        return { bg: 'bg-zinc-400', text: 'text-white font-bold' };
+        // Match main calendar logic: profit is green, loss is red, flat (0) is grey
+        if (pnl > 0.005) return { bg: 'bg-emerald-700/65 shadow-sm shadow-emerald-900/10', text: 'text-white font-bold' };
+        if (pnl < -0.005) return { bg: 'bg-rose-700/65 shadow-sm shadow-rose-900/10', text: 'text-white font-bold' };
+        return { bg: 'bg-zinc-400/80 shadow-sm shadow-zinc-400/10', text: 'text-white font-bold' };
     };
 
     return (
@@ -748,24 +748,23 @@ const CalendarView = ({ isDarkMode, trades, userProfile, onSelectTrade }: { isDa
                             ))}
                         </div>
                         <div className="grid grid-cols-7 gap-1 auto-rows-fr">
-                            {blanks.map(b => <div key={`blank-${b}`} className="min-h-[92px] sm:min-h-[80px]" />)}
+                            {blanks.map(b => <div key={`blank-${b}`} className="min-h-[70px] sm:min-h-[80px]" />)}
                             {days.map(day => { 
                                 const dayTrades = getTradesForDay(day); 
                                 const hasTrades = dayTrades.length > 0; 
                                 const dayPnL = dayTrades.reduce((acc, t) => acc + safePnL(t.pnl), 0); 
                                 
-                                // TradeZella style logic: BE/Grey if P&L is very small (e.g. < $5 absolute)
-                                const isBE = hasTrades && Math.abs(dayPnL) < 5;
-                                const isPositive = dayPnL >= 5; 
-                                const isNegative = dayPnL <= -5;
+                                const isPositive = dayPnL > 0.005; 
+                                const isNegative = dayPnL < -0.005;
+                                const isBE = hasTrades && !isPositive && !isNegative;
                                 
                                 const isCurrentDay = isToday(day); 
                                 
                                 const getBgColor = () => {
                                     if (!hasTrades) return isDarkMode ? 'bg-[#000000] border-[#27272a]' : 'bg-white border-slate-200';
-                                    if (isBE) return isDarkMode ? 'bg-zinc-500/20 border-zinc-500/30' : 'bg-slate-200 border-slate-300';
                                     if (isPositive) return isDarkMode ? 'bg-emerald-500/20 border-emerald-500/30' : 'bg-emerald-50 border-emerald-200';
                                     if (isNegative) return isDarkMode ? 'bg-rose-500/20 border-rose-500/30' : 'bg-rose-50 border-rose-200';
+                                    if (isBE) return isDarkMode ? 'bg-zinc-500/20 border-zinc-500/30' : 'bg-slate-200 border-slate-300';
                                     return '';
                                 };
 
@@ -776,7 +775,7 @@ const CalendarView = ({ isDarkMode, trades, userProfile, onSelectTrade }: { isDa
                                         disabled={!hasTrades}
                                         aria-label={hasTrades ? `View ${dayTrades.length} ${dayTrades.length === 1 ? 'trade' : 'trades'} on ${dateStrForDay(day)}` : `No trades on ${dateStrForDay(day)}`}
                                         onClick={() => { if (!hasTrades) return; try { haptic.selection(); } catch {} setSelectedDateStr(dateStrForDay(day)); }}
-                                        className={`relative rounded-lg border p-1.5 sm:p-2 flex flex-col items-center justify-center min-h-[92px] sm:min-h-[80px] transition-all duration-200 overflow-hidden group w-full text-center ${getBgColor()} ${hasTrades ? 'cursor-pointer active:scale-[0.98]' : 'cursor-default'} ${isDarkMode ? 'hover:border-zinc-600' : 'hover:shadow-md hover:-translate-y-0.5'} ${isCurrentDay ? 'ring-1.5 ring-indigo-500 ring-offset-1 ring-offset-[#000000]' : ''} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF4F01]`}>
+                                        className={`relative rounded-lg border p-1.5 sm:p-2 flex flex-col items-center justify-center min-h-[70px] sm:min-h-[80px] transition-all duration-200 overflow-hidden group w-full text-center ${getBgColor()} ${hasTrades ? 'cursor-pointer active:scale-[0.98]' : 'cursor-default'} ${isDarkMode ? 'hover:border-zinc-600' : 'hover:shadow-md hover:-translate-y-0.5'} ${isCurrentDay ? 'ring-1.5 ring-indigo-500 ring-offset-1 ring-offset-[#000000]' : ''} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF4F01]`}>
                                         <div className="absolute top-1.5 right-2 z-10">
                                             <span className={`text-[9px] font-bold ${isCurrentDay ? 'text-indigo-400 font-black' : isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>{day}</span>
                                         </div>
@@ -784,9 +783,9 @@ const CalendarView = ({ isDarkMode, trades, userProfile, onSelectTrade }: { isDa
                                         {hasTrades ? (
                                             <div className="flex flex-col items-center justify-center gap-0.5 relative z-10">
                                                 <div className={`text-xs sm:text-sm font-mono font-bold tracking-tight ${isPositive ? 'text-emerald-500' : isNegative ? 'text-rose-500' : (isDarkMode ? 'text-zinc-400' : 'text-slate-600')}`}>
-                                                    {dayPnL >= 0 ? '+' : '-'}{userProfile.currencySymbol}{Math.round(Math.abs(dayPnL)).toLocaleString()}
+                                                    {isPositive ? '+' : isNegative ? '-' : ''}{userProfile.currencySymbol}{Math.abs(dayPnL) >= 1000 ? Math.round(Math.abs(dayPnL)).toLocaleString() : Math.abs(dayPnL).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                                                 </div>
-                                                <div className={`text-[8px] font-bold uppercase tracking-wider opacity-40 whitespace-nowrap ${isDarkMode ? 'text-white' : 'text-black'}`}>
+                                                <div className={`text-[9px] font-bold uppercase tracking-wider opacity-40 whitespace-nowrap ${isDarkMode ? 'text-white' : 'text-black'}`}>
                                                     {dayTrades.length} {dayTrades.length === 1 ? 'Trade' : 'Trades'}
                                                 </div>
                                             </div>
@@ -872,9 +871,13 @@ const CalendarView = ({ isDarkMode, trades, userProfile, onSelectTrade }: { isDa
 const MobileTradeCard: React.FC<{ trade: Trade; onToggle: () => void; isSelected: boolean; onSelect: () => void; onDelete: (id: string) => void; onEdit: (trade: Trade) => void; showCheckbox: boolean; isDarkMode: boolean; currencySymbol: string }> = ({ trade, onToggle, isSelected, onSelect, onDelete, onEdit, showCheckbox, isDarkMode, currencySymbol }) => {
     const [swipeX, setSwipeX] = useState(0);
     const [dragging, setDragging] = useState(false);
+    // True only once the gesture is locked to the horizontal axis. Vertical
+    // scrolls (even with finger jitter) must never mount the swipe actions.
+    const [swiping, setSwiping] = useState(false);
     const touchStartX = React.useRef<number | null>(null);
     const touchStartY = React.useRef<number | null>(null);
     const touchMoved = React.useRef(false);
+    const swipeAxis = React.useRef<'none' | 'x' | 'y'>('none');
     const pnl = safePnL(trade.pnl);
     const currSym = currencySymbol || '$';
     const displayDate = trade.date || (trade.closeTime ? trade.closeTime.split('T')[0] : trade.openTime ? trade.openTime.split('T')[0] : '');
@@ -887,11 +890,14 @@ const MobileTradeCard: React.FC<{ trade: Trade; onToggle: () => void; isSelected
     return (
         <div className="relative overflow-hidden">
             {/* Swipe-right: delete */}
-            {(dragging || swipeX !== 0) && swipeX >= 0 && (
-                <div className="absolute left-0 top-0 bottom-0 w-[76px] flex items-center justify-start pl-1">
+            {(swiping || swipeX !== 0) && swipeX >= 0 && (
+                <div className="absolute left-0 top-0 bottom-0 w-[76px] flex items-center justify-start pl-1 z-20">
                     <button
                         aria-label="Delete trade"
-                        onClick={(e) => { e.stopPropagation(); if (window.confirm('Delete this trade?')) { onDelete(trade.id); } }}
+                        onClick={(e) => { 
+                            e.stopPropagation(); 
+                            onDelete(trade.id); 
+                        }}
                         className="w-[60px] h-[44px] rounded-xl bg-[#ff4f64] text-white flex items-center justify-center shadow-lg active:scale-95 transition-transform"
                     >
                         <Trash2 size={20} />
@@ -899,8 +905,8 @@ const MobileTradeCard: React.FC<{ trade: Trade; onToggle: () => void; isSelected
                 </div>
             )}
             {/* Swipe-left: edit */}
-            {(dragging || swipeX !== 0) && swipeX <= 0 && (
-                <div className="absolute right-0 top-0 bottom-0 w-[76px] flex items-center justify-end pr-1">
+            {(swiping || swipeX !== 0) && swipeX <= 0 && (
+                <div className="absolute right-0 top-0 bottom-0 w-[76px] flex items-center justify-end pr-1 z-20">
                     <button
                         aria-label="Edit trade"
                         onClick={(e) => { e.stopPropagation(); setSwipeX(0); onEdit(trade); }}
@@ -912,17 +918,41 @@ const MobileTradeCard: React.FC<{ trade: Trade; onToggle: () => void; isSelected
             )}
         <div
             onClick={() => { if (touchMoved.current) { touchMoved.current = false; return; } if (swipeX !== 0) { setSwipeX(0); return; } haptic.selection(); try { navigator.vibrate?.(10); } catch {} if (showCheckbox) { onSelect(); } else { onToggle(); } }}
-            onTouchStart={(e) => { touchStartX.current = e.touches[0].clientX; touchStartY.current = e.touches[0].clientY; touchMoved.current = false; setDragging(true); }}
+            onTouchStart={(e) => { touchStartX.current = e.touches[0].clientX; touchStartY.current = e.touches[0].clientY; touchMoved.current = false; swipeAxis.current = 'none'; setDragging(true); }}
             onTouchMove={(e) => {
                 if (touchStartX.current === null || touchStartY.current === null) return;
                 const dx = e.touches[0].clientX - touchStartX.current;
                 const dy = e.touches[0].clientY - touchStartY.current;
                 if (Math.abs(dx) > 10 || Math.abs(dy) > 10) touchMoved.current = true;
-                if (Math.abs(dy) > Math.abs(dx)) { setSwipeX(0); return; }
+                // Lock the gesture axis once, at the 10px threshold. After that
+                // a scroll can never flip into a swipe from finger jitter.
+                if (swipeAxis.current === 'none') {
+                    if (Math.abs(dy) >= 10 && Math.abs(dy) >= Math.abs(dx)) {
+                        swipeAxis.current = 'y';
+                        setSwipeX(0);
+                        return;
+                    }
+                    if (Math.abs(dx) >= 10 && Math.abs(dx) > Math.abs(dy)) {
+                        swipeAxis.current = 'x';
+                    } else {
+                        return;
+                    }
+                }
+                if (swipeAxis.current === 'y') return;
+                setSwiping(true);
                 setSwipeX(Math.max(-76, Math.min(76, dx)));
             }}
-            onTouchEnd={() => { touchStartX.current = null; touchStartY.current = null; setDragging(false); setSwipeX((v) => (v < -38 ? -76 : v > 38 ? 76 : 0)); }}
-            style={{ transform: `translateX(${swipeX}px)` }}
+            onTouchEnd={() => {
+                const axis = swipeAxis.current;
+                touchStartX.current = null;
+                touchStartY.current = null;
+                swipeAxis.current = 'none';
+                setDragging(false);
+                setSwiping(false);
+                if (axis === 'y') { setSwipeX(0); return; }
+                setSwipeX((v) => (v < -38 ? -76 : v > 38 ? 76 : 0));
+            }}
+            style={{ transform: `translateX(${swipeX}px)`, touchAction: 'pan-y' }}
             className={`relative z-10 flex items-center justify-between py-2.5 px-0 border-b cursor-pointer select-none active:bg-white/[0.04] ${
                 dragging ? '' : 'transition-transform duration-200'
             } ${
@@ -978,7 +1008,12 @@ const Journal: React.FC<JournalProps> = ({
     defaultPortfolioId,
     activePortfolioName,
     onSelectPortfolioId,
+    onLogTrade,
 }) => {
+    // Empty-state "Log Trade" entry point routes through the dedicated handler
+    // (mobile shells use it to land on the connection gate) with the direct
+    // view change as the desktop fallback.
+    const handleLogTradeNav = () => (onLogTrade ? onLogTrade() : onViewChange('log-trade'));
     const [searchTerm, setSearchTerm] = useState('');
     const [viewMode, setViewMode] = useState<'list' | 'calendar'>('list');
     const [expandedTradeId, setExpandedTradeId] = useState<string | null>(null);
@@ -2035,8 +2070,8 @@ const Journal: React.FC<JournalProps> = ({
                                             : "Try adjusting your search or date filter — or log manual trades to get started."}
                                 </p>
                                 <div className="flex flex-wrap items-center justify-center gap-2 mt-4">
-                                    <button 
-                                        onClick={() => onViewChange('log-trade')} 
+                                    <button
+                                        onClick={handleLogTradeNav}
                                         className="h-9 px-4 rounded-xl bg-[#FF4F01] text-white text-[12px] font-black tracking-wide shadow-[0_4px_16px_rgba(255,79,1,0.25)] flex items-center gap-1.5"
                                     >
                                         Log Trade
@@ -2116,7 +2151,7 @@ const Journal: React.FC<JournalProps> = ({
                                     description={searchTerm || dateRange ? "Try adjusting your search or date range to find trades." : (activePortfolioId && activePortfolioId !== 'all' ? `This portfolio (${activePortfolioName}) doesn't have any trades yet. Log manual trades to get started.` : "Start logging your trades to track your trading performance and build your trading journal.")}
                                     action={!searchTerm && !dateRange ? {
                                         label: "Log Trade",
-                                        onClick: () => onViewChange('log-trade')
+                                        onClick: handleLogTradeNav
                                     } : undefined}
                                 />
                             ) : (

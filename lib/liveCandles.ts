@@ -15,6 +15,9 @@ export const LIVE_TF_SECONDS: Record<string, number> = {
 /** In-memory cap for the live series (history top-up keeps it fresh). */
 export const MAX_LIVE_BARS = 2000;
 
+/** Hard ceiling for pan-loaded history in the live chart (Backtest Lab store parity). */
+export const MAX_HISTORY_BARS = 10_000;
+
 export interface RawSpot {
   bid?: number | string | null;
   ask?: number | string | null;

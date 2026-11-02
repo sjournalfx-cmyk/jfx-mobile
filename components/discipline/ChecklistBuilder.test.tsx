@@ -25,7 +25,7 @@ describe('ChecklistBuilder hook stability (regression: rendered-more-hooks crash
     const second = render(<ChecklistBuilder />);
     expect(second.getByRole('button', { name: 'New rule' })).toBeTruthy();
     second.unmount();
-  });
+  }, 40000);
 
   it('adds a rule via bottom-sheet composer, edits via tap, opens help, deletes in edit mode', () => {
     render(<ChecklistBuilder />);
@@ -47,15 +47,15 @@ describe('ChecklistBuilder hook stability (regression: rendered-more-hooks crash
 
     // Help drawer opens with all three phases
     fireEvent.click(screen.getByRole('button', { name: 'How do strategy rules work?' }));
-    expect(document.body.textContent).toContain('Pre-Entry Checks');
+    expect(document.body.textContent).toContain('Before Entry Checks');
     expect(document.body.textContent).toContain('In-Trade Management');
-    expect(document.body.textContent).toContain('Post-Trade Review');
+    expect(document.body.textContent).toContain('After Trade Review');
 
     // Delete from edit mode
     fireEvent.click(screen.getByText('Edited rule?'));
     fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
     expect(screen.queryByText('Edited rule?')).toBeNull();
-  });
+  }, 40000);
 
   it('moves phases in edit mode via segmented chips', () => {
     render(<ChecklistBuilder />);

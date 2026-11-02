@@ -11,9 +11,9 @@ interface ChecklistBuilderProps {
 }
 
 const PHASE_SHORT: Record<ChecklistPhase, string> = {
-  'pre-entry': 'Pre',
+  'pre-entry': 'Before',
   'in-trade': 'In',
-  'post-trade': 'Post',
+  'post-trade': 'After',
 };
 
 const PHASE_ORDER: ChecklistPhase[] = ['pre-entry', 'in-trade', 'post-trade'];
@@ -175,9 +175,9 @@ export const ChecklistBuilder: React.FC<ChecklistBuilderProps> = ({ isDarkMode =
 
   const filters: { id: Filter; label: string }[] = [
     { id: 'all', label: 'All' },
-    { id: 'pre-entry', label: 'Pre' },
+    { id: 'pre-entry', label: 'Before' },
     { id: 'in-trade', label: 'In' },
-    { id: 'post-trade', label: 'Post' },
+    { id: 'post-trade', label: 'After' },
   ];
 
   return (
@@ -216,7 +216,7 @@ export const ChecklistBuilder: React.FC<ChecklistBuilderProps> = ({ isDarkMode =
             <ListChecks size={22} />
           </span>
           <p className={`text-[13px] font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>No rules yet</p>
-          <p className={`text-[11px] leading-relaxed ${muted}`}>Build your pre-entry, in-trade and post-trade checklist to grade every trade on execution.</p>
+          <p className={`text-[11px] leading-relaxed ${muted}`}>Build your before-entry, in-trade and after-trade checklist to grade every trade on execution.</p>
         </div>
       )}
 

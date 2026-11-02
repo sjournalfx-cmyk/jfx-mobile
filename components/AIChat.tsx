@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Trade, UserProfile, DailyBias, EASession, Note, Goal } from '../types';
+import { Trade, UserProfile, DailyBias, EASession, Note, Goal, Portfolio } from '../types';
 import { modalResearchService, ModalModelType, getAssistantMode, AssistantContextSummary, describeAiError } from '../services/nvidiaAiService';
 import { browserSpeechService } from '../services/voiceInputService';
 import { calculateStats } from '../lib/statsUtils';
@@ -279,21 +279,34 @@ const stripAudioForStorage = (messages: Message[]): Message[] =>
 const reviveStoredMessages = (stored: Message[] = []): Message[] =>
   stored.map((m) => ({ ...m, timestamp: new Date(m.timestamp) }));
 
+const readSessionMessages = (storageKey: string): Message[] => {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    return raw ? reviveStoredMessages(JSON.parse(raw)) : [];
+  } catch (error) {
+    console.warn(`Error reading chat history key "${storageKey}":`, error);
+    return [];
+  }
+};
+
 const useSessionMessages = (storageKey: string): [Message[], React.Dispatch<React.SetStateAction<Message[]>>] => {
-  const [messages, setMessages] = useState<Message[]>(() => {
-    if (typeof window === 'undefined') return [];
-    try {
-      const raw = window.localStorage.getItem(storageKey);
-      return raw ? reviveStoredMessages(JSON.parse(raw)) : [];
-    } catch (error) {
-      console.warn(`Error reading chat history key "${storageKey}":`, error);
-      return [];
-    }
-  });
+  const [store, setStore] = useState(() => ({
+    key: storageKey,
+    messages: readSessionMessages(storageKey),
+  }));
+
+  // Switching keys (e.g. changing portfolios) loads that key's history without
+  // ever writing the previous key's messages into the new one.
+  useEffect(() => {
+    if (store.key === storageKey) return;
+    setStore({ key: storageKey, messages: readSessionMessages(storageKey) });
+  }, [storageKey, store.key]);
 
   useEffect(() => {
+    if (store.key !== storageKey) return;
     try {
-      const capped = stripAudioForStorage(messages);
+      const capped = stripAudioForStorage(store.messages);
       window.localStorage.setItem(
         storageKey,
         JSON.stringify(capped.length > MAX_STORED_MESSAGES ? capped.slice(-MAX_STORED_MESSAGES) : capped)
@@ -301,8 +314,17 @@ const useSessionMessages = (storageKey: string): [Message[], React.Dispatch<Reac
     } catch (error) {
       console.warn(`Error saving chat history key "${storageKey}":`, error);
     }
-  }, [storageKey, messages]);
+  }, [storageKey, store]);
 
+  const setMessages = useCallback<React.Dispatch<React.SetStateAction<Message[]>>>((value) => {
+    setStore((prev) => {
+      const base = prev.key === storageKey ? prev.messages : readSessionMessages(storageKey);
+      const next = value instanceof Function ? value(base) : value;
+      return { key: storageKey, messages: next };
+    });
+  }, [storageKey]);
+
+  const messages = store.key === storageKey ? store.messages : readSessionMessages(storageKey);
   return [messages, setMessages];
 };
 
@@ -469,6 +491,11 @@ interface AIChatProps {
   isBridgeOnline?: boolean;
   notes?: Note[];
   goals?: Goal[];
+  /** The portfolio currently selected in the app. Scopes every AI answer. */
+  activePortfolio?: Portfolio | null;
+  activeInitialBalance?: number;
+  currentBalance?: number;
+  balanceSource?: 'bridge' | 'ctrader' | null;
   onAddNote?: (note: Note) => Promise<Note | undefined>;
   onOpenSettings?: () => void;
   onBackToHome?: () => void;
@@ -954,13 +981,31 @@ const formatForexFactoryCalendarMarkdown = (events: ForexFactoryEvent[]): string
 };
 
 // --- Slash Commands --
-const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], userProfile, dailyBias = [], eaSession, lastKnownBridgeBalance, isBridgeOnline = false, notes = [], goals = [], onAddNote, onOpenSettings, onBackToHome }) => {
+const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], userProfile, dailyBias = [], eaSession, lastKnownBridgeBalance, isBridgeOnline = false, notes = [], goals = [], activePortfolio, activeInitialBalance, currentBalance, balanceSource = null, onAddNote, onOpenSettings, onBackToHome }) => {
+  // The active portfolio is the single source of truth for every private
+  // balance/performance answer. Trades are already scoped by the parent.
+  const portfolioContext = useMemo(() => {
+    if (!activePortfolio && typeof currentBalance !== 'number') return null;
+    return {
+      id: activePortfolio?.id ?? null,
+      name: activePortfolio?.name || 'Active Portfolio',
+      source: activePortfolio?.source || 'manual',
+      isDefault: Boolean(activePortfolio?.isDefault),
+      startingBalance: typeof activeInitialBalance === 'number'
+        ? activeInitialBalance
+        : activePortfolio?.startingBalance ?? null,
+      currentBalance: typeof currentBalance === 'number' ? currentBalance : null,
+      balanceSource,
+    };
+  }, [activePortfolio, activeInitialBalance, currentBalance, balanceSource]);
+
   // Full mentor context: notebook + goals ride as props, live open positions
   // come from the already-connected EA session. Rules checklist is read from
   // localStorage inside the AI service at send time (always fresh).
   const mentorExtraContext = useMemo(() => ({
     notes,
     goals,
+    portfolio: portfolioContext,
     openPositions: (eaSession?.data?.openPositions ?? []).map((p) => ({
       symbol: p.symbol,
       side: p.type,
@@ -969,7 +1014,7 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
       currentPrice: p.current_price,
       profit: p.profit,
     })),
-  }), [notes, goals, eaSession]);
+  }), [notes, goals, portfolioContext, eaSession]);
   const challengeOptions = useMemo(() => ([
     { id: 'emotions', label: 'Emotional Trading', desc: 'FOMO, revenge trading, fear of missing out', icon: <Brain size={20} /> },
     { id: 'discipline', label: 'Lack of Discipline', desc: 'Skipping trades, not following rules', icon: <ListChecks size={20} /> },
@@ -991,8 +1036,8 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
 
   const trades = useMemo(() => [...rawTrades].sort((a, b) => new Date(`${a.date}T${a.time}`).getTime() - new Date(`${b.date}T${b.time}`).getTime()), [rawTrades]);
   const analyticsSnapshot = useMemo(
-    () => buildAnalyticsAiSnapshot(trades, userProfile, dailyBias, eaSession, lastKnownBridgeBalance, isBridgeOnline),
-    [trades, userProfile, dailyBias, eaSession, lastKnownBridgeBalance, isBridgeOnline]
+    () => buildAnalyticsAiSnapshot(trades, userProfile, dailyBias, eaSession, lastKnownBridgeBalance, isBridgeOnline, false, portfolioContext),
+    [trades, userProfile, dailyBias, eaSession, lastKnownBridgeBalance, isBridgeOnline, portfolioContext]
   );
   const preferredPairOptions = useMemo(() => {
     const pairs = Array.from(new Set(rawTrades.map((trade) => trade.pair).filter(Boolean)));
@@ -1078,7 +1123,14 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
   }, [setDailyCredits]);
 
   const [researchMessages, setResearchMessages] = useSessionMessages('jfx_ai_chat_history_research');
-  const [mentorMessages, setMentorMessages] = useSessionMessages('jfx_ai_chat_history_mentor');
+  // Mentor history is fully separated per portfolio: switching portfolios must
+  // never leak one account's balances, trades, or coaching into another. The
+  // Default portfolio keeps the legacy key so existing chats are preserved.
+  const isDefaultPortfolio = Boolean(activePortfolio?.isDefault || activePortfolio?.id === 'default');
+  const mentorHistoryKey = isDefaultPortfolio
+    ? 'jfx_ai_chat_history_mentor'
+    : `jfx_ai_chat_history_mentor_${activePortfolio?.id || 'default'}`;
+  const [mentorMessages, setMentorMessages] = useSessionMessages(mentorHistoryKey);
   const AssistantIcon = selectedModel === 'deepseek' ? Telescope : Brain;
 
   const messages = selectedModel === 'deepseek' ? researchMessages : mentorMessages;
@@ -1781,7 +1833,13 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
     const fullStats = calculateStats(trades);
     const currency = userProfile?.currencySymbol || '$';
     return {
-      balance: formatSignedCurrency(userProfile?.initialBalance ?? 0, currency),
+      balance: formatSignedCurrency(
+        portfolioContext?.currentBalance
+          ?? portfolioContext?.startingBalance
+          ?? userProfile?.initialBalance
+          ?? 0,
+        currency
+      ),
       netProfit: formatSignedCurrency(fullStats.netProfit, currency),
       winRate: `${fullStats.winRate.toFixed(1)}%`,
       profitFactor: fullStats.profitFactor.toFixed(2),
@@ -1790,7 +1848,7 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
       riskPerTrade: userProfile?.defaultRR ? `${userProfile.defaultRR}R default` : 'Not set',
       bestPair: fullStats.bestPair ? `${fullStats.bestPair.symbol} (${formatSignedCurrency(fullStats.bestPair.pnl, currency)})` : 'N/A',
     };
-  }, [trades, userProfile]);
+  }, [trades, userProfile, portfolioContext]);
 
   const buildContextSummary = useCallback((mode: 'research' | 'mentor' | 'research-quick', historyUsed: number, isDeepAnalysis = false): AssistantContextSummary => {
     if (mode === 'research' || mode === 'research-quick') {

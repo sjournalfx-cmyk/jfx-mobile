@@ -16,6 +16,9 @@ interface ComplianceViewProps {
   currencySymbol: string;
   userProfile: UserProfile | null | undefined;
   onInfoClick?: (id: string) => void;
+  /** Nav for the locked cards' "Upgrade to Unlock" button (e.g. Settings > Billing). */
+  onUpgrade?: () => void;
+  onCta?: () => void;
 }
 
 /**
@@ -31,21 +34,25 @@ export const ComplianceView: React.FC<ComplianceViewProps> = ({
   currencySymbol,
   userProfile,
   onInfoClick,
+  onUpgrade,
+  onCta,
 }) => {
   const { activeTemplate } = useChecklistTemplates();
   const hasSnapshots = trades.some((t) => typeof t.adherenceRate === 'number');
 
-  const gateProps = { feature: 'complianceAnalytics' as const, userProfile };
+  const gateProps = { feature: 'complianceAnalytics' as const, userProfile, onUpgrade } as const;
 
   return (
     <div className="space-y-6 pb-20">
-      {/* FREE — the hook */}
-      <ComplianceKpis trades={trades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} />
-
       {!hasSnapshots ? (
-        <ComplianceEmptyState isDarkMode={isDarkMode} />
+        // No graded trades: show the single onboarding CTA instead of four
+        // "No graded trades yet" KPI placeholders stacked on top of it.
+        <ComplianceEmptyState isDarkMode={isDarkMode} onCta={onCta} />
       ) : (
         <>
+          {/* FREE — the hook */}
+          <ComplianceKpis trades={trades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} />
+
           {/* PREMIUM — deep analysis */}
           <FeatureGate
             {...gateProps}

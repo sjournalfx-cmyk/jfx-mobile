@@ -15,10 +15,36 @@ export interface LockRule {
   unlockRequestedAt?: string | null;
 }
 
+/**
+ * Queued loosening (mobile parity): a less-restrictive edit to an ACTIVE rule
+ * binds only after its own 24h wait. Tightening edits apply immediately.
+ */
+export interface PendingChange<T> {
+  value: T;
+  requestedAt: string;
+}
+
 export interface PortfolioLocks {
-  pairWhitelist?: { enabled: boolean; symbolIds: number[]; unlockRequestedAt?: string | null };
-  maxTrades?: { enabled: boolean; maxPerDay: number; unlockRequestedAt?: string | null };
-  lotGuard?: { enabled: boolean; minLots?: number; maxLots?: number; unlockRequestedAt?: string | null };
+  pairWhitelist?: {
+    enabled: boolean;
+    symbolIds: number[];
+    symbolNames?: Record<number, string>;
+    unlockRequestedAt?: string | null;
+    pendingChange?: PendingChange<{ symbolIds?: number[]; symbolNames?: Record<number, string> }> | null;
+  };
+  maxTrades?: {
+    enabled: boolean;
+    maxPerDay: number;
+    unlockRequestedAt?: string | null;
+    pendingChange?: PendingChange<{ maxPerDay?: number }> | null;
+  };
+  lotGuard?: {
+    enabled: boolean;
+    minLots?: number;
+    maxLots?: number;
+    unlockRequestedAt?: string | null;
+    pendingChange?: PendingChange<{ minLots?: number | null; maxLots?: number | null }> | null;
+  };
 }
 
 export function unlockMsRemaining(unlockRequestedAt: string | null | undefined, now = Date.now()): number {
@@ -38,6 +64,86 @@ export function isRuleActive(rule: LockRule | undefined, now = Date.now()): bool
   const req = rule.unlockRequestedAt ?? null;
   if (!req) return true;
   return unlockMsRemaining(req, now) > 0;
+}
+
+/** A pending loosen binds only after its own 24h wait. */
+export function pendingChangeElapsed(
+  change: { requestedAt?: string | null } | null | undefined,
+  now = Date.now()
+): boolean {
+  if (!change?.requestedAt) return false;
+  const t = Date.parse(change.requestedAt);
+  if (!Number.isFinite(t) || t > now) return false;
+  return t + LOCK_UNLOCK_COOLDOWN_MS <= now;
+}
+
+const finiteBound = (value: unknown): number | undefined => {
+  if (value === undefined || value === null || value === '') return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : undefined;
+};
+
+const normalizeLockBase = (rule: any, now: number): any => {
+  if (!rule.enabled) return { ...rule, pendingChange: null };
+  if (rule.unlockRequestedAt && unlockMsRemaining(rule.unlockRequestedAt, now) <= 0) {
+    return { ...rule, enabled: false, unlockRequestedAt: null, pendingChange: null };
+  }
+  if (rule.pendingChange && !Number.isFinite(Date.parse(rule.pendingChange.requestedAt))) {
+    return { ...rule, pendingChange: null };
+  }
+  return rule;
+};
+
+const normalizeLockPair = (rule: any, now: number): any => {
+  const base = normalizeLockBase(rule, now);
+  const change = base.pendingChange;
+  if (!change || !pendingChangeElapsed(change, now)) return base;
+  const value = change.value || {};
+  const nextIds = Array.isArray(value.symbolIds)
+    ? value.symbolIds.map(Number).filter((n: number) => Number.isFinite(n))
+    : base.symbolIds;
+  // An active rule must never end up with an empty whitelist (that would
+  // block every pair); keep the last current set instead.
+  const symbolIds = Array.isArray(nextIds) && nextIds.length === 0 && base.symbolIds.length > 0 ? base.symbolIds : nextIds;
+  const symbolNames = value.symbolNames && typeof value.symbolNames === 'object'
+    ? { ...base.symbolNames, ...value.symbolNames }
+    : base.symbolNames;
+  return { ...base, symbolIds, symbolNames, pendingChange: null };
+};
+
+const normalizeLockMax = (rule: any, now: number): any => {
+  const base = normalizeLockBase(rule, now);
+  const change = base.pendingChange;
+  if (!change || !pendingChangeElapsed(change, now)) return base;
+  const pendingMax = Number(change.value?.maxPerDay);
+  if (!Number.isFinite(pendingMax)) return { ...base, pendingChange: null };
+  return { ...base, maxPerDay: Math.max(1, Math.floor(pendingMax)), pendingChange: null };
+};
+
+const normalizeLockLot = (rule: any, now: number): any => {
+  const base = normalizeLockBase(rule, now);
+  const change = base.pendingChange;
+  if (!change || !pendingChangeElapsed(change, now)) return base;
+  const value = change.value || {};
+  const next = { ...base, pendingChange: null };
+  if (Object.prototype.hasOwnProperty.call(value, 'minLots')) next.minLots = finiteBound(value.minLots);
+  if (Object.prototype.hasOwnProperty.call(value, 'maxLots')) next.maxLots = finiteBound(value.maxLots);
+  return next;
+};
+
+/**
+ * Merge elapsed pending loosening and drop expired cooling requests.
+ * Both the enforcement gate and the summaries run on the normalized doc so a
+ * queued loosen never binds before its 24h wait elapses.
+ */
+export function normalizeLockDoc(locks: PortfolioLocks | null | undefined, now = Date.now()): PortfolioLocks {
+  if (!locks) return locks as PortfolioLocks;
+  return {
+    ...locks,
+    ...(locks.pairWhitelist ? { pairWhitelist: normalizeLockPair(locks.pairWhitelist, now) } : {}),
+    ...(locks.maxTrades ? { maxTrades: normalizeLockMax(locks.maxTrades, now) } : {}),
+    ...(locks.lotGuard ? { lotGuard: normalizeLockLot(locks.lotGuard, now) } : {}),
+  };
 }
 
 export function dayKeyInTz(timestampMs: number, tz?: string): string {
@@ -95,27 +201,27 @@ export function evaluateLocks(
   input: { symbolId: number | null; volumeLots: number; fillsToday: number },
   now = Date.now()
 ): LockVerdict {
-  if (!locks) return { allowed: true };
+  const doc = normalizeLockDoc(locks, now);
 
-  if (isRuleActive(locks.pairWhitelist, now)) {
+  if (isRuleActive(doc.pairWhitelist, now)) {
     const id = Number(input.symbolId);
-    const allowed = (locks.pairWhitelist?.symbolIds || []).map(Number);
+    const allowed = (doc.pairWhitelist?.symbolIds || []).map(Number);
     if (!Number.isFinite(id) || !allowed.includes(id)) {
       return { allowed: false, rule: 'pairWhitelist', message: "This pair isn't on the portfolio's allowed-pairs list." };
     }
   }
 
-  if (isRuleActive(locks.maxTrades, now)) {
-    const max = Math.max(1, Math.floor(Number(locks.maxTrades?.maxPerDay) || 1));
+  if (isRuleActive(doc.maxTrades, now)) {
+    const max = Math.max(1, Math.floor(Number(doc.maxTrades?.maxPerDay) || 1));
     if (input.fillsToday >= max) {
       return { allowed: false, rule: 'maxTrades', message: `Daily limit reached (${input.fillsToday}/${max}) — resets 00:00.` };
     }
   }
 
-  if (isRuleActive(locks.lotGuard, now)) {
+  if (isRuleActive(doc.lotGuard, now)) {
     const vol = Number(input.volumeLots);
-    const min = locks.lotGuard?.minLots !== undefined ? Number(locks.lotGuard.minLots) : undefined;
-    const max = locks.lotGuard?.maxLots !== undefined ? Number(locks.lotGuard.maxLots) : undefined;
+    const min = doc.lotGuard?.minLots !== undefined ? Number(doc.lotGuard.minLots) : undefined;
+    const max = doc.lotGuard?.maxLots !== undefined ? Number(doc.lotGuard.maxLots) : undefined;
     if ((min !== undefined && Number.isFinite(min) && vol < min) || (max !== undefined && Number.isFinite(max) && vol > max)) {
       return { allowed: false, rule: 'lotGuard', message: `Lot size ${Number.isFinite(vol) ? vol : '?'} is outside the allowed range.` };
     }
@@ -175,7 +281,7 @@ export function matchPortfoliosForAccount(rows: any[], accountId: number): Portf
   return out;
 }
 
-async function fetchPortfolioRows(deps: RestDeps, userId: string): Promise<any[] | null> {
+export async function fetchPortfolioRows(deps: RestDeps, userId: string): Promise<any[] | null> {
   // Prefer the full select; fall back to the minimal one when the
   // dashboard-era table predates is_default/is_archived/created_at.
   try {
@@ -326,7 +432,10 @@ export async function listPortfolioDetails(
       .map((a: any) => String(a.externalAccountId));
     let locks: PortfolioLockSummary | null = null;
     try {
-      const raw = await fetchPortfolioLocksStrict(deps, userId, id);
+      const stored = await fetchPortfolioLocksStrict(deps, userId, id);
+      // Summaries run on the normalized doc so agents see the currently
+      // ENFORCED limits (elapsed pendings applied, expired cooldowns cleared).
+      const raw = stored ? normalizeLockDoc(stored, now) : null;
       if (raw) {
         locks = {
           pairWhitelist: {

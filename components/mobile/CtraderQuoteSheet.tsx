@@ -39,7 +39,7 @@ export const CtraderQuoteSheet: React.FC<CtraderQuoteSheetProps> = ({
       />
 
       {/* Sheet */}
-      <div className="absolute bottom-0 left-0 right-0 bg-[#2b2b2b] rounded-t-[20px] pt-2 pb-[calc(1rem+env(safe-area-inset-bottom))] overflow-hidden animate-sheet-up">
+      <div className="absolute bottom-0 left-0 right-0 bg-[#000000] rounded-t-[20px] pt-2 pb-[calc(1rem+env(safe-area-inset-bottom))] overflow-hidden animate-sheet-up">
         <div className="mx-auto my-1 h-1 w-10 rounded-full bg-white/15 shrink-0" />
         <div className="px-5 pt-2 pb-1">
           <p className="text-[15px] font-bold text-zinc-400">{symbolName}</p>

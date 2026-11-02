@@ -624,7 +624,7 @@ export const WIDGET_HELP_DATABASE: Record<string, WidgetHelpArticle> = {
                 title: '1. Pinpoints what to train',
                 points: [
                     'The top of this list is exactly which part of your strategy needs psychological work.',
-                    'Fix one leaking rule at a time, starting with pre-entry.',
+                    'Fix one leaking rule at a time, starting with the before-entry checks.',
                 ],
             },
         ],
@@ -646,7 +646,7 @@ export const WIDGET_HELP_DATABASE: Record<string, WidgetHelpArticle> = {
         },
         howItHelps: [
             {
-                title: '1. Pre-Entry Checks — verification before opening',
+                title: '1. Before Entry Checks — verification before opening',
                 points: [
                     'Confirm the setup before risking money: trend alignment, candle closes, risk-to-reward, news blackout.',
                     'Examples: "15m candle closed above the level?", "Risk-to-Reward ≥ 1:2?", "No high-impact news within 30 min?"',
@@ -660,7 +660,7 @@ export const WIDGET_HELP_DATABASE: Record<string, WidgetHelpArticle> = {
                 ],
             },
             {
-                title: '3. Post-Trade Review — reflection questions',
+                title: '3. After Trade Review — reflection questions',
                 points: [
                     'Score yourself honestly after the trade: exit plan followed, emotions in check.',
                     'Examples: "Did I follow my exit plan?", "No FOMO or impulse to tamper with the trade?"',

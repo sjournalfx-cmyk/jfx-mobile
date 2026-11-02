@@ -162,7 +162,7 @@ export const MobileDashboardView: React.FC<MobileDashboardViewProps> = ({
       )}
 
       {/* 6. Account Balance — functional, per-portfolio */}
-      <div className="jfx-card p-4">
+      <div className="p-4 rounded-[16px] border-0 bg-[#0a0a0a]">
         <div className="flex items-center justify-between mb-2">
           <p className="jfx-label">Account Balance</p>
           {activePortfolio?.name ? (
@@ -171,7 +171,7 @@ export const MobileDashboardView: React.FC<MobileDashboardViewProps> = ({
             </span>
           ) : null}
         </div>
-        <p className="text-[28px] leading-none font-black jfx-value-mono text-white">{fmtMoney2(currentBalance)}</p>
+        <p className={`text-[28px] leading-none font-black jfx-value-mono ${currentBalance >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>{fmtMoney2(currentBalance)}</p>
         {liveBalanceSource === 'ctrader' ? (
           <p className="jfx-caption mt-1.5">
             Live broker balance · cTrader{isLiveBalance ? '' : ' · last synced'}

@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { X } from 'lucide-react';
 import { useToast } from '../ui/Toast';
 import { haptic } from '../../lib/haptics';
+import { notifyPositionClosed, handleExecutionFailure } from '../../lib/tradingNotifications';
 import { useCtraderSpots } from '../../hooks/useCtraderSpots';
+import { requestCtraderAutoSync } from '../../hooks/useCtraderAutoSync';
 import { calculateLivePositionProfit } from '../../lib/ctraderPnl';
 import type { CtraderQuoteSymbol } from '../../hooks/useCtraderSymbols';
 import type { CtraderPosition } from '../../services/ctraderService';
@@ -132,15 +134,19 @@ export const CtraderPositionsCard: React.FC<CtraderPositionsCardProps> = ({
         const svc = await import('../../services/ctraderService');
         await svc.closePosition(numericAccountId, pos.positionId, Number(pos.volume) || 0, isDemo);
         setConfirmingId(null);
-        addToast({
-          type: 'success',
-          title: 'Position closed',
-          message: `${pos.tradeSide === 'buy' ? 'Buy' : 'Sell'} ${Number(pos.volume).toFixed(2)} ${pos.symbol} closed`,
-          duration: 4000,
+        // Nudge the auto-sync so the closed deal lands in the trade
+        // journal within seconds (the ws execution event may also fire;
+        // both collapse into one debounced poll).
+        requestCtraderAutoSync(1500);
+        notifyPositionClosed({
+          symbol: pos.symbol,
+          side: pos.tradeSide === 'buy' ? 'buy' : 'sell',
+          volume: Number(pos.volume),
+          pnl: pos.profit,
         });
         await load();
       } catch (e: any) {
-        addToast({ type: 'error', title: 'Close failed', message: e?.message || 'Could not close position.', duration: 5000 });
+        handleExecutionFailure(e, { symbol: pos.symbol });
       } finally {
         setClosingId(null);
       }

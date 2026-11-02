@@ -36,7 +36,7 @@ interface CustomChartProps {
   // Placement cursor (TradingView-mobile aim model): blue dot + full crosshair
   // following the finger while a drawing tool is armed on touch.  Hosts only
   // set this on the touch aim path, so desktop hover is unaffected.
-  placementCursor?: { x: number; y: number; snapped?: boolean } | null;
+  placementCursor?: { x: number; y: number; time?: number; price?: number; logical?: number; snapped?: boolean } | null;
   showScrollToRealtime?: boolean;
   onScrollToRealtime?: () => void;
   // Extra prices that must stay inside the auto y-domain even while their
@@ -275,132 +275,144 @@ const CustomChart: React.FC<CustomChartProps> = ({
 
   // Mock "Chart/Series" objects for compatibility with existing DrawingLayer
   const mockApi = useMemo(() => {
+    const timeScaleApi = {
+      timeToCoordinate: (time: number) => {
+        if (data.length === 0) return null;
+        // TradingView-style anchoring: binary-search the bar timeline and
+        // interpolate fractionally between neighbouring bars. Exact-match
+        // findIndex is unnecessary and naive extrapolation from the last
+        // bar drifts across weekend/session gaps, which pushed drawings
+        // off-screen after timeframe switches.
+        return getX(timeToLogicalIndex(data, time));
+      },
+      logicalToCoordinate: (logical: number) => getX(logical),
+      coordinateToLogical: (x: number) => getIndexFromX(x),
+      coordinateToTime: (x: number) => {
+        const logical = getIndexFromX(x);
+        const idx = Math.round(logical);
+        if (idx >= 0 && idx < data.length) return data[idx].time;
+
+        // Estimate future/past time
+        if (data.length < 2) return null;
+        const lastTime = data[data.length - 1].time;
+        const prevTime = data[data.length - 2].time;
+        const interval = lastTime - prevTime;
+
+        return lastTime + (logical - (data.length - 1)) * interval;
+      },
+      // TradingView-style visible range helpers: the host captures the
+      // currently visible time window before a timeframe switch and
+      // restores it after the new data loads, so drawings stay on screen.
+      getVisibleRange: () => {
+        const chartWidth = viewState.current.width - PADDING_RIGHT;
+        const toTime = (logical: number) => {
+          const idx = Math.round(logical);
+          if (idx >= 0 && idx < data.length) return data[idx].time;
+          if (data.length < 2) return null;
+          const interval = data[data.length - 1].time - data[data.length - 2].time;
+          return data[data.length - 1].time + (logical - (data.length - 1)) * interval;
+        };
+        const from = toTime(getIndexFromX(0));
+        const to = toTime(getIndexFromX(chartWidth));
+        if (from === null || to === null) return null;
+        return { from, to };
+      },
+      setVisibleRange: (range: { from: number; to: number }) => {
+        if (!range || data.length < 2) return;
+        const interval = data[data.length - 1].time - data[data.length - 2].time;
+        if (interval <= 0) return;
+        const chartWidth = viewState.current.width - PADDING_RIGHT;
+        if (chartWidth <= 0) return;
+        const lastTime = data[data.length - 1].time;
+        const logicalFrom = (range.from - lastTime) / interval + (data.length - 1);
+        const logicalTo = (range.to - lastTime) / interval + (data.length - 1);
+        const span = logicalTo - logicalFrom;
+        if (span <= 0) return;
+        const newScaleX = Math.max(0.5, Math.min(200, chartWidth / span));
+        viewState.current.scaleX = newScaleX;
+        viewState.current.offsetX = chartWidth - (data.length - 1 - logicalFrom) * newScaleX;
+        setChartRevision(r => r + 1);
+        draw();
+        notifyViewStateChange();
+      },
+      fitContent: () => {
+        viewState.current.offsetX = 0;
+        viewState.current.scaleX = (viewState.current.width - PADDING_RIGHT) / Math.max(data.length, 1);
+        viewState.current.isManualPriceRange = false;
+        setChartRevision(r => r + 1);
+        draw();
+        notifyViewStateChange();
+      },
+      scrollToRealtime: () => {
+        viewState.current.offsetX = 0;
+        viewState.current.isManualPriceRange = false;
+        setChartRevision(r => r + 1);
+        draw();
+        notifyViewStateChange();
+      },
+      applyOptions: (options: any) => {
+        if (options.barSpacing !== undefined) {
+          const oldScaleX = viewState.current.scaleX;
+          const newScaleX = Math.max(0.5, Math.min(200, options.barSpacing));
+          
+          // Zoom around the center of the chart if no specific point is provided
+          const centerX = (viewState.current.width - PADDING_RIGHT) / 2;
+          const logicalAtCenter = getIndexFromX(centerX);
+          
+          viewState.current.scaleX = newScaleX;
+          const chartWidth = viewState.current.width - PADDING_RIGHT;
+          viewState.current.offsetX = chartWidth - centerX - (data.length - 1 - logicalAtCenter) * newScaleX;
+          
+          setChartRevision(r => r + 1);
+          draw();
+          notifyViewStateChange();
+        }
+        if (options.rightBarSpacing !== undefined) {
+            // Map rightBarSpacing to some offset adjustment if needed, 
+            // but usually barSpacing is what controls zoom.
+            // For compatibility with the current BacktestLab zoom buttons:
+            const zoomFactor = options.rightBarSpacing > 100 ? 1.1 : 0.9;
+            const oldScaleX = viewState.current.scaleX;
+            const newScaleX = Math.max(0.5, Math.min(200, oldScaleX * zoomFactor));
+            
+            const centerX = (viewState.current.width - PADDING_RIGHT) / 2;
+            const logicalAtCenter = getIndexFromX(centerX);
+            
+            viewState.current.scaleX = newScaleX;
+            const chartWidth = viewState.current.width - PADDING_RIGHT;
+            viewState.current.offsetX = chartWidth - centerX - (data.length - 1 - logicalAtCenter) * newScaleX;
+            
+            setChartRevision(r => r + 1);
+            draw();
+            notifyViewStateChange();
+        }
+      },
+      updateOffsetForNewBar: (isFollowing: boolean) => {
+        // If following is true, we do nothing to offsetX. 
+        // getX is relative to (data.length - 1), so offsetX=constant means latest bar stays at fixed X.
+
+        // If following is false, we want historical bars to stay at fixed X.
+        // As data.length increases, we must decrease offsetX by scaleX to counteract the shift.
+        if (!isFollowing) {
+          viewState.current.offsetX -= viewState.current.scaleX;
+        }
+        setChartRevision(r => r + 1);
+      }
+    };
+
     return {
       chart: {
-        timeScale: () => ({
-          timeToCoordinate: (time: number) => {
-            if (data.length === 0) return null;
-            // TradingView-style anchoring: binary-search the bar timeline and
-            // interpolate fractionally between neighbouring bars. Exact-match
-            // findIndex is unnecessary and naive extrapolation from the last
-            // bar drifts across weekend/session gaps, which pushed drawings
-            // off-screen after timeframe switches.
-            return getX(timeToLogicalIndex(data, time));
-          },
-          logicalToCoordinate: (logical: number) => getX(logical),
-          coordinateToLogical: (x: number) => getIndexFromX(x),
-          coordinateToTime: (x: number) => {
-            const logical = getIndexFromX(x);
-            const idx = Math.round(logical);
-            if (idx >= 0 && idx < data.length) return data[idx].time;
-
-            // Estimate future/past time
-            if (data.length < 2) return null;
-            const lastTime = data[data.length - 1].time;
-            const prevTime = data[data.length - 2].time;
-            const interval = lastTime - prevTime;
-
-            return lastTime + (logical - (data.length - 1)) * interval;
-          },
-          // TradingView-style visible range helpers: the host captures the
-          // currently visible time window before a timeframe switch and
-          // restores it after the new data loads, so drawings stay on screen.
-          getVisibleRange: () => {
-            const chartWidth = viewState.current.width - PADDING_RIGHT;
-            const toTime = (logical: number) => {
-              const idx = Math.round(logical);
-              if (idx >= 0 && idx < data.length) return data[idx].time;
-              if (data.length < 2) return null;
-              const interval = data[data.length - 1].time - data[data.length - 2].time;
-              return data[data.length - 1].time + (logical - (data.length - 1)) * interval;
-            };
-            const from = toTime(getIndexFromX(0));
-            const to = toTime(getIndexFromX(chartWidth));
-            if (from === null || to === null) return null;
-            return { from, to };
-          },
-          setVisibleRange: (range: { from: number; to: number }) => {
-            if (!range || data.length < 2) return;
-            const interval = data[data.length - 1].time - data[data.length - 2].time;
-            if (interval <= 0) return;
-            const chartWidth = viewState.current.width - PADDING_RIGHT;
-            if (chartWidth <= 0) return;
-            const lastTime = data[data.length - 1].time;
-            const logicalFrom = (range.from - lastTime) / interval + (data.length - 1);
-            const logicalTo = (range.to - lastTime) / interval + (data.length - 1);
-            const span = logicalTo - logicalFrom;
-            if (span <= 0) return;
-            const newScaleX = Math.max(0.5, Math.min(200, chartWidth / span));
-            viewState.current.scaleX = newScaleX;
-            viewState.current.offsetX = chartWidth - (data.length - 1 - logicalFrom) * newScaleX;
-            setChartRevision(r => r + 1);
-            draw();
-            notifyViewStateChange();
-          },
-          fitContent: () => {
-            viewState.current.offsetX = 0;
-            viewState.current.scaleX = (viewState.current.width - PADDING_RIGHT) / Math.max(data.length, 1);
-            viewState.current.isManualPriceRange = false;
-            setChartRevision(r => r + 1);
-            draw();
-            notifyViewStateChange();
-          },
-          scrollToRealtime: () => {
-            viewState.current.offsetX = 0;
-            viewState.current.isManualPriceRange = false;
-            setChartRevision(r => r + 1);
-            draw();
-            notifyViewStateChange();
-          },
-          applyOptions: (options: any) => {
-            if (options.barSpacing !== undefined) {
-              const oldScaleX = viewState.current.scaleX;
-              const newScaleX = Math.max(0.5, Math.min(200, options.barSpacing));
-              
-              // Zoom around the center of the chart if no specific point is provided
-              const centerX = (viewState.current.width - PADDING_RIGHT) / 2;
-              const logicalAtCenter = getIndexFromX(centerX);
-              
-              viewState.current.scaleX = newScaleX;
-              const chartWidth = viewState.current.width - PADDING_RIGHT;
-              viewState.current.offsetX = chartWidth - centerX - (data.length - 1 - logicalAtCenter) * newScaleX;
-              
-              setChartRevision(r => r + 1);
-              draw();
-              notifyViewStateChange();
-            }
-            if (options.rightBarSpacing !== undefined) {
-                // Map rightBarSpacing to some offset adjustment if needed, 
-                // but usually barSpacing is what controls zoom.
-                // For compatibility with the current BacktestLab zoom buttons:
-                const zoomFactor = options.rightBarSpacing > 100 ? 1.1 : 0.9;
-                const oldScaleX = viewState.current.scaleX;
-                const newScaleX = Math.max(0.5, Math.min(200, oldScaleX * zoomFactor));
-                
-                const centerX = (viewState.current.width - PADDING_RIGHT) / 2;
-                const logicalAtCenter = getIndexFromX(centerX);
-                
-                viewState.current.scaleX = newScaleX;
-                const chartWidth = viewState.current.width - PADDING_RIGHT;
-                viewState.current.offsetX = chartWidth - centerX - (data.length - 1 - logicalAtCenter) * newScaleX;
-                
-                setChartRevision(r => r + 1);
-                draw();
-                notifyViewStateChange();
-            }
-          },
-          updateOffsetForNewBar: (isFollowing: boolean) => {
-            // If following is true, we do nothing to offsetX. 
-            // getX is relative to (data.length - 1), so offsetX=constant means latest bar stays at fixed X.
-
-            // If following is false, we want historical bars to stay at fixed X.
-            // As data.length increases, we must decrease offsetX by scaleX to counteract the shift.
-            if (!isFollowing) {
-              viewState.current.offsetX -= viewState.current.scaleX;
-            }
-            setChartRevision(r => r + 1);
-          }
-        })
+        timeScale: () => timeScaleApi,
+        timeToCoordinate: timeScaleApi.timeToCoordinate,
+        logicalToCoordinate: timeScaleApi.logicalToCoordinate,
+        coordinateToLogical: timeScaleApi.coordinateToLogical,
+        coordinateToTime: timeScaleApi.coordinateToTime,
+        getVisibleRange: timeScaleApi.getVisibleRange,
+        setVisibleRange: timeScaleApi.setVisibleRange,
+        fitContent: timeScaleApi.fitContent,
+        scrollToRealtime: timeScaleApi.scrollToRealtime,
+        applyOptions: timeScaleApi.applyOptions,
+        updateOffsetForNewBar: timeScaleApi.updateOffsetForNewBar,
       },
       series: {
         priceToCoordinate: (price: number) => getY(price),
@@ -1075,6 +1087,16 @@ const CustomChart: React.FC<CustomChartProps> = ({
       else if (pv.type === 'vertical') { ctx.moveTo(pvX2, 0); ctx.lineTo(pvX2, chartHeight); }
       else if (pv.type === 'rect') {
         ctx.strokeRect(Math.min(pvP1, pvX2), Math.min(pvY1, pvY2), Math.abs(pvX2 - pvP1), Math.abs(pvY2 - pvY1));
+      } else if (pv.type === 'ray') {
+        // Match the committed ray's projection so the single ghost preview
+        // doesn't jump shape when the drawing is finalised.
+        const pvRay = getRayCoordinates(pvP1, pvY1, pvX2, pvY2, chartWidth, chartHeight);
+        ctx.moveTo(pvRay.x1, pvRay.y1);
+        ctx.lineTo(pvRay.x2, pvRay.y2);
+      } else if (pv.type === 'trendline' && (pv.extendLeft || pv.extendRight)) {
+        const pvSeg = extendSegmentToBounds(pvP1, pvY1, pvX2, pvY2, chartWidth, chartHeight, !!pv.extendLeft, !!pv.extendRight);
+        ctx.moveTo(pvSeg.x1, pvSeg.y1);
+        ctx.lineTo(pvSeg.x2, pvSeg.y2);
       } else {
         ctx.moveTo(pvP1, pvY1);
         ctx.lineTo(pvX2, pvY2);
@@ -1476,6 +1498,50 @@ const CustomChart: React.FC<CustomChartProps> = ({
           ctx.fillText(tText, tx, chartHeight + 14);
         }
       }
+
+      // Placement crosshair axis badges (price on right scale, date/time on bottom scale)
+      if (placementCursor) {
+        const pcx = placementCursor.x;
+        const pcy = placementCursor.y;
+
+        // Price badge on the right axis
+        const pcPrice = (placementCursor as any).price !== undefined && Number.isFinite((placementCursor as any).price)
+          ? (placementCursor as any).price
+          : getPriceFromY(pcy);
+        const priceText = formatPrice(pcPrice);
+        ctx.font = 'bold 10px monospace';
+        const pw = ctx.measureText(priceText).width + 14;
+        const py = Math.max(9, Math.min(chartHeight - 9, pcy));
+        ctx.fillStyle = '#2962ff';
+        roundRectPath(ctx, chartWidth + 1, py - 9, pw, 18, 4);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(priceText, chartWidth + 8, py);
+
+        // Date/time badge on the bottom axis
+        let pcTime = (placementCursor as any).time;
+        if (!pcTime) {
+          const hoverIdx = Math.round(getIndexFromX(pcx));
+          if (hoverIdx >= 0 && hoverIdx < data.length) {
+            pcTime = data[hoverIdx].time;
+          }
+        }
+        if (pcTime) {
+          const tText = formatAxisTime(pcTime, intervalSec);
+          ctx.font = 'bold 10px monospace';
+          const tw = ctx.measureText(tText).width + 14;
+          const tx = Math.max(tw / 2 + 2, Math.min(chartWidth - tw / 2 - 2, pcx));
+          ctx.fillStyle = '#2962ff';
+          roundRectPath(ctx, tx - tw / 2, chartHeight + 4, tw, 18, 4);
+          ctx.fill();
+          ctx.fillStyle = '#ffffff';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(tText, tx, chartHeight + 14);
+        }
+      }
     }
   }, [data, isDarkMode, getX, getY, getPriceFromY, getIndexFromX, getInterval, drawings, trades, tradingView, symbol, timeframe, selectedIds, selectedDrawingId, hoveredDrawingId, previewDrawing, previewMouse, snapIndicator, placementCursor, isSelectBarMode, selectBarIndex, autoFitTrades, priceAnchors]);
 
@@ -1506,6 +1572,10 @@ const CustomChart: React.FC<CustomChartProps> = ({
         mouse.current = { isDown: true, lastX: x, lastY: y, dragType: 'PAN' as any };
         // Mark as select drag so mouseMove routes to selector instead of pan
         (mouse.current as any)._selectDrag = true;
+        // Remember the press origin so mouseUp can tell a clean click from a
+        // real drag (lastX is overwritten while dragging).
+        (mouse.current as any)._selectDownX = x;
+        (mouse.current as any)._selectDownY = y;
         if (containerRef.current) containerRef.current.style.cursor = 'ew-resize';
         e.preventDefault();
         return;
@@ -1652,14 +1722,22 @@ const CustomChart: React.FC<CustomChartProps> = ({
     const wasSelectDrag = (mouse.current as any)._selectDrag;
     // Click-to-cut: if this was a select-bar drag/tap, cut at the current hover index
     if (isSelectBarMode && (wasSelectDrag || !mouse.current.isDown)) {
-      // If mouse was down as select drag, onSelectBarMove already positioned the line — now cut only on a tap/click (small movement)
+      // Cut only on a tap/click (small movement between press origin and
+      // release — comparing against lastX would always pass since the
+      // selector drag updates lastX, so a parked line must never cut here).
       if (e && onSelectBar && selectBarIndex !== null && selectBarIndex !== undefined) {
-        const moved = Math.abs((e.clientX ?? 0) - (mouse.current.lastX ?? e.clientX)) < 8;
+        const downX = (mouse.current as any)._selectDownX;
+        const downY = (mouse.current as any)._selectDownY;
+        const moved = downX !== undefined && downY !== undefined
+          ? Math.hypot(e.clientX - downX, e.clientY - downY) < 8
+          : false;
         if (moved) onSelectBar(selectBarIndex);
       }
     }
     mouse.current.isDown = false;
     (mouse.current as any)._selectDrag = false;
+    (mouse.current as any)._selectDownX = undefined;
+    (mouse.current as any)._selectDownY = undefined;
     if (containerRef.current) containerRef.current.style.cursor = isSelectBarMode ? 'ew-resize' : 'crosshair';
     if (isSelectBarMode) draw();
   };

@@ -15,6 +15,8 @@ interface FeatureGateProps {
   variant?: 'inline' | 'block' | 'card';
   title?: string;
   description?: string;
+  /** Fires from the locked card's "Upgrade to Unlock" button (e.g. nav to Settings > Billing). */
+  onUpgrade?: () => void;
 }
 
 export const FeatureGate: React.FC<FeatureGateProps> = ({
@@ -25,6 +27,7 @@ export const FeatureGate: React.FC<FeatureGateProps> = ({
   variant = 'block',
   title = 'Feature Locked',
   description = 'This feature is available on higher tier plans.',
+  onUpgrade,
 }) => {
   const currentPlan = normalizePlan(userProfile?.plan);
   const hasAccess = PLAN_FEATURES[currentPlan as keyof typeof PLAN_FEATURES]?.[feature] ?? false;
@@ -45,7 +48,7 @@ export const FeatureGate: React.FC<FeatureGateProps> = ({
         </div>
         <h3 className="text-lg font-bold mb-2">{title}</h3>
         <p className="text-sm text-zinc-500 mb-6 max-w-xs">{description}</p>
-        <Button variant="primary" size="sm">
+        <Button variant="primary" size="sm" onClick={onUpgrade}>
           Upgrade to Unlock
         </Button>
       </Card>

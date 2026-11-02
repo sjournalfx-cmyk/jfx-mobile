@@ -19,11 +19,30 @@ import { useConnectionMode } from '../hooks/useConnectionMode';
 import { EA_BRIDGE_URL } from '../lib/constants';
 import { getSASTDateTime } from '../lib/timeUtils';
 import { normalizeTrade } from '../lib/trade-normalization';
-import { parseMTTradeCSV } from '../lib/trade-import';
 import { hasActiveSession as hasCtraderSession, hasLoggedOut as hasCtraderLoggedOut } from '../services/ctraderService';
+import { requestCtraderAutoSync } from '../hooks/useCtraderAutoSync';
 import { persistentGetSync, persistentSet } from '../lib/persistentStore';
 import { getPipSize } from '../lib/tradeDirectionRepair';
+import { parseMTTradeCSV } from '../lib/trade-import';
 import { isNative } from '../lib/capacitor';
+import { useToast } from './ui/Toast';
+import ConfirmationModal from './ConfirmationModal';
+import { PhasedLoader } from './ui/PhasedLoader';
+import { DESKTOP_BRIDGE_ENABLED } from '../config/features';
+import {
+    CTRADER_BROKERS,
+    BrokerLogo,
+    findBrokerLogo,
+    CtraderBrokersDrawer,
+} from './ctrader/CtraderBrokersDrawer';
+
+/** Phases shown while the cTrader account details load after connect/sync. */
+const CTRADER_SYNC_PHASES = [
+    { icon: RefreshCw, text: 'Opening secure channel' },
+    { icon: Layers, text: 'Fetching account details' },
+    { icon: Activity, text: 'Loading positions & orders' },
+    { icon: CheckCircle2, text: 'Finalizing sync' },
+];
 
 interface BridgeProps {
     isDarkMode: boolean;
@@ -47,13 +66,22 @@ interface BridgeProps {
     onLinkAccount?: (portfolioId: string, account: { provider: string; externalAccountId?: string }) => Promise<void> | void;
     linkCollisionCheck?: (provider: string, externalAccountId: string, excludeId?: string) => Portfolio | null;
     onDoneLink?: () => void;
+    onCtraderDisconnect?: () => Promise<void> | void;
     /** Active/default portfolio ids so broker imports land in the visible portfolio. */
     activePortfolioId?: string | null;
     defaultPortfolioId?: string | null;
     activePortfolioName?: string;
+    /**
+     * Mobile shell: the Ready-for-the-next-step gate is the chooser — never
+     * show the "Choose Your Connection" screen. Bare visits default to the
+     * cTrader connector (bridge is feature-disabled).
+     */
+    hideMethodChoice?: boolean;
+    /** hideMethodChoice mode: where to go when the user backs out of a connector. */
+    onExitSetup?: () => void;
 }
 
-const Bridge: React.FC<BridgeProps> = ({ isDarkMode, userProfile, onUpdateProfile, eaSession, isDemoMode = false, onTradeAdded, onEditTrade, onAddOffline, onImportTrades, onTradesAddedBatch, onTradesDeletedBatch, trades, userId, onNavigateToJournal, linkPortfolio, onLinkAccount, linkCollisionCheck, onDoneLink, activePortfolioId, defaultPortfolioId, activePortfolioName }) => {
+const Bridge: React.FC<BridgeProps> = ({ isDarkMode, userProfile, onUpdateProfile, eaSession, isDemoMode = false, onTradeAdded, onEditTrade, onAddOffline, onImportTrades, onTradesAddedBatch, onTradesDeletedBatch, trades, userId, onNavigateToJournal, linkPortfolio, onLinkAccount, linkCollisionCheck, onDoneLink, onCtraderDisconnect, activePortfolioId, defaultPortfolioId, activePortfolioName, hideMethodChoice = false, onExitSetup }) => {
     const [isInternalConnected, setIsInternalConnected] = useState(userProfile.eaConnected);
     const [syncKey, setSyncKey] = useState(userProfile.syncKey || '');
     const { connectionMode, updateConnectionMode } = useConnectionMode(userId, userProfile);
@@ -75,6 +103,13 @@ const Bridge: React.FC<BridgeProps> = ({ isDarkMode, userProfile, onUpdateProfil
             updateConnectionMode(null);
         }
     }, [isDemoMode, connectionMode, updateConnectionMode]);
+
+    // Back out of a connector: on mobile (the gate is the chooser) exit to the
+    // shell; desktop falls back to the method-choice screen.
+    const handleConnectorBack = () => {
+        if (hideMethodChoice && onExitSetup) onExitSetup();
+        else updateConnectionMode(null);
+    };
 
     // Clear the OAuth redirect flag AFTER the initial render, so it survives
     // React 18 StrictMode's mount → unmount → remount cycle.
@@ -132,10 +167,35 @@ const Bridge: React.FC<BridgeProps> = ({ isDarkMode, userProfile, onUpdateProfil
         }
     }, [eaSession]);
 
+    // A saved bridge mode must never restart setup while the feature is off.
+    // Existing connected bridges still fall through to the live monitor.
+    if (!DESKTOP_BRIDGE_ENABLED && connectionMode === 'bridge' && !isInternalConnected && !isDemoMode) {
+        if (hideMethodChoice) {
+            return <CtraderConnect isDarkMode={isDarkMode} onBack={handleConnectorBack} userProfile={userProfile}
+                userId={userId}
+                onTradeAdded={onTradeAdded}
+                onAddOffline={onAddOffline}
+                trades={trades}
+                onNavigateToJournal={onNavigateToJournal}
+                linkPortfolio={linkPortfolio}
+                onLinkAccount={onLinkAccount}
+                linkCollisionCheck={linkCollisionCheck}
+                onDoneLink={onDoneLink}
+                onCtraderDisconnect={onCtraderDisconnect}
+                activePortfolioId={activePortfolioId}
+                defaultPortfolioId={defaultPortfolioId}
+                activePortfolioName={activePortfolioName || linkPortfolio?.name}
+                onTradesAddedBatch={onTradesAddedBatch}
+                onTradesDeletedBatch={onTradesDeletedBatch}
+            />;
+        }
+        return <MethodChoice onSelect={updateConnectionMode} onImportTrades={onImportTrades} isDarkMode={isDarkMode} isDemoMode={isDemoMode} />;
+    }
+
     if (connectionMode === 'ctrader') {
         return <CtraderConnect
             isDarkMode={isDarkMode}
-            onBack={() => updateConnectionMode(null)}
+            onBack={handleConnectorBack}
             userProfile={userProfile}
             userId={userId}
             onTradeAdded={onTradeAdded}
@@ -146,6 +206,7 @@ const Bridge: React.FC<BridgeProps> = ({ isDarkMode, userProfile, onUpdateProfil
             onLinkAccount={onLinkAccount}
             linkCollisionCheck={linkCollisionCheck}
             onDoneLink={onDoneLink}
+            onCtraderDisconnect={onCtraderDisconnect}
             activePortfolioId={activePortfolioId}
             defaultPortfolioId={defaultPortfolioId}
             activePortfolioName={activePortfolioName || linkPortfolio?.name}
@@ -155,6 +216,25 @@ const Bridge: React.FC<BridgeProps> = ({ isDarkMode, userProfile, onUpdateProfil
     }
 
     if (!connectionMode || isDemoMode) {
+        if (hideMethodChoice) {
+            return <CtraderConnect isDarkMode={isDarkMode} onBack={handleConnectorBack} userProfile={userProfile}
+                userId={userId}
+                onTradeAdded={onTradeAdded}
+                onAddOffline={onAddOffline}
+                trades={trades}
+                onNavigateToJournal={onNavigateToJournal}
+                linkPortfolio={linkPortfolio}
+                onLinkAccount={onLinkAccount}
+                linkCollisionCheck={linkCollisionCheck}
+                onDoneLink={onDoneLink}
+                onCtraderDisconnect={onCtraderDisconnect}
+                activePortfolioId={activePortfolioId}
+                defaultPortfolioId={defaultPortfolioId}
+                activePortfolioName={activePortfolioName || linkPortfolio?.name}
+                onTradesAddedBatch={onTradesAddedBatch}
+                onTradesDeletedBatch={onTradesDeletedBatch}
+            />;
+        }
         return <MethodChoice onSelect={updateConnectionMode} onImportTrades={onImportTrades} isDarkMode={isDarkMode} isDemoMode={isDemoMode} />;
     }
 
@@ -190,7 +270,7 @@ const Bridge: React.FC<BridgeProps> = ({ isDarkMode, userProfile, onUpdateProfil
             isDarkMode={isDarkMode}
             userProfile={userProfile}
             onUpdateProfile={onUpdateProfile}
-            onBack={() => updateConnectionMode(null)}
+            onBack={handleConnectorBack}
             onComplete={async (key) => {
                 if (isDemoMode) return;
                 const updated = { ...userProfile, syncKey: key, eaConnected: true };
@@ -209,95 +289,6 @@ interface MethodChoiceProps {
     isDarkMode: boolean;
     isDemoMode?: boolean;
 }
-
-const CTRADER_BROKERS: { name: string; logo: string; minDeposit: string; maxLeverage: string; rating?: string; reviews?: string; tags: string[] }[] = [
-    { name: 'Deriv', logo: '/brokers/ctrader/deriv.png', minDeposit: '$5', maxLeverage: '1:1000', rating: 'Excellent', reviews: '71483', tags: ['Local choice', 'Copy available', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'FxPro', logo: '/brokers/ctrader/fxpro.png', minDeposit: '$100', maxLeverage: '1:30', rating: 'Excellent', reviews: '771', tags: ['Local choice', 'Copy available', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'Pepperstone', logo: '/brokers/ctrader/pepperstone.png', minDeposit: '$0', maxLeverage: '1:30', rating: 'Excellent', reviews: '3282', tags: ['Copy available', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'Fusion Markets', logo: '/brokers/ctrader/fusionmarkets.png', minDeposit: '$0', maxLeverage: '1:500', rating: 'Excellent', reviews: '6559', tags: ['Local choice', 'Copy unavailable', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'IC Markets', logo: '/brokers/ctrader/icmarkets.png', minDeposit: '$200', maxLeverage: '1:1000', rating: 'Excellent', reviews: '52175', tags: ['Copy available', 'Cloud cBots', 'Branded apps', 'Widgets', 'Crypto deposits'] },
-    { name: 'BlackBull Markets', logo: '/brokers/ctrader/blackbullmarkets.png', minDeposit: '$0', maxLeverage: '1:500', rating: 'Excellent', reviews: '3195', tags: ['Copy unavailable', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'Blueberry Markets', logo: '/brokers/ctrader/blueberrymarkets.png', minDeposit: '$100', maxLeverage: '1:500', rating: 'Excellent', reviews: '3193', tags: ['Copy unavailable', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'FP Markets', logo: '/brokers/ctrader/fpmarkets.png', minDeposit: '$100', maxLeverage: '1:500', rating: 'Excellent', reviews: '10072', tags: ['Copy available', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'Varianse', logo: '/brokers/ctrader/varianse.png', minDeposit: '$100', maxLeverage: '1:500', rating: 'Good', reviews: '30', tags: ['Copy available', 'Cloud cBots', 'Branded apps', 'Widgets', 'Crypto deposits'] },
-    { name: 'AUS Group', logo: '/brokers/ctrader/ausgroup.png', minDeposit: '$100', maxLeverage: '1:500',   tags: ['Copy unavailable', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'Asset Bridge', logo: '/brokers/ctrader/assetbridge.png', minDeposit: '$50', maxLeverage: '1:200', rating: 'Good', reviews: '1', tags: ['Copy unavailable', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'FPM Trading', logo: '/brokers/ctrader/fpmtrading.png', minDeposit: '$200', maxLeverage: '1:500',   tags: ['Copy available', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'OpoFinance', logo: '/brokers/ctrader/opofinance.png', minDeposit: '$500', maxLeverage: '1:500', rating: 'Excellent', reviews: '543', tags: ['Copy available', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'Scandinavian Capital Markets', logo: '/brokers/ctrader/scm.png', minDeposit: '$25', maxLeverage: '1:100', rating: 'Excellent', reviews: '64', tags: ['Copy available', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'Errante Securities', logo: '/brokers/ctrader/errantesecurities.png', minDeposit: '$50', maxLeverage: '1:1000', rating: 'Excellent', reviews: '59', tags: ['Copy unavailable', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'TopFX', logo: '/brokers/ctrader/topfx.png', minDeposit: '$50', maxLeverage: '1:1000', rating: 'Excellent', reviews: '464', tags: ['Copy available', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'Triumph FX', logo: '/brokers/ctrader/triumphfxcy.png', minDeposit: '$100', maxLeverage: '1:1000',   tags: ['Copy available', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'CRX', logo: '/brokers/ctrader/crx.png', minDeposit: '$0', maxLeverage: '1:500',   tags: ['Copy unavailable', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'Wantage Markets', logo: '/brokers/ctrader/wantagemarkets.png', minDeposit: '$500', maxLeverage: '1:500',   tags: ['Copy unavailable', 'Crypto deposits'] },
-    { name: 'Traders Way', logo: '/brokers/ctrader/tradersway.png', minDeposit: '$10', maxLeverage: '1:1000', rating: 'Excellent', reviews: '66', tags: ['Copy available', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'FIBO', logo: '/brokers/ctrader/fibo.png', minDeposit: '$250', maxLeverage: '1:400',   tags: ['Copy available', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'Total FX', logo: '/brokers/ctrader/totalfx.png', minDeposit: '$500', maxLeverage: '1:50', rating: 'Good', reviews: '56', tags: ['Copy available', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'Tradona Markets', logo: '/brokers/ctrader/tradonamarkets.png', minDeposit: '$10', maxLeverage: '1:1000', rating: 'Excellent', reviews: '18', tags: ['Copy available', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'Skilling', logo: '/brokers/ctrader/skilling.png', minDeposit: '$500', maxLeverage: '1:30', rating: 'Excellent', reviews: '423', tags: ['Copy available', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'GoMarkets', logo: '/brokers/ctrader/gomarkets.png', minDeposit: '$0', maxLeverage: '1:500', rating: 'Excellent', reviews: '706', tags: ['Copy available', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'APFX', logo: '/brokers/ctrader/apfx.png', minDeposit: '$20', maxLeverage: '1:500',   tags: ['Copy unavailable', 'Crypto deposits'] },
-    { name: 'RyoEx', logo: '/brokers/ctrader/ryoex.png', minDeposit: '$10', maxLeverage: '1:2000', rating: 'Excellent', reviews: '16', tags: ['Copy unavailable', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'Dar Al Dahab', logo: '/brokers/ctrader/daraldahab.png', minDeposit: '$100', maxLeverage: '1:30',   tags: ['Copy unavailable', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'M4Markets', logo: '/brokers/ctrader/m4markets.png', minDeposit: '$5', maxLeverage: '1:5000', rating: 'Excellent', reviews: '140', tags: ['Copy unavailable', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'Legacy Global Bank', logo: '/brokers/ctrader/legacyglobalbank.png', minDeposit: '$10', maxLeverage: '1:500', rating: 'Excellent', reviews: '23', tags: ['Copy unavailable', 'Crypto deposits'] },
-    { name: 'Dominion Markets', logo: '/brokers/ctrader/dominionmarkets.png', minDeposit: '$250', maxLeverage: '1:500',   tags: ['Copy unavailable', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'Jade Forex', logo: '/brokers/ctrader/jadeforex.png', minDeposit: '$250', maxLeverage: '1:200',   tags: ['Copy available', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'Qartal Markets', logo: '/brokers/ctrader/qartalmarkets.png', minDeposit: '$500', maxLeverage: '1:500', rating: 'Good', reviews: '65', tags: ['Copy unavailable', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'LiteFinance', logo: '/brokers/ctrader/litefinance.png', minDeposit: '$50', maxLeverage: '1:1000', rating: 'Excellent', reviews: '612', tags: ['Copy unavailable', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'Inzo', logo: '/brokers/ctrader/inzo.png', minDeposit: '$200', maxLeverage: '1:500',   tags: ['Copy available', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'Niivesh', logo: '/brokers/ctrader/niivesh.png', minDeposit: '$100', maxLeverage: '1:500', rating: 'Excellent', reviews: '15', tags: ['Copy unavailable', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'Front Broker', logo: '/brokers/ctrader/frontbroker.png', minDeposit: '$250', maxLeverage: '1:500', rating: 'Good', reviews: '13', tags: ['Copy unavailable', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'Quantum Capital Global', logo: '/brokers/ctrader/quantumcapitalglobal.png', minDeposit: '$1', maxLeverage: '1:500',   tags: ['Copy unavailable', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'TCrater', logo: '/brokers/ctrader/tcrater.png', minDeposit: '$10', maxLeverage: '1:500',   tags: ['Copy unavailable', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'Ruby Star Gold', logo: '/brokers/ctrader/rubystargold.png', minDeposit: '$0', maxLeverage: '1:1',   tags: ['Copy unavailable', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'Purple Trading', logo: '/brokers/ctrader/purpletrading.png', minDeposit: '$0', maxLeverage: '1:500', rating: 'Excellent', reviews: '111', tags: ['Copy available', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'GCI', logo: '/brokers/ctrader/gci.png', minDeposit: '$500', maxLeverage: '1:500', rating: 'Good', reviews: '2', tags: ['Copy unavailable', 'Cloud cBots', 'Widgets', 'Crypto deposits'] },
-    { name: 'Dak Markets Global', logo: '/brokers/ctrader/dakmarketsglobal.png', minDeposit: '$250', maxLeverage: '1:500', rating: 'Excellent', reviews: '7', tags: ['Copy unavailable', 'Cloud cBots', 'Widgets', 'Crypto deposits'] },
-    { name: 'Virex Market', logo: '/brokers/ctrader/virexmarket.png', minDeposit: '$50', maxLeverage: '1:400',   tags: ['Copy unavailable', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'FX Oak', logo: '/brokers/ctrader/fxoak.png', minDeposit: '$250', maxLeverage: '1:500',   tags: ['Copy unavailable', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'Axiory', logo: '/brokers/ctrader/axiory.png', minDeposit: '$10', maxLeverage: '1:2000', rating: 'Good', reviews: '63', tags: ['Copy unavailable', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'AUTU', logo: '/brokers/ctrader/autu.png', minDeposit: '$100', maxLeverage: '1:500', rating: 'Excellent', reviews: '5', tags: ['Copy available', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'FX Pig', logo: '/brokers/ctrader/fxpig.png', minDeposit: '$200', maxLeverage: '1:500',   tags: ['Copy available', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'TRDP', logo: '/brokers/ctrader/trdp.png', minDeposit: '$10', maxLeverage: '1:200',   tags: ['Copy unavailable', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'Tradeview Markets', logo: '/brokers/ctrader/tradeviewmarkets.png', minDeposit: '$100', maxLeverage: '1:500', rating: 'Excellent', reviews: '437', tags: ['Copy available', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'Vittaverse', logo: '/brokers/ctrader/vittaverse.png', minDeposit: '$15', maxLeverage: '1:2000', rating: 'Good', reviews: '70', tags: ['Copy available', 'Cloud cBots', 'Crypto deposits'] },
-    { name: 'Geldbeat', logo: '/brokers/ctrader/geldbeat.png', minDeposit: '$10', maxLeverage: '1:1000',   tags: ['Copy unavailable', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-    { name: 'EPlanet Brokers', logo: '/brokers/ctrader/eplanetbrokers.png', minDeposit: '$100', maxLeverage: '1:30',   tags: ['Copy unavailable', 'Cloud cBots', 'Widgets', 'Crypto deposits'] },
-    { name: 'Klas Trading', logo: '/brokers/ctrader/klastrading.png', minDeposit: '$100', maxLeverage: '1:200',   tags: ['Copy unavailable', 'Cloud cBots', 'Branded apps', 'Crypto deposits'] },
-];
-
-const BrokerLogo: React.FC<{ broker: typeof CTRADER_BROKERS[number] }> = ({ broker }) => {
-    const [failed, setFailed] = useState(false);
-    if (failed) {
-        return <span className="text-[11px] font-black text-[#FF4F00]">{broker.name.slice(0, 2).toUpperCase()}</span>;
-    }
-    return (
-        <img
-            src={broker.logo}
-            alt={broker.name}
-            loading="lazy"
-            className="w-full h-full object-contain"
-            onError={() => setFailed(true)}
-        />
-    );
-};
-
-const normalizeBrokerKey = (s: string | null | undefined): string =>
-    (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-
-/** Logo path for a connected broker name (e.g. "Fusion Markets" → its brand mark). Null when unknown. */
-const findBrokerLogo = (brokerName: string | null | undefined): string | null => {
-    const needle = normalizeBrokerKey(brokerName);
-    if (!needle) return null;
-    const exact = CTRADER_BROKERS.find(b => normalizeBrokerKey(b.name) === needle);
-    if (exact) return exact.logo;
-    const partial = CTRADER_BROKERS.find(b => {
-        const key = normalizeBrokerKey(b.name);
-        return key.length >= 4 && (needle.includes(key) || key.includes(needle));
-    });
-    return partial ? partial.logo : null;
-};
 
 /** Account-card logo: connected broker's brand mark, cTrader mark as fallback. */
 const AccountBrokerLogo: React.FC<{ brokerName: string | null | undefined }> = ({ brokerName }) => {
@@ -322,18 +313,15 @@ const AccountBrokerLogo: React.FC<{ brokerName: string | null | undefined }> = (
 const MethodChoice: React.FC<MethodChoiceProps> = ({ onSelect, onImportTrades, isDarkMode, isDemoMode = false }) => {
     const csvInputRef = useRef<HTMLInputElement>(null);
     const [showCtraderBrokers, setShowCtraderBrokers] = useState(false);
-    const [brokerQuery, setBrokerQuery] = useState('');
-    const filteredBrokers = useMemo(() => {
-        const q = brokerQuery.trim().toLowerCase();
-        if (!q) return CTRADER_BROKERS;
-        return CTRADER_BROKERS.filter(b => b.name.toLowerCase().includes(q));
-    }, [brokerQuery]);
     const options = [
-        // Desktop Bridge omitted in demo mode — demo needs no terminal connection.
-        ...(!isDemoMode ? [{
+        // Desktop Bridge is always rendered while disabled so the entry point
+        // is visibly unavailable, but never selectable. Demo mode keeps the
+        // old behaviour (hidden) when the feature is enabled.
+        ...((!isDemoMode || !DESKTOP_BRIDGE_ENABLED) ? [{
             id: 'bridge' as const,
             title: 'Desktop Bridge',
             subtitle: 'EA Terminal Bridge',
+            disabled: !DESKTOP_BRIDGE_ENABLED,
             icon: (
                 <img src="/icon2.png" alt="Desktop Bridge" className="w-10 h-10 lg:w-11 lg:h-11 object-contain" />
             ),
@@ -351,6 +339,7 @@ const MethodChoice: React.FC<MethodChoiceProps> = ({ onSelect, onImportTrades, i
             id: 'ctrader' as const,
             title: 'cTrader',
             subtitle: 'Open API Sync',
+            disabled: false,
             icon: (
                 <img src="/icon3.jpeg" alt="cTrader" className="w-10 h-10 lg:w-11 lg:h-11 object-contain" />
             ),
@@ -368,6 +357,7 @@ const MethodChoice: React.FC<MethodChoiceProps> = ({ onSelect, onImportTrades, i
             id: 'csv' as const,
             title: 'Import CSV',
             subtitle: 'Trade Journal File',
+            disabled: false,
             icon: (
                 <svg viewBox="0 0 24 24" fill="none" className="w-8 h-8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
                     <path d="M8 3h8l4 4v14H4V3h4z" />
@@ -389,6 +379,7 @@ const MethodChoice: React.FC<MethodChoiceProps> = ({ onSelect, onImportTrades, i
     ];
 
     const handleCardClick = async (opt: typeof options[number]) => {
+        if (opt.disabled) return;
         if (opt.id === 'csv') {
             csvInputRef.current?.click();
             return;
@@ -432,19 +423,25 @@ const MethodChoice: React.FC<MethodChoiceProps> = ({ onSelect, onImportTrades, i
                         <div
                             key={opt.id}
                             role="button"
-                            tabIndex={0}
+                            tabIndex={opt.disabled ? -1 : 0}
+                            aria-disabled={opt.disabled}
                             onClick={() => void handleCardClick(opt)}
-                            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleCardClick(opt); } }}
+                            onKeyDown={(e) => {
+                                if (opt.disabled) return;
+                                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleCardClick(opt); }
+                            }}
                             style={{
                                 animationDelay: `${idx * 150}ms`,
                                 animationFillMode: 'both'
                             } as React.CSSProperties}
-                            className={`group relative text-left w-full rounded-3xl border bg-[#000000] p-6 lg:p-8 transition-all duration-500 animate-in fade-in slide-in-from-bottom-4 cursor-pointer ${
-                                opt.id === 'bridge'
-                                    ? 'border-white/10 hover:border-[#FF4F01]/40'
-                                    : opt.id === 'ctrader'
-                                    ? 'border-white/10 hover:border-[#FF4F00]/40'
-                                    : 'border-white/10 hover:border-[#8B5CF6]/40'
+                            className={`group relative text-left w-full rounded-3xl border bg-[#000000] p-6 lg:p-8 transition-all duration-500 animate-in fade-in slide-in-from-bottom-4 ${
+                                opt.disabled
+                                    ? 'opacity-50 cursor-not-allowed border-white/10'
+                                    : opt.id === 'bridge'
+                                        ? 'cursor-pointer border-white/10 hover:border-[#FF4F01]/40'
+                                        : opt.id === 'ctrader'
+                                            ? 'cursor-pointer border-white/10 hover:border-[#FF4F00]/40'
+                                            : 'cursor-pointer border-white/10 hover:border-[#8B5CF6]/40'
                             }`}
                         >
                             {/* Content */}
@@ -502,7 +499,7 @@ const MethodChoice: React.FC<MethodChoiceProps> = ({ onSelect, onImportTrades, i
                                     </div>
                                     {opt.id === 'ctrader' && (
                                         <button
-                                            onClick={(e) => { e.stopPropagation(); setBrokerQuery(''); setShowCtraderBrokers(true); }}
+                                            onClick={(e) => { e.stopPropagation(); setShowCtraderBrokers(true); }}
                                             className="inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-zinc-400 hover:text-white transition-colors w-fit -ml-1 px-1 py-1 rounded-lg hover:bg-white/5"
                                         >
                                             <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -530,89 +527,14 @@ const MethodChoice: React.FC<MethodChoiceProps> = ({ onSelect, onImportTrades, i
             </div>
 
             {/* cTrader brokers drawer */}
-            {showCtraderBrokers && (
-                <div className="fixed inset-0 z-[100] flex justify-end">
-                    <div className="absolute inset-0 bg-black/60" onClick={() => setShowCtraderBrokers(false)} />
-                    <div className="relative w-full max-w-[420px] h-full bg-[#000000] border-l border-white/10 flex flex-col shadow-2xl">
-                        {/* header */}
-                        <div className="p-6 border-b border-white/10 shrink-0">
-                            <div className="flex items-start justify-between gap-4 mb-4">
-                                <div className="flex items-center gap-3">
-                                    <div className="w-11 h-11 rounded-xl bg-transparent flex items-center justify-center shrink-0 overflow-hidden">
-                                        <img src="/icon3.jpeg" alt="cTrader" className="w-full h-full object-contain" />
-                                    </div>
-                                    <div>
-                                        <h3 className="text-white font-black tracking-tight leading-none">cTrader Brokers</h3>
-                                        <p className="text-[11px] text-zinc-500 mt-1">Any broker below connects via cTrader ID OAuth.</p>
-                                    </div>
-                                </div>
-<button onClick={() => setShowCtraderBrokers(false)} className="w-8 h-8 rounded-xl flex items-center justify-center text-zinc-400 hover:text-white shrink-0">
-                                     <svg className="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
-                                </button>
-                            </div>
-                            <div className="relative">
-                                <svg className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-zinc-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" /></svg>
-                                <input
-                                    autoFocus
-                                    value={brokerQuery}
-                                    onChange={(e) => setBrokerQuery(e.target.value)}
-                                    placeholder="Search broker..."
-                                    className="w-full h-10 pl-10 pr-3 rounded-xl bg-white/[0.04] border border-white/10 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#FF4F00]/40 focus:bg-white/[0.06]"
-                                />
-                            </div>
-                            <p className="text-[11px] text-zinc-500 mt-3 leading-relaxed">
-                                Don&apos;t see yours? If your broker offers cTrader, it works — just hit <span className="text-zinc-300 font-semibold">Get Started → cTrader</span> and log in with cTrader ID.
-                            </p>
-                        </div>
-                        {/* list */}
-                        <div className="flex-1 overflow-y-auto custom-scrollbar p-3 space-y-1.5">
-                            {filteredBrokers.length === 0 ? (
-                                <div className="py-10 text-center">
-                                    <p className="text-sm text-zinc-500">No brokers match “{brokerQuery}”.</p>
-                                    <p className="text-xs text-zinc-600 mt-1">Try a different search or connect anyway — any cTrader broker works.</p>
-                                </div>
-                            ) : (
-                                filteredBrokers.map((b) => (
-                                    <div
-                                        key={b.name}
-                                        className="group flex items-center gap-3 px-3 py-3 rounded-2xl bg-[#000000] border border-white/5 hover:border-white/10"
-                                    >
-                                        <div className="w-11 h-11 rounded-xl bg-transparent flex items-center justify-center shrink-0 overflow-hidden">
-                                            <BrokerLogo broker={b} />
-                                        </div>
-                                        <div className="min-w-0 flex-1">
-                                            <div className="text-sm font-semibold text-white leading-none truncate">{b.name}</div>
-                                            <div className="text-[11px] text-zinc-500 mt-1 flex items-center gap-2 flex-wrap leading-none">
-                                                <span><span className="text-white font-medium">{b.minDeposit}</span> min</span>
-                                                <span className="w-1 h-1 rounded-full bg-white/20 shrink-0"></span>
-                                                <span><span className="text-white font-medium">{b.maxLeverage}</span> leverage</span>
-                                                {b.reviews && (
-                                                    <>
-                                                        <span className="w-1 h-1 rounded-full bg-white/20 shrink-0"></span>
-                                                        <span className={b.rating === 'Excellent' ? 'text-emerald-400' : b.rating === 'Good' ? 'text-amber-400' : 'text-zinc-500'}>{b.rating}</span>
-                                                        <span>· {b.reviews}</span>
-                                                    </>
-                                                )}
-                                            </div>
-                                        </div>
-                                    </div>
-                                ))
-                            )}
-                        </div>
-                        {/* footer cta */}
-                        <div className="p-4 border-t border-white/10 shrink-0 bg-[#000000]">
-                            <button
-                                onClick={() => { setShowCtraderBrokers(false); onSelect('ctrader'); }}
-                                className="w-full h-11 rounded-xl bg-[#FF4F00] hover:bg-[#ff5a0f] text-white text-sm font-bold tracking-wide flex items-center justify-center gap-2"
-                            >
-                                Connect with cTrader
-                                <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="5" y1="12" x2="19" y2="12" /><polyline points="12 5 19 12 12 19" /></svg>
-                            </button>
-                            <p className="text-[10px] text-zinc-600 text-center mt-2">Secure OAuth via Spotware cTrader ID. No password stored.</p>
-                        </div>
-                    </div>
-                </div>
-            )}
+            <CtraderBrokersDrawer
+                isOpen={showCtraderBrokers}
+                onClose={() => setShowCtraderBrokers(false)}
+                onConnect={() => {
+                    setShowCtraderBrokers(false);
+                    onSelect('ctrader');
+                }}
+            />
         </div>
     );
 };
@@ -1555,12 +1477,13 @@ interface CtraderConnectProps {
     onLinkAccount?: (portfolioId: string, account: { provider: string; externalAccountId?: string }) => Promise<void> | void;
     linkCollisionCheck?: (provider: string, externalAccountId: string, excludeId?: string) => Portfolio | null;
     onDoneLink?: () => void;
+    onCtraderDisconnect?: () => Promise<void> | void;
     activePortfolioId?: string | null;
     defaultPortfolioId?: string | null;
     activePortfolioName?: string;
 }
 
-const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, userProfile, userId, onTradeAdded, onAddOffline, onTradesAddedBatch, onTradesDeletedBatch, trades, onNavigateToJournal, linkPortfolio, onLinkAccount, linkCollisionCheck, onDoneLink, activePortfolioId, defaultPortfolioId, activePortfolioName }) => {
+const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, userProfile, userId, onTradeAdded, onAddOffline, onTradesAddedBatch, onTradesDeletedBatch, trades, onNavigateToJournal, linkPortfolio, onLinkAccount, linkCollisionCheck, onDoneLink, onCtraderDisconnect, activePortfolioId, defaultPortfolioId, activePortfolioName }) => {
     const [linkMsg, setLinkMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
     const [isLinking, setIsLinking] = useState(false);
     // Start from the persisted session flag so switching views (or reloading)
@@ -1617,8 +1540,6 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
     });
     const promptShownForRef = useRef<number | null>(null);
     const guidedCancelRef = useRef(false);
-    const knownDealIdsRef = useRef<Set<number>>(new Set());
-    const knownSeededForRef = useRef<number | null>(null);
     const THIRTY_DAYS_MS = 30 * 24 * 3600 * 1000;
     const targetPortfolioId = activePortfolioId || linkPortfolio?.id || defaultPortfolioId || undefined;
 
@@ -1629,10 +1550,10 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
     const ctraderStoreGet = (k: string): string | null => { try { return persistentGetSync(k); } catch { return null; } };
     const ctraderStoreSet = (k: string, v: string) => { try { persistentSet(k, v); } catch { /* blocked */ } };
     const scopeKey = (ctid: number | string) => `${ctid}_${targetPortfolioId || 'default'}`;
-    const importedKey = (ctid: number | string) => `jfx_ctrader_imported_${scopeKey(ctid)}`;
-    const dismissedKey = (ctid: number | string) => `jfx_ctrader_import_dismissed_${scopeKey(ctid)}`;
     const savedDealsKey = (ctid: number | string) => `jfx_ctrader_saved_deals_${scopeKey(ctid)}`;
     const pendingDealsKey = (ctid: number | string) => `jfx_ctrader_pending_deals_${scopeKey(ctid)}`;
+    const importedKey = (ctid: number | string) => `jfx_ctrader_imported_${scopeKey(ctid)}`;
+    const dismissedKey = (ctid: number | string) => `jfx_ctrader_import_dismissed_${scopeKey(ctid)}`;
 
     const getPersistedImportedDealIds = (accountId: number | string): Set<number> => {
         try {
@@ -1717,19 +1638,6 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
         }
     }, [selectedAccountId, targetPortfolioId]);
 
-    const getSymbolName = (d: any) => {
-        if (d.symbol && isNaN(Number(d.symbol))) {
-            return d.symbol;
-        }
-        const targetId = d.symbolId !== undefined ? d.symbolId : d.symbol;
-        if (targetId !== undefined && targetId !== null) {
-            const found = symbolsList.find(s => s.symbolId.toString() === targetId.toString());
-            if (found && found.symbolName) {
-                return found.symbolName;
-            }
-        }
-        return d.symbol || 'EURUSD';
-    };
 
     const isDealInJournal = useCallback((deal: any): boolean => {
         if (!deal) return false;
@@ -1747,6 +1655,21 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
         }
         return false;
     }, [savedDealIds, selectedAccountId, trades, targetPortfolioId, defaultPortfolioId]);
+
+    const getSymbolName = (d: any) => {
+        if (d.symbol && isNaN(Number(d.symbol))) {
+            return d.symbol;
+        }
+        const targetId = d.symbolId !== undefined ? d.symbolId : d.symbol;
+        if (targetId !== undefined && targetId !== null) {
+            const found = symbolsList.find(s => s.symbolId.toString() === targetId.toString());
+            if (found && found.symbolName) {
+                return found.symbolName;
+            }
+        }
+        return d.symbol || 'Unknown';
+    };
+
 
     const buildDealTrade = (deal: any): Trade => {
         const pairName = getSymbolName(deal);
@@ -1782,30 +1705,6 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
             tradingMistake: 'None',
             mindset: 'Neutral',
         });
-    };
-
-    const persistDealTrade = async (newTrade: Trade) => {
-        const stamped: Trade = targetPortfolioId && !(newTrade as Trade).portfolio_id
-            ? { ...newTrade, portfolio_id: targetPortfolioId }
-            : newTrade;
-        const saved = await dataService.addTrade(stamped);
-        // dataService preserves portfolio_id on the return, but re-attach as a
-        // safety net so the row lands in the visible (active) portfolio.
-        if (targetPortfolioId && !(saved as Trade).portfolio_id) {
-            (saved as Trade).portfolio_id = targetPortfolioId;
-        }
-        if (onTradeAdded) {
-            onTradeAdded(saved);
-        }
-        return saved;
-    };
-
-    const markDealSaved = (dealId: number | string) => {
-        const num = Number(dealId);
-        setSavedDealIds(prev => new Set(prev).add(num));
-        if (selectedAccountId != null) {
-            persistImportedDealIds(selectedAccountId, [num]);
-        }
     };
 
     // --- Shared bulk import engine -------------------------------------------
@@ -1894,11 +1793,6 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
         // "spinner stopped, nothing happened".
         try {
             if (okDealIds.length > 0) {
-                setSavedDealIds(prev => {
-                    const next = new Set(prev);
-                    okDealIds.forEach(id => next.add(id));
-                    return next;
-                });
                 if (selectedAccountId != null) {
                     persistImportedDealIds(selectedAccountId, okDealIds);
                     clearPendingDeals(selectedAccountId, okDealIds);
@@ -1916,127 +1810,14 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
         return { added, skipped, failed, firstError };
     };
 
-    // Trade rows already in the journal that came from this account's deals.
-    const importedTradeIds = useMemo(() => {
-        const tickets = new Set(
-            accountDeals.map(d => String(d?.dealId ?? '').trim()).filter(Boolean)
-        );
-        if (tickets.size === 0) return [];
-        return (trades || [])
-            .filter(t => t.ticketId && tickets.has(String(t.ticketId).trim()))
-            .map(t => t.id);
-    }, [accountDeals, trades]);
-
-    const handleRemoveImportedDeals = async () => {
-        if (isBulkAdding || bulkInFlightRef.current) return;
-        if (importedTradeIds.length === 0) {
-            flashBulkResult('No imported trades to remove.');
-            return;
-        }
-        if (typeof window !== 'undefined' && !window.confirm(
-            `Remove ${importedTradeIds.length} imported trade${importedTradeIds.length === 1 ? '' : 's'} from your journal? They move to trash and can be restored within 30 days.`
-        )) return;
-        bulkInFlightRef.current = true;
-        try {
-            await dataService.deleteTrades(importedTradeIds);
-            if (onTradesDeletedBatch) onTradesDeletedBatch(importedTradeIds);
-            flashBulkResult(`Removed ${importedTradeIds.length} imported trade${importedTradeIds.length === 1 ? '' : 's'}.`);
-        } catch (err) {
-            console.error('Failed to remove imported trades:', err);
-            flashBulkResult('Failed to remove imported trades. Please try again.');
-        } finally {
-            bulkInFlightRef.current = false;
-        }
-    };
-
-    const handleAddDealToJournal = async (deal: any) => {
-        try {
-            setSavingDealId(deal.dealId);
-            const saved = await persistDealTrade(await withAgentTag(buildDealTrade(deal), deal));
-            markDealSaved(deal.dealId);
-            if ((saved as Trade & { __duplicate?: boolean }).__duplicate) {
-                flashBulkResult(`Deal #${deal.dealId} is already in your journal — showing the existing entry.`, 4000);
-            }
-        } catch (err) {
-            console.error('Failed to add deal to journal:', err);
-            // Stash durably so a retry is one tap away (see retry banner).
-            if (selectedAccountId != null && deal) {
-                stashPendingDeals(selectedAccountId, [deal]);
-            }
-            flashBulkResult(`Failed to add deal #${deal?.dealId}: ${(err as any)?.message || 'unknown error'}`, 6000);
-        } finally {
-            setSavingDealId(null);
-        }
-    };
-
-    const handleAddAllDealsToJournal = async () => {
-        if (isBulkAdding || bulkInFlightRef.current) {
-            flashBulkResult('An import is already running — please wait for it to finish.', 4000);
-            return;
-        }
-        if (accountDeals.length === 0) {
-            flashBulkResult('No closed deals found on this cTrader account yet.', 4000);
-            return;
-        }
-        const pendingDeals = accountDeals.filter(d => !isDealInJournal(d));
-        if (pendingDeals.length === 0) {
-            flashBulkResult(`All ${accountDeals.length} trade${accountDeals.length === 1 ? '' : 's'} already in journal — nothing to import.`, 5000);
-            return;
-        }
-        bulkInFlightRef.current = true;
-        setIsBulkAdding(true);
-        setBulkProgress({ done: 0, total: pendingDeals.length });
-        setBulkResult(null);
-        try {
-            const { added, skipped, failed, firstError } = await importDealBatch(pendingDeals);
-            const dest = activePortfolioName || linkPortfolio?.name || 'portfolio';
-            if (failed === 0) {
-                if (selectedAccountId != null) {
-                    ctraderStoreSet(importedKey(selectedAccountId), '1');
-                }
-                if (added === 0) {
-                    flashBulkResult(`Nothing new — all ${pendingDeals.length} already in journal.`, 5000);
-                } else {
-                    flashBulkResult(
-                        skipped > 0
-                            ? `Imported ${added} into ${dest} (${skipped} already in journal)`
-                            : `Imported ${added} trade${added === 1 ? '' : 's'} into ${dest}`,
-                        5000
-                    );
-                    if (onNavigateToJournal) {
-                        setTimeout(() => {
-                            setBulkResult(null);
-                            onNavigateToJournal();
-                        }, 800);
-                        return;
-                    }
-                }
-            } else {
-                // NEVER navigate if there are failed trades!
-                flashBulkResult(
-                    `Imported ${added} (${failed} failed, ${skipped} already in journal).${firstError ? ` First error: ${firstError}` : ' Please retry remaining deals.'}`,
-                    8000
-                );
-            }
-        } catch (err) {
-            console.error('Add-all import failed:', err);
-            flashBulkResult(`Import failed: ${String((err as any)?.message || err || 'unknown error').slice(0, 160)}`, 8000);
-        } finally {
-            bulkInFlightRef.current = false;
-            setIsBulkAdding(false);
-        }
-    };
-
-    const pendingDealsCount = accountDeals.filter(d => !isDealInJournal(d)).length;
-
     // Deals that failed to persist in a previous session (stashed durably).
     // Offered as a one-tap retry so an APK kill mid-import never loses them.
     const stashedPendingDeals = useMemo(() => {
         if (selectedAccountId == null) return [];
         const stashed = getPendingDeals(selectedAccountId);
-        return stashed.filter(d => d && !isDealInJournal(d));
+        return stashed.filter(Boolean);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [selectedAccountId, accountDeals, savedDealIds, trades]);
+    }, [selectedAccountId]);
 
     const handleRetryStashedDeals = async () => {
         if (isBulkAdding || bulkInFlightRef.current) {
@@ -2186,44 +1967,6 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [authState, selectedAccountId, isLoadingDetails, detailsError, accountDeals, trades]);
 
-    // Auto-sync: append only brand-new closes (never backfill).
-    useEffect(() => {
-        if (!autoSync || selectedAccountId == null || isLoadingDetails || !!detailsError) return;
-        if (isBulkAdding) return;
-        if (accountDeals.length === 0) return;
-        const ctid = selectedAccountId;
-        if (knownSeededForRef.current !== ctid) {
-            knownSeededForRef.current = ctid;
-            knownDealIdsRef.current = new Set(accountDeals.map(d => Number(d.dealId)));
-            return;
-        }
-        const known = knownDealIdsRef.current;
-        const fresh = accountDeals.filter(d => !known.has(Number(d.dealId)) && !isDealInJournal(d));
-        accountDeals.forEach(d => known.add(Number(d.dealId)));
-        if (fresh.length === 0) return;
-        // Only closes from the last 24h — older unseen rows are backfill,
-        // left for the guided import / History tab on purpose.
-        const cutoff = Date.now() - 24 * 3600 * 1000;
-        const recent = fresh.filter(d => dealCloseMs(d) >= cutoff).slice(0, 10);
-        if (recent.length === 0) return;
-        (async () => {
-            let added = 0;
-            for (const deal of recent) {
-                try {
-                    const s = await persistDealTrade(await withAgentTag(buildDealTrade(deal), deal));
-                    markDealSaved(deal.dealId);
-                    if (!(s as Trade & { __duplicate?: boolean }).__duplicate) added++;
-                } catch (e) {
-                    console.error('Auto-sync failed for deal:', deal.dealId, e);
-                }
-            }
-            if (added > 0) {
-                flashBulkResult(`Synced ${added} new close${added === 1 ? '' : 's'} into ${destPortfolioName}.`, 4000);
-            }
-        })();
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [accountDeals, selectedAccountId, isLoadingDetails, detailsError, autoSync, isBulkAdding]);
-
     const handleRefreshDetails = async (acc: any) => {
         const id = acc.ctidTraderAccountId;
         setIsLoadingDetails(true);
@@ -2281,6 +2024,9 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
         const isDemo = acc ? !!acc.isDemo : true;
         const { closePosition } = await import('../services/ctraderService');
         await closePosition(selectedAccountId, Number(pos.positionId), Number(pos.volume) || 0, isDemo);
+        // Pull the journal auto-sync forward so the closed trade shows in
+        // Trade History within seconds (debounced with the ws event path).
+        requestCtraderAutoSync(1500);
         await refreshOpenPositions();
     };
 
@@ -2293,16 +2039,32 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
         await refreshOpenPositions();
     };
 
-    const handleSelectAccount = async (acc: any) => {
+    const handleSelectAccount = async (acc: any, options: { force?: boolean } = {}) => {
         const id = acc.ctidTraderAccountId;
-        if (selectedAccountId === id) {
+        if (selectedAccountId === id && !options.force) {
             setSelectedAccountId(null);
             setAccountPositions([]);
-            setAccountDeals([]);
             setPendingOrders([]);
             setTraderDetails(null);
             setDetailsError('');
             return;
+        }
+
+        // Refuse to select an account already linked elsewhere before opening
+        // its terminal, otherwise the user hits the collision only after the
+        // account appears selected.
+        if (linkPortfolio && onLinkAccount) {
+            const collision = linkCollisionCheck?.('ctrader', String(id), linkPortfolio.id);
+            if (collision) {
+                setLinkMsg({ type: 'error', text: `That account is already linked to “${collision.name}”. Pick another account.` });
+                setSelectedAccountId(null);
+                setAccountPositions([]);
+                setAccountDeals([]);
+                setPendingOrders([]);
+                setTraderDetails(null);
+                setDetailsError('');
+                return;
+            }
         }
 
         setSelectedAccountId(id);
@@ -2311,20 +2073,22 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
         // so the portfolio stops showing "Not linked" and future syncs scope here.
         if (linkPortfolio && onLinkAccount) {
             const extId = String(id);
-            const collision = linkCollisionCheck?.('ctrader', extId, linkPortfolio.id);
-            if (collision) {
-                setLinkMsg({ type: 'error', text: `That account is already linked to “${collision.name}”. Pick another account.` });
-            } else {
-                setIsLinking(true);
-                setLinkMsg(null);
-                try {
-                    await onLinkAccount(linkPortfolio.id, { provider: 'ctrader', externalAccountId: extId });
-                    setLinkMsg({ type: 'success', text: `Linked to “${linkPortfolio.name}” ✓ No PC needed — you’re good to go.` });
-                } catch (e: any) {
-                    setLinkMsg({ type: 'error', text: e?.message || 'Could not link this portfolio.' });
-                } finally {
-                    setIsLinking(false);
-                }
+            setIsLinking(true);
+            setLinkMsg(null);
+            try {
+                await onLinkAccount(linkPortfolio.id, { provider: 'ctrader', externalAccountId: extId });
+                setLinkMsg({ type: 'success', text: `Linked to “${linkPortfolio.name}” ✓ No PC needed — you’re good to go.` });
+            } catch (e: any) {
+                setLinkMsg({ type: 'error', text: e?.message || 'Could not link this portfolio.' });
+                setSelectedAccountId(null);
+                setAccountPositions([]);
+                setAccountDeals([]);
+                setPendingOrders([]);
+                setTraderDetails(null);
+                setDetailsError('');
+                return;
+            } finally {
+                setIsLinking(false);
             }
         }
     };
@@ -2380,18 +2144,17 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
             try { if (userId) localStorage.setItem(`jfx_connection_mode_${userId}`, 'none'); } catch { /* blocked */ }
             manualBackToListRef.current = false;
             promptShownForRef.current = null;
-            knownSeededForRef.current = null;
             setShowImportPrompt(false);
             setAuthState('idle');
             setAccounts([]);
             setSelectedAccountId(null);
             setAccountPositions([]);
-            setAccountDeals([]);
             setPendingOrders([]);
             setTraderDetails(null);
             setSymbolsList([]);
             setProfile(null);
             fetchCalledRef.current = false;
+            try { await onCtraderDisconnect?.(); } catch (e) { console.warn('Failed to unlink cTrader accounts', e); }
         } catch (e: any) {
             console.error('Failed to log out from cTrader', e);
         }
@@ -2405,14 +2168,16 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
             const accs = await getAccounts();
             setAccounts(accs);
 
-            // Auto-select the previously saved account (survives OAuth redirect)
+            // Auto-select the previously saved account (survives OAuth redirect),
+            // but if a portfolio is waiting to be linked, do not auto-select a foreign saved account.
             const { getSelectedAccountId } = await import('../services/ctraderService');
             const savedId = getSelectedAccountId();
-            if (savedId !== null && accs.some((a: any) => a.ctidTraderAccountId === savedId)) {
-                const savedAcc = accs.find((a: any) => a.ctidTraderAccountId === savedId)!;
-                _setSelectedAccountId(savedId);
-                // Load details in background (don't await — UI shows list until ready)
-                handleRefreshDetails(savedAcc).catch(() => {});
+            const targetId = linkedAccountId ? Number(linkedAccountId) : (linkPortfolio ? null : savedId);
+            if (targetId !== null && accs.some((a: any) => a.ctidTraderAccountId === targetId)) {
+                const targetAcc = accs.find((a: any) => a.ctidTraderAccountId === targetId)!;
+                // Run the same collision check as a tap before restoring the
+                // saved account, then load details in the background.
+                void handleSelectAccount(targetAcc, { force: true });
             }
 
             // Background-fetch live balance/equity for each account individually
@@ -2550,7 +2315,7 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
     const livePosRefresh = useRef({ last: 0, inFlight: false });
     const livePosSpotsRef = useRef<{ accountId: number; isDemo: boolean; ids: number[] } | null>(null);
     useEffect(() => {
-        if (selectedAccountId == null || activeTab !== 'positions' || !heldSymbolKey) return;
+        if (selectedAccountId == null || !heldSymbolKey) return;
         const ids = heldSymbolKey.split(',').map(Number);
         const currentAcc = accounts.find((a: any) => a.ctidTraderAccountId === selectedAccountId);
         const wsIsDemo = currentAcc ? !!currentAcc.isDemo : true;
@@ -2608,7 +2373,7 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                 }).catch(() => {});
             }
         };
-    }, [selectedAccountId, activeTab, heldSymbolKey, accounts]);
+    }, [selectedAccountId, heldSymbolKey, accounts]);
 
     useEffect(() => {
         if (!selectedAccountId) return;
@@ -2694,22 +2459,35 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
         setIsExchangingManual(true);
         setErrorMsg('');
         try {
-            let extractedCode = raw;
-            if (raw.includes('code=')) {
-                try {
-                    const query = raw.includes('?') ? raw.split('?').slice(1).join('?') : raw;
-                    extractedCode = new URLSearchParams(query).get('code') || raw;
-                } catch {}
+            const urlMatch = raw.match(/https?:\/\/\S+/i);
+            const candidate = urlMatch?.[0] || raw;
+            let extractedCode: string | null = null;
+            let state: string | null = null;
+            try {
+                const parsed = new URL(candidate, 'https://www.jfxjournal.site');
+                extractedCode = parsed.searchParams.get('code');
+                state = parsed.searchParams.get('state');
+            } catch { /* not a URL */ }
+            if (!extractedCode && !candidate.includes('/')) {
+                extractedCode = candidate;
+            }
+            if (!state) {
+                try { state = localStorage.getItem('ctrader_oauth_state'); } catch {}
+                if (!state) state = 'jfx-native';
+            }
+            if (!extractedCode) {
+                setErrorMsg('Paste the full redirect URL or authorization code from your browser.');
+                return;
             }
             const { exchangeCode } = await import('../services/ctraderService');
-            const res = await exchangeCode(extractedCode);
+            const res = await exchangeCode(extractedCode, state);
             if (res && res.ok) {
                 try { localStorage.setItem('ctrader_just_authorized', 'true'); } catch {}
                 setAuthState('connected');
                 setManualCode('');
                 handleFetchAccounts();
             } else {
-                setErrorMsg(res?.error || 'Failed to exchange authorization code. Make sure the code is fresh and valid.');
+                setErrorMsg(res?.error || 'Failed to exchange authorization code. Make sure the link is fresh and valid.');
             }
         } catch (e: any) {
             setErrorMsg(e?.message || 'Error exchanging authorization code');
@@ -2729,7 +2507,7 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                 <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/[0.06] px-2.5 py-1.5 flex items-center gap-2">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
                     <p className="min-w-0 flex-1 truncate text-[11px] font-medium text-zinc-200">“{linkPortfolio.name}” → {linkedAccountId || selectedAccountId || ''}</p>
-                    {onDoneLink && !showImportPrompt && (
+                    {onDoneLink && (
                         <button onClick={onDoneLink} className="shrink-0 px-2 py-0.5 rounded-md bg-[#FF4F00] text-white text-[10px] font-bold">Done</button>
                     )}
                 </div>
@@ -2744,7 +2522,7 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                     {authState === 'idle' && (
                         <div className="space-y-2.5">
                             <p className="text-[11px] text-zinc-500 leading-relaxed px-0.5">
-                                Authorize via cTrader ID to sync accounts. View-only — no trading.
+                                Connect cTrader to sync accounts, import trades, and trade from your journal.
                             </p>
                             <button
                                 onClick={handleConnect}
@@ -2755,7 +2533,7 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                                     <polyline points="10 17 15 12 10 7" />
                                     <line x1="15" y1="12" x2="3" y2="12" />
                                 </svg>
-                                Connect with cTrader ID
+                                Connect cTrader
                             </button>
                         </div>
                     )}
@@ -2788,7 +2566,7 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                                         type="text"
                                         value={manualCode}
                                         onChange={(e) => setManualCode(e.target.value)}
-                                        placeholder="Paste code or redirect URL…"
+                                        placeholder="Paste the full redirect URL…"
                                         className="flex-1 min-w-0 px-2.5 py-1.5 text-xs rounded-lg border border-white/10 bg-black text-white placeholder:text-zinc-600 focus:outline-none focus:border-[#FF4F00]"
                                     />
                                     <button
@@ -2817,6 +2595,7 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
 
                     {authState === 'connected' && (
                         <div className="space-y-3">
+
 
                             {/* Guided first-import prompt — unimported closed deals */}
                             {showImportPrompt && selectedAccount && (() => {
@@ -3032,6 +2811,8 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                             })()}
 
                             {/* Loading state while fetching accounts */}
+
+                            {/* Loading state while fetching accounts */}
                             {isFetchingAccounts && (
                                 <div className="flex items-center justify-center gap-2 py-5">
                                     <Loader2 size={16} className="animate-spin text-[#FF4F00]" />
@@ -3093,7 +2874,7 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                             )}
 
                             {/* --- Account details sub-panel --- */}
-                            {selectedAccountId != null && !showImportPrompt && (
+                            {selectedAccountId != null && (
                                         <div className="rounded-lg border border-white/5 bg-white/[0.01] overflow-hidden">
                                             {/* Header */}
                                             <div className="px-2.5 py-1.5 border-b border-white/5 flex items-center justify-between">
@@ -3101,19 +2882,14 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                                                         type="button"
                                                         onClick={() => {
                                                             manualBackToListRef.current = true;
-                                                            promptShownForRef.current = null;
-                                                            setShowImportPrompt(false);
                                                             setSelectedAccountId(null);
                                                             try { import('../services/ctraderService').then(m => m.clearSelectedAccountId()).catch(() => {}); } catch { /* noop */ }
                                                             setAccountPositions([]);
-                                                            setAccountDeals([]);
                                                             setPendingOrders([]);
                                                             setTraderDetails(null);
                                                             setDetailsError('');
-                                                            setActiveTab('positions');
                                                             setBulkResult(null);
                                                             setBulkProgress({ done: 0, total: 0 });
-                                                            setSavingDealId(null);
                                                         }}
                                                         className="flex items-center gap-1.5 -ml-1 px-2 py-2 min-h-[36px] rounded-md text-[12px] font-semibold text-zinc-300 hover:text-white active:text-white active:bg-white/10 transition-all touch-manipulation"
                                                         title="Back to account list"
@@ -3158,46 +2934,6 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                                                     </div>
                                                 </div>
                                             )}
-                                            {/* Backfill nudge — non-empty journal, quiet banner (no modal) */}
-                                            {selectedAccount && !isLoadingDetails && !detailsError && !showImportPrompt
-                                                && trades && trades.length > 0 && pendingDealsCount > 0
-                                                && !ctraderStoreGet(importedKey(selectedAccount.ctidTraderAccountId))
-                                                && !(selectedAccount.ctidTraderAccountId in bannerDismissals ? bannerDismissals[selectedAccount.ctidTraderAccountId] : !!ctraderStoreGet(dismissedKey(selectedAccount.ctidTraderAccountId)))
-                                                && (
-                                                <div className="mx-2.5 mt-2 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-2 flex items-center gap-2">
-                                                    <p className="min-w-0 flex-1 text-[11px] text-zinc-300 leading-snug">
-                                                        {pendingDealsCount} unjournaled closed deal{pendingDealsCount === 1 ? '' : 's'} on this account
-                                                    </p>
-                                                    <button
-                                                        type="button"
-                                                        disabled={isBulkAdding}
-                                                        onClick={() => handleGuidedImport('30d', { navigate: false })}
-                                                        className="shrink-0 text-[11px] font-semibold text-[#FF4F00] hover:underline disabled:opacity-40"
-                                                    >
-                                                        {isBulkAdding ? `${bulkProgress.done}/${bulkProgress.total}` : 'Import 30d'}
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => setActiveTab('history')}
-                                                        className="shrink-0 text-[11px] font-semibold text-zinc-400 hover:text-white transition-colors"
-                                                    >
-                                                        History
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => {
-                                                            const ctid = selectedAccount.ctidTraderAccountId;
-                                                            ctraderStoreSet(dismissedKey(ctid), '1');
-                                                            setBannerDismissals(prev => ({ ...prev, [ctid]: true }));
-                                                        }}
-                                                        className="shrink-0 text-zinc-600 hover:text-white transition-colors p-0.5"
-                                                        title="Dismiss"
-                                                    >
-                                                        <X size={13} />
-                                                    </button>
-                                                </div>
-                                            )}
-
                                             {/* Stashed retry — deals that failed in a previous session */}
                                             {selectedAccount && stashedPendingDeals.length > 0 && (
                                                 <div className="mx-2.5 mt-2 rounded-md border border-amber-500/25 bg-amber-500/[0.07] px-2.5 py-2 flex items-center gap-2">
@@ -3262,29 +2998,7 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                                                         </div>
                                                     </div>
 
-                                                    {/* Tabs Selectors */}
-                                                    <div className="flex items-center gap-0.5 p-1 bg-black">
-                                                        {([
-                                                            { id: 'positions', label: `Positions${accountPositions.length + pendingOrders.length > 0 ? ` (${accountPositions.length + pendingOrders.length})` : ''}` },
-                                                            { id: 'history', label: `Closed Positions${pendingDealsCount > 0 ? ` (${pendingDealsCount})` : ''}` },
-                                                        ] as const).map((t) => (
-                                                            <button
-                                                                key={t.id}
-                                                                onClick={() => setActiveTab(t.id)}
-                                                                className={`flex-1 py-1 rounded-md text-[11px] font-semibold transition-all ${
-                                                                    activeTab === t.id
-                                                                        ? 'bg-white/10 text-white'
-                                                                        : 'text-zinc-500 hover:text-zinc-300'
-                                                                }`}
-                                                            >
-                                                                {t.label}
-                                                            </button>
-                                                        ))}
-                                                    </div>
-
                                                     <div className="px-2.5 pb-2.5 pt-1">
-                                                        {/* Tab Content: POSITIONS / PENDING ORDERS */}
-                                                        {activeTab === 'positions' && (
                                                             <div>
                                                                 {accountPositions.length === 0 && pendingOrders.length === 0 ? (
                                                                     <div className="text-center py-6 px-4">
@@ -3315,7 +3029,7 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                                                                             return (
                                                                                 <div key={`ord_${o.orderId ?? idx}`} className="flex items-center justify-between py-2 border-b border-white/5 last:border-0">
                                                                                     <div className="min-w-0 pr-3 flex-1">
-                                                                                        <h3 className="text-[13px] font-bold uppercase tracking-tight leading-tight text-white truncate">{o.symbol || getSymbolName(o)}</h3>
+                                                                                        <h3 className="text-[13px] font-bold uppercase tracking-tight leading-tight text-white truncate">{getSymbolName(o)}</h3>
                                                                                         <p className="text-[11px] leading-tight mt-0.5 text-zinc-500 capitalize">{o.tradeSide === 'sell' ? 'Sell' : 'Buy'} {String(o.orderType || '').replace('_', ' ')} · {Number(o.volume || 0).toFixed(2)}</p>
                                                                                     </div>
                                                                                     <span className="text-[11px] font-semibold tabular-nums text-zinc-500 shrink-0">
@@ -3326,107 +3040,11 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                                                                         })}
                                                                     </div>
                                                                 )}
-                                                                {autoSync && (accountPositions.length > 0 || pendingOrders.length > 0) && (
+                                                                {(accountPositions.length > 0 || pendingOrders.length > 0) && (
                                                                     <p className="text-[10px] text-zinc-600 pt-1.5">Auto-sync on · new closes join your journal automatically.</p>
                                                                 )}
                                                             </div>
-                                                        )}
 
-                                                        {/* Tab Content: HISTORY / CLOSED DEALS */}
-                                                        {activeTab === 'history' && (
-                                                            <div>
-                                                                <div className="flex items-center justify-between mb-1">
-                                                                    <div className="flex items-center gap-2 min-w-0">
-                                                                        <p className="text-[10px] font-semibold text-zinc-500 shrink-0">Closed deals</p>
-                                                                        <button
-                                                                            type="button"
-                                                                            onClick={() => {
-                                                                                const next = !autoSync;
-                                                                                setAutoSync(next);
-                                                                                try { localStorage.setItem('jfx_ctrader_autosync', next ? 'on' : 'off'); } catch { /* blocked */ }
-                                                                            }}
-                                                                            className="text-[10px] text-zinc-600 hover:text-zinc-300 transition-colors shrink-0"
-                                                                            title="Automatically journal new closed deals"
-                                                                        >
-                                                                            Auto-sync: <span className={autoSync ? 'text-emerald-400 font-semibold' : 'font-semibold'}>{autoSync ? 'On' : 'Off'}</span>
-                                                                        </button>
-                                                                    </div>
-                                                                    <div className="flex items-center gap-2">
-                                                                        {bulkResult && <span className="text-[10px] font-semibold text-emerald-400">{bulkResult}</span>}
-                                                                        {importedTradeIds.length > 0 && (
-                                                                            <button
-                                                                                type="button"
-                                                                                onClick={handleRemoveImportedDeals}
-                                                                                disabled={isBulkAdding}
-                                                                                className="flex items-center gap-0.5 text-[9px] font-semibold text-zinc-500 hover:text-rose-400 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                                                                                title="Move all trades imported from this account to trash"
-                                                                            >
-                                                                                Remove imported ({importedTradeIds.length})
-                                                                            </button>
-                                                                        )}
-                                                                        <button
-                                                                            type="button"
-                                                                            onClick={handleAddAllDealsToJournal}
-                                                                            disabled={pendingDealsCount === 0 || isBulkAdding}
-                                                                            className="flex items-center gap-0.5 text-[9px] font-semibold text-[#FF4F00] hover:underline transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:no-underline"
-                                                                            title="Add all deals that are not yet in the journal"
-                                                                        >
-                                                                            {isBulkAdding ? <Loader2 size={10} className="animate-spin" /> : <PlusCircle size={10} />}
-                                                                            {isBulkAdding ? `${bulkProgress.done}/${bulkProgress.total}` : pendingDealsCount > 0 ? `Add all (${pendingDealsCount})` : 'Done'}
-                                                                        </button>
-                                                                    </div>
-                                                                </div>
-                                                                {accountDeals.length === 0 ? (
-                                                                    <div className="text-center py-6">
-                                                                        <p className="text-[11px] text-zinc-600">No history yet</p>
-                                                                    </div>
-                                                                ) : (
-                                                                    <div className="max-h-[320px] overflow-y-auto custom-scrollbar">
-                                                                                {accountDeals.map((d, idx) => {
-                                                                                    const closeDate = d.closeTimestamp ? (() => {
-                                                                                        const dt = new Date(d.closeTimestamp);
-                                                                                        if (isNaN(dt.getTime())) return d.closeTimestamp;
-                                                                                        const day = String(dt.getDate()).padStart(2, '0');
-                                                                                        const month = String(dt.getMonth() + 1).padStart(2, '0');
-                                                                                        const year = dt.getFullYear();
-                                                                                        return `${day}/${month}/${year}`;
-                                                                                    })() : '-';
-                                                                                    const netProfit = Number(((d.profit ?? 0) + (d.swap || 0) + (d.commission || 0)).toFixed(2));
-                                                                                    const isAlreadyInJournal = isDealInJournal(d);
-
-                                                                                    return (
-                                                                                        <div key={`${d.dealId}_${idx}`} className="flex items-center justify-between py-2 border-b border-white/5 last:border-0">
-                                                                                            <div className="min-w-0 pr-3 flex-1">
-                                                                                                <h3 className="text-[13px] font-bold uppercase tracking-tight leading-tight text-white truncate">{getSymbolName(d)}</h3>
-                                                                                                <p className="text-[11px] leading-tight mt-0.5 text-zinc-500 capitalize">{d.tradeSide === 'sell' ? 'Short' : 'Long'} · {closeDate}</p>
-                                                                                            </div>
-                                                                                            <div className="flex items-center gap-2 shrink-0">
-                                                                                                <span className={`text-[13px] font-bold tabular-nums ${netProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                                                                                                    {netProfit > 0 ? '+' : ''}{netProfit.toFixed(2)}
-                                                                                                </span>
-                                                                                                <button
-                                                                                                    type="button"
-                                                                                                    disabled={savingDealId === d.dealId || isBulkAdding || isAlreadyInJournal}
-                                                                                                    onClick={() => handleAddDealToJournal(d)}
-                                                                                                    className="p-1 text-zinc-500 hover:text-white transition-colors disabled:opacity-40"
-                                                                                                    title={isAlreadyInJournal ? "Already in journal" : "Add to journal"}
-                                                                                                >
-                                                                                                    {savingDealId === d.dealId ? (
-                                                                                                        <Loader2 size={15} className="animate-spin text-[#FF4F00]" />
-                                                                                                    ) : isAlreadyInJournal ? (
-                                                                                                        <Check size={15} className="text-[#FF4F00]" />
-                                                                                                    ) : (
-                                                                                                        <PlusCircle size={15} />
-                                                                                                    )}
-                                                                                                </button>
-                                                                                            </div>
-                                                                                        </div>
-                                                                                    );
-                                                                                })}
-                                                                    </div>
-                                                                )}
-                                                            </div>
-                                                        )}
                                                     </div>
                                                 </div>
                                             )}
@@ -3448,7 +3066,7 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                                         onClick={handleConnect}
                                         className="w-full py-2 rounded-lg border border-[#FF4F00]/40 text-[#FF4F00] text-[13px] font-semibold hover:bg-[#FF4F00]/10 flex items-center justify-center gap-2 transition-all"
                                     >
-                                        Connect with cTrader ID
+                                        Connect cTrader
                                     </button>
                                 </div>
                             )}
@@ -3460,9 +3078,14 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                                     <div className="min-w-0">
                                         <p className="font-semibold">Couldn't load accounts</p>
                                         <p className="mt-0.5 text-rose-400/70 truncate">{errorMsg}</p>
-                                        <button onClick={handleFetchAccounts} className="mt-1 underline text-rose-400 hover:text-rose-300">
-                                            Try again
-                                        </button>
+                                        <div className="mt-1 flex items-center gap-3">
+                                            <button onClick={handleFetchAccounts} className="underline text-rose-400 hover:text-rose-300">
+                                                Try again
+                                            </button>
+                                            <button onClick={handleConnect} className="underline text-rose-400 hover:text-rose-300">
+                                                Reconnect
+                                            </button>
+                                        </div>
                                     </div>
                                 </div>
                             )}
@@ -3472,7 +3095,10 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                     {authState === 'error' && errorMsg && (
                         <div className="flex items-center gap-2 px-3 py-2.5 rounded-lg bg-rose-500/10 text-rose-500 text-[11px]">
                             <AlertCircle size={13} />
-                            <span className="truncate">{errorMsg}</span>
+                            <span className="min-w-0 flex-1 truncate">{errorMsg}</span>
+                            <button onClick={handleConnect} className="underline hover:text-rose-300 shrink-0">
+                                Reconnect
+                            </button>
                         </div>
                     )}
                 </div>
