@@ -52,7 +52,7 @@ import { resolveBridgeBackedBalance } from './lib/bridgeBalance';
 import { DESKTOP_BRIDGE_ENABLED } from './config/features';
 import { viewAfterPortfolioCreate } from './lib/portfolioCreation';
 import { useCtraderLiveBalance, clearCachedCtraderBalances } from './hooks/useCtraderLiveBalance';
-import { useCtraderAutoSync, requestCtraderAutoSync } from './hooks/useCtraderAutoSync';
+import { useCtraderAutoSync, subscribeCtraderSyncStatus, requestCtraderAutoSync } from './hooks/useCtraderAutoSync';
 
 
 // Lazy load heavy components for performance
@@ -423,11 +423,16 @@ const {
         throw new Error(`That account is already linked to “${collision.name}”. Each broker account can only belong to one portfolio.`);
       }
     }
-    await updatePortfolio(portfolioId, { accounts: [{ provider: account.provider, externalAccountId: account.externalAccountId }] });
+    // Preserve non-ctrader links (bridge/MT5) when stamping a cTrader account:
+    // the gap-fill connect path reuses this for portfolios that may already
+    // carry another provider's account.
+    const current = portfolios.find(p => p.id === portfolioId)?.accounts || [];
+    const preserved = current.filter(a => a.provider !== 'ctrader');
+    await updatePortfolio(portfolioId, { accounts: [...preserved, { provider: account.provider, externalAccountId: account.externalAccountId }] });
     // Freshly linked broker account: kick off the full-history auto-import
     // immediately instead of waiting for the next 60s poll.
     if (account.provider === 'ctrader') requestCtraderAutoSync(500);
-  }, [updatePortfolio, findLinkCollision]);
+  }, [updatePortfolio, findLinkCollision, portfolios]);
   const handleCtraderDisconnect = useCallback(async () => {
     await Promise.all(portfolios.map(portfolio => {
       const accounts = portfolio.accounts || [];
@@ -959,6 +964,14 @@ const {
     },
     onTradeAdded: handleBrokerTradeAdded,
   });
+
+  // Live import status for the journal "Importing…" empty state: show the
+  // spinner only for the portfolio actually being written into (or "all").
+  const [ctraderSync, setCtraderSync] = useState<{ importing: boolean; portfolioId: string | null }>({ importing: false, portfolioId: null });
+  useEffect(() => subscribeCtraderSyncStatus(setCtraderSync), []);
+  const ctraderImporting = ctraderSync.importing && (
+    !ctraderSync.portfolioId || ctraderSync.portfolioId === activePortfolioId || activePortfolioId === 'all'
+  );
 
 
   // Bulk broker-import sync: ONE state update for all saved rows.
@@ -1911,6 +1924,7 @@ const onDirectLogout = async () => {
                   defaultPortfolioId={defaultPortfolioId}
                   activePortfolioName={activePortfolio?.name}
                   onSelectPortfolioId={setActivePortfolioId}
+                  ctraderImporting={ctraderImporting}
                 />
               )}
               {currentView === 'analytics' && activeUserProfile && (

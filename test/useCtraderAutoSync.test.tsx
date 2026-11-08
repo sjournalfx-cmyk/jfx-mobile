@@ -36,7 +36,7 @@ vi.mock('../lib/trade-normalization', () => ({
   normalizeTrade: (trade: unknown) => trade,
 }));
 
-import { useCtraderAutoSync } from '../hooks/useCtraderAutoSync';
+import { useCtraderAutoSync, subscribeCtraderSyncStatus } from '../hooks/useCtraderAutoSync';
 import { persistentGetSync, persistentSet } from '../lib/persistentStore';
 
 class MemoryStorage {
@@ -112,6 +112,8 @@ describe('useCtraderAutoSync', () => {
     await runFirstPoll();
 
     expect(getClosedDealHistory).toHaveBeenCalledTimes(1);
+    // The full-range walk already covers the last 24h — no wasted pre-fetch.
+    expect(getClosedDeals).not.toHaveBeenCalled();
     expect(batchAddTrades).toHaveBeenCalledTimes(1);
     expect(batchAddTrades.mock.calls[0][0].map((trade: any) => trade.ticketId)).toEqual(['1', '2', '3']);
     expect(batchAddTrades.mock.calls[0][0][0]).toMatchObject({ portfolio_id: 'portfolio-1' });
@@ -175,5 +177,53 @@ describe('useCtraderAutoSync', () => {
     expect(batchAddTrades).not.toHaveBeenCalled();
     expect(addTrade).not.toHaveBeenCalled();
     expect(onSynced).not.toHaveBeenCalled();
+  });
+
+  it('publishes importing status while a fresh-link history import runs', async () => {
+    const midFlight: Array<{ importing: boolean; portfolioId: string | null }> = [];
+    getClosedDealHistory.mockResolvedValue({ deals: [deal(1), deal(2)], complete: true, failedWindows: 0 });
+    batchAddTrades.mockImplementation(async (trades: any[]) => {
+      // Sample the module status synchronously *during* the batch: it must
+      // read "importing" scoped to the target portfolio.
+      subscribeCtraderSyncStatus(status => midFlight.push({ ...status }))();
+      return trades.map(trade => ({ ...trade, id: 'saved-trade' }));
+    });
+
+    const seen: Array<{ importing: boolean; portfolioId: string | null }> = [];
+    const unsubscribe = subscribeCtraderSyncStatus(status => seen.push({ ...status }));
+
+    await runFirstPoll();
+    unsubscribe();
+
+    expect(getClosedDealHistory).toHaveBeenCalledTimes(1);
+    expect(batchAddTrades).toHaveBeenCalledTimes(1);
+    // Importing flipped ON scoped to the target portfolio mid-batch…
+    expect(midFlight).toEqual([{ importing: true, portfolioId: 'portfolio-1' }]);
+    // …and the subscription lifecycle is: initial idle → importing → idle.
+    expect(seen[0]).toEqual({ importing: false, portfolioId: null });
+    expect(seen.some(s => s.importing && s.portfolioId === 'portfolio-1')).toBe(true);
+    expect(seen[seen.length - 1]).toEqual({ importing: false, portfolioId: null });
+  });
+
+  it('imports the newest chunk of a long history FIRST so recent closes appear fastest', async () => {
+    const total = 250; // 2 chunks of HISTORY_CHUNK=200 → the newest 200 batch before the oldest 50
+    getClosedDealHistory.mockResolvedValue({
+      deals: Array.from({ length: total }, (_, i) => deal(i + 1)),
+      complete: true,
+      failedWindows: 0,
+    });
+
+    await runFirstPoll();
+
+    expect(batchAddTrades).toHaveBeenCalledTimes(2);
+    const firstChunk: string[] = batchAddTrades.mock.calls[0][0].map((t: any) => t.ticketId);
+    const secondChunk: string[] = batchAddTrades.mock.calls[1][0].map((t: any) => t.ticketId);
+    // Chunk order is newest-first; order inside a single batch is irrelevant
+    // because they are saved together in one call.
+    expect(firstChunk).toHaveLength(200);
+    expect(firstChunk[0]).toBe('51');
+    expect(firstChunk[199]).toBe('250'); // the newest 250th deal is in the FIRST batch
+    expect(secondChunk).toHaveLength(50);
+    expect(secondChunk[0]).toBe('1'); // oldest 50 saved LAST
   });
 });

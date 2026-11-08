@@ -8,7 +8,7 @@ import {
     TrendingUp, TrendingDown, DollarSign, BarChart3,
     RefreshCw, Trash2, Edit3, Eye, EyeOff, LogOut, Monitor, Layers
 } from 'lucide-react';
-import { dataService, isTradeInPortfolio } from '../services/dataService';
+import { dataService } from '../services/dataService';
 import { withAgentTag } from '../services/agentMarks';
 import { supabase } from '../lib/supabase';
 import { UserProfile, Trade, EASession, EADeal, EAPosition, Portfolio } from '../types';
@@ -1531,16 +1531,9 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
     // Tab state
     const [activeTab, setActiveTab] = useState<'positions' | 'history'>('positions');
 
-    // --- Guided first-import (empty journal) + auto-sync new closes ---
-    const [showImportPrompt, setShowImportPrompt] = useState(false);
-    const [importRange, setImportRange] = useState<'30d' | 'all'>('30d');
-    const [bannerDismissals, setBannerDismissals] = useState<Record<string, boolean>>({});
-    const [autoSync, setAutoSync] = useState<boolean>(() => {
-        try { return localStorage.getItem('jfx_ctrader_autosync') !== 'off'; } catch { return true; }
-    });
-    const promptShownForRef = useRef<number | null>(null);
-    const guidedCancelRef = useRef(false);
-    const THIRTY_DAYS_MS = 30 * 24 * 3600 * 1000;
+    // --- Guided first-import machinery was removed: closed cTrader deals
+    // import automatically (useCtraderAutoSync hook, App-level). Only the
+    // durable stashed-retry bookkeeping below survives. ---
     const targetPortfolioId = activePortfolioId || linkPortfolio?.id || defaultPortfolioId || undefined;
 
     // Dual-write (sync mirror + durable native copy) so import bookkeeping
@@ -1552,8 +1545,6 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
     const scopeKey = (ctid: number | string) => `${ctid}_${targetPortfolioId || 'default'}`;
     const savedDealsKey = (ctid: number | string) => `jfx_ctrader_saved_deals_${scopeKey(ctid)}`;
     const pendingDealsKey = (ctid: number | string) => `jfx_ctrader_pending_deals_${scopeKey(ctid)}`;
-    const importedKey = (ctid: number | string) => `jfx_ctrader_imported_${scopeKey(ctid)}`;
-    const dismissedKey = (ctid: number | string) => `jfx_ctrader_import_dismissed_${scopeKey(ctid)}`;
 
     const getPersistedImportedDealIds = (accountId: number | string): Set<number> => {
         try {
@@ -1623,38 +1614,9 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
     const [eventLogs, setEventLogs] = useState<{ time: string; msg: string }[]>([]);
 
     const [savingDealId, setSavingDealId] = useState<number | null>(null);
-    const [savedDealIds, setSavedDealIds] = useState<Set<number>>(new Set());
     const [isBulkAdding, setIsBulkAdding] = useState(false);
     const [bulkProgress, setBulkProgress] = useState({ done: 0, total: 0 });
     const [bulkResult, setBulkResult] = useState<string | null>(null);
-
-    // Sync persisted deal IDs whenever selected account or target portfolio changes
-    useEffect(() => {
-        if (selectedAccountId != null) {
-            const persisted = getPersistedImportedDealIds(selectedAccountId);
-            setSavedDealIds(persisted);
-        } else {
-            setSavedDealIds(new Set());
-        }
-    }, [selectedAccountId, targetPortfolioId]);
-
-
-    const isDealInJournal = useCallback((deal: any): boolean => {
-        if (!deal) return false;
-        const dealIdNum = Number(deal.dealId);
-        const dealIdStr = String(deal.dealId || '').trim();
-        if (savedDealIds.has(dealIdNum)) return true;
-        if (selectedAccountId != null && getPersistedImportedDealIds(selectedAccountId).has(dealIdNum)) return true;
-        if (trades && trades.length > 0) {
-            return trades.some(t => {
-                const matchesTicket = (t.ticketId && String(t.ticketId).trim() === dealIdStr) ||
-                                      (t.notes && t.notes.includes(`Deal #${dealIdStr}`));
-                if (!matchesTicket) return false;
-                return isTradeInPortfolio(t.portfolio_id, targetPortfolioId, defaultPortfolioId);
-            });
-        }
-        return false;
-    }, [savedDealIds, selectedAccountId, trades, targetPortfolioId, defaultPortfolioId]);
 
     const getSymbolName = (d: any) => {
         if (d.symbol && isNaN(Number(d.symbol))) {
@@ -1845,127 +1807,15 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
         }
     };
 
-    // --- Guided import helpers (30d default, batch, cancellable) ---
-    const dealCloseMs = (d: any): number => {
-        if (!d?.closeTimestamp) return 0;
-        const t = Date.parse(d.closeTimestamp);
-        return Number.isFinite(t) ? t : 0;
-    };
-    const dealsInLast30d = useMemo(
-        () => accountDeals.filter(d => dealCloseMs(d) >= Date.now() - THIRTY_DAYS_MS),
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-        [accountDeals]
-    );
-    const fmtShortDate = (ms: number) => {
-        if (!ms) return '';
-        try { return new Date(ms).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }); } catch { return ''; }
-    };
-    const rangeBoundsLabel = (deals: any[]): string => {
-        if (deals.length === 0) return '';
-        let min = Infinity, max = 0;
-        for (const d of deals) {
-            const t = dealCloseMs(d);
-            if (!t) continue;
-            if (t < min) min = t;
-            if (t > max) max = t;
-        }
-        if (!Number.isFinite(min) || max === 0) return '';
-        return `${fmtShortDate(min)} → ${fmtShortDate(max)}`;
-    };
-    const destPortfolioName = activePortfolioName || linkPortfolio?.name || 'portfolio';
+    // --- Guided import helpers (30d default, batch, cancellable) --- REMOVED:
+    // the App-level useCtraderAutoSync hook owns importing.
 
-    const handleGuidedImport = async (range: '30d' | 'all', opts?: { navigate?: boolean }) => {
-        if (isBulkAdding || bulkInFlightRef.current) {
-            flashBulkResult('An import is already running — please wait for it to finish.', 4000);
-            return;
-        }
-        const candidates = range === '30d' ? dealsInLast30d : accountDeals;
-        if (candidates.length === 0) {
-            flashBulkResult('No closed deals found in that range yet.', 4000);
-            return;
-        }
-        if (symbolsList.length === 0 && selectedAccountId != null) {
-            try {
-                const { getSymbolsList } = await import('../services/ctraderService');
-                const fetched = await getSymbolsList(selectedAccountId, selectedAccount?.isDemo).catch(() => []);
-                if (fetched && fetched.length > 0) setSymbolsList(fetched);
-            } catch { /* ignore */ }
-        }
-        const pending = candidates.filter(d => !isDealInJournal(d));
-        if (pending.length === 0) {
-            if (selectedAccountId != null) ctraderStoreSet(importedKey(selectedAccountId), '1');
-            setShowImportPrompt(false);
-            flashBulkResult(`All ${candidates.length} closed deal${candidates.length === 1 ? '' : 's'} already in journal — nothing to import.`, 5000);
-            return;
-        }
-        guidedCancelRef.current = false;
-        bulkInFlightRef.current = true;
-        setIsBulkAdding(true);
-        setBulkProgress({ done: 0, total: pending.length });
-        setBulkResult(null);
-        let added = 0;
-        let failed = 0;
-        let done = 0;
-        let firstError: string | null = null;
-        try {
-            const result = await importDealBatch(pending, { isCancelled: () => guidedCancelRef.current });
-            added = result.added;
-            failed = result.failed;
-            firstError = result.firstError;
-            done = result.added + result.skipped + result.failed;
-        } catch (err) {
-            console.error('Guided import failed:', err);
-            failed = pending.length - added;
-            firstError = String((err as any)?.message || err || 'unknown error').slice(0, 220);
-        } finally {
-            bulkInFlightRef.current = false;
-            setIsBulkAdding(false);
-        }
-        const cancelled = guidedCancelRef.current;
-        const allSucceeded = !cancelled && failed === 0 && done >= pending.length;
+    // NOTE: handleGuidedImport (manual range import) was removed — the
+    // App-level useCtraderAutoSync hook imports the full history on link and
+    // every new close after that (60s poll + websocket EXECUTION_EVENT).
 
-        if (allSucceeded && selectedAccountId != null) {
-            ctraderStoreSet(importedKey(selectedAccountId), '1');
-            setShowImportPrompt(false);
-        }
-
-        if (cancelled) {
-            flashBulkResult(`Import paused — ${added} closed deal${added === 1 ? '' : 's'} added (${pending.length - done} remaining).`, 5000);
-        } else if (failed > 0) {
-            // NEVER navigate if there are failed deals! Keep user on import card to retry!
-            flashBulkResult(`Imported ${added} closed deal${added === 1 ? '' : 's'} (${failed} failed).${firstError ? ` First error: ${firstError}` : ' Please retry the remaining deals.'}`, 8000);
-        } else if (allSucceeded) {
-            if (added === 0) {
-                flashBulkResult(`Nothing new — all ${pending.length} already in journal.`, 5000);
-            } else {
-                flashBulkResult(`✓ Successfully imported all ${added} closed deal${added === 1 ? '' : 's'} into ${destPortfolioName}!`, 5000);
-                if (opts?.navigate !== false && onNavigateToJournal) {
-                    setTimeout(() => {
-                        setBulkResult(null);
-                        onNavigateToJournal();
-                    }, 800);
-                    return;
-                }
-            }
-        } else {
-            flashBulkResult(`All closed deals already in journal.`, 5000);
-            setShowImportPrompt(false);
-        }
-    };
-
-    // Show guided prompt when there are unimported closed deals on this account
-    useEffect(() => {
-        if (authState !== 'connected' || selectedAccountId == null || isLoadingDetails || !!detailsError) return;
-        if (accountDeals.length === 0) return;
-        const ctid = selectedAccountId;
-        if (promptShownForRef.current === ctid) return;
-        const unimported = accountDeals.filter(d => !isDealInJournal(d));
-        if (unimported.length === 0) return;
-        promptShownForRef.current = ctid;
-        setImportRange(dealsInLast30d.length > 0 ? '30d' : 'all');
-        setShowImportPrompt(true);
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [authState, selectedAccountId, isLoadingDetails, detailsError, accountDeals, trades]);
+    // Stashed retry (kept): the one restore path for deals that failed to
+    // save during the auto-sync/import (durably stashed by importDealBatch).
 
     const handleRefreshDetails = async (acc: any) => {
         const id = acc.ctidTraderAccountId;
@@ -2090,6 +1940,19 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
             } finally {
                 setIsLinking(false);
             }
+        } else if (onLinkAccount) {
+            // No link flow (connect from Settings / journal empty state): stamp
+            // the account onto the active or default portfolio so the App-level
+            // useCtraderAutoSync hook arms for it — otherwise closed deals would
+            // never import automatically for this session.
+            const gapPortfolioId = activePortfolioId || defaultPortfolioId;
+            if (gapPortfolioId && !linkCollisionCheck?.('ctrader', String(id), gapPortfolioId)) {
+                try {
+                    await onLinkAccount(gapPortfolioId, { provider: 'ctrader', externalAccountId: String(id) });
+                } catch (e) {
+                    console.warn('Could not auto-link cTrader account to the active portfolio:', e);
+                }
+            }
         }
     };
 
@@ -2143,8 +2006,6 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
             await logout();
             try { if (userId) localStorage.setItem(`jfx_connection_mode_${userId}`, 'none'); } catch { /* blocked */ }
             manualBackToListRef.current = false;
-            promptShownForRef.current = null;
-            setShowImportPrompt(false);
             setAuthState('idle');
             setAccounts([]);
             setSelectedAccountId(null);
@@ -2503,20 +2364,12 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
 
     return (
         <div className="space-y-2.5">
-            {linkPortfolio && linkPortfolio.source === 'ctrader' && (isScopeLinked ? (
-                <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/[0.06] px-2.5 py-1.5 flex items-center gap-2">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
-                    <p className="min-w-0 flex-1 truncate text-[11px] font-medium text-zinc-200">“{linkPortfolio.name}” → {linkedAccountId || selectedAccountId || ''}</p>
-                    {onDoneLink && (
-                        <button onClick={onDoneLink} className="shrink-0 px-2 py-0.5 rounded-md bg-[#FF4F00] text-white text-[10px] font-bold">Done</button>
-                    )}
-                </div>
-            ) : (
+            {linkPortfolio && linkPortfolio.source === 'ctrader' && !isScopeLinked && (
                 <div className="rounded-lg border border-[#FF4F00]/20 bg-[#FF4F00]/[0.05] px-2.5 py-1.5 flex items-center gap-2">
                     <span className="w-1.5 h-1.5 rounded-full bg-[#FF4F00] shrink-0" />
                     <p className="min-w-0 flex-1 truncate text-[11px] font-medium text-zinc-200">Link “{linkPortfolio.name}” · pick an account below{linkMsg?.type === 'error' ? <span className="text-rose-400"> · {linkMsg.text}</span> : isLinking ? <span className="text-zinc-500"> · linking…</span> : null}</p>
                 </div>
-            ))}
+            )}
             <div className="rounded-xl border border-white/5 bg-black overflow-hidden">
                 <div className="p-3 space-y-3">
                     {authState === 'idle' && (
@@ -2597,218 +2450,7 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                         <div className="space-y-3">
 
 
-                            {/* Guided first-import prompt — unimported closed deals */}
-                            {showImportPrompt && selectedAccount && (() => {
-                                const rangeDeals = importRange === '30d' ? dealsInLast30d : accountDeals;
-                                const rangePending = rangeDeals.filter(d => !isDealInJournal(d));
-                                const bounds = rangeBoundsLabel(rangeDeals);
-                                const pct = bulkProgress.total > 0 ? Math.min(100, Math.round((bulkProgress.done / bulkProgress.total) * 100)) : 0;
-                                const pendingAll = accountDeals.filter(d => !isDealInJournal(d)).length;
-                                const pending30 = dealsInLast30d.filter(d => !isDealInJournal(d)).length;
-                                const accountLabel = selectedAccount.name || `Account #${selectedAccount.login}`;
-                                const rangeLabel = importRange === '30d' ? 'Last 30 days' : 'All history';
-                                const dismissPrompt = () => {
-                                    if (selectedAccountId != null) ctraderStoreSet(dismissedKey(selectedAccountId), '1');
-                                    setShowImportPrompt(false);
-                                };
-                                const handleSwitchAccount = () => {
-                                    if (selectedAccountId != null) ctraderStoreSet(dismissedKey(selectedAccountId), '1');
-                                    manualBackToListRef.current = true;
-                                    promptShownForRef.current = null;
-                                    setShowImportPrompt(false);
-                                    setSelectedAccountId(null);
-                                    try { import('../services/ctraderService').then(m => m.clearSelectedAccountId()).catch(() => {}); } catch { /* noop */ }
-                                    setAccountPositions([]);
-                                    setAccountDeals([]);
-                                    setPendingOrders([]);
-                                    setTraderDetails(null);
-                                    setDetailsError('');
-                                    setActiveTab('positions');
-                                };
-                                const toggleAutoSync = () => {
-                                    const next = !autoSync;
-                                    setAutoSync(next);
-                                    try { localStorage.setItem('jfx_ctrader_autosync', next ? 'on' : 'off'); } catch { /* blocked */ }
-                                };
 
-                                // Done — collapse to a single success row (no stats grid, toggle, or footnotes).
-                                // Only fully collapse when nothing is pending in EITHER range; otherwise
-                                // surface the other range's pending count so users can't get stuck.
-                                if (!isBulkAdding && rangePending.length === 0) {
-                                    const otherPending = importRange === '30d' ? pendingAll - pending30 : 0;
-                                    return (
-                                        <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] px-3 py-2.5 flex items-center gap-2.5">
-                                            <span className="shrink-0 w-6 h-6 rounded-full bg-emerald-500/15 flex items-center justify-center">
-                                                <Check size={14} className="text-emerald-400" />
-                                            </span>
-                                            <div className="min-w-0 flex-1">
-                                                <p className="text-[13px] font-semibold text-white leading-tight">All caught up</p>
-                                                <p className="text-[11px] text-zinc-400 leading-tight mt-0.5 truncate">
-                                                    {rangeDeals.length} deal{rangeDeals.length === 1 ? '' : 's'} in journal · {rangeLabel}
-                                                    {otherPending > 0 ? ` · ${otherPending} older not imported` : ''}
-                                                </p>
-                                            </div>
-                                            {otherPending > 0 ? (
-                                                <button
-                                                    type="button"
-                                                    onClick={() => setImportRange('all')}
-                                                    className="shrink-0 text-[12px] font-semibold text-emerald-300 hover:text-emerald-200 transition-colors"
-                                                >
-                                                    View {otherPending}
-                                                </button>
-                                            ) : (
-                                                <button
-                                                    type="button"
-                                                    onClick={() => {
-                                                        if (selectedAccountId != null) ctraderStoreSet(importedKey(selectedAccountId), '1');
-                                                        setShowImportPrompt(false);
-                                                    }}
-                                                    className="shrink-0 text-[12px] font-semibold text-emerald-300 hover:text-emerald-200 transition-colors"
-                                                >
-                                                    View details
-                                                </button>
-                                            )}
-                                            <button
-                                                type="button"
-                                                onClick={dismissPrompt}
-                                                className="shrink-0 text-zinc-500 hover:text-white transition-colors p-1 -m-1"
-                                                title="Dismiss"
-                                            >
-                                                <X size={15} />
-                                            </button>
-                                        </div>
-                                    );
-                                }
-
-                                return (
-                                    <div className="rounded-xl border border-white/10 bg-white/[0.02] p-3.5 space-y-3">
-                                        <div className="flex items-start justify-between gap-2">
-                                            <div className="min-w-0 flex-1">
-                                                <div className="flex items-center gap-1.5">
-                                                    <span className="w-2 h-2 rounded-full bg-[#FF4F00] animate-pulse shrink-0" />
-                                                    <p className="text-[13px] font-bold text-white leading-tight">
-                                                        Import {rangePending.length} deal{rangePending.length === 1 ? '' : 's'}
-                                                    </p>
-                                                </div>
-                                                <p className="text-[11px] text-zinc-400 mt-1 leading-snug truncate" title={`${accountLabel} · ${rangeLabel}${bounds ? ` · ${bounds}` : ''}`}>
-                                                    {accountLabel} · {rangeLabel}{bounds ? ` · ${bounds}` : ''}
-                                                </p>
-                                            </div>
-                                            <button
-                                                type="button"
-                                                onClick={dismissPrompt}
-                                                className="text-zinc-500 hover:text-white transition-colors p-1 -m-1"
-                                                title="Dismiss prompt and view account details"
-                                            >
-                                                <X size={15} />
-                                            </button>
-                                        </div>
-
-                                        {/* Range selector — counts only, bounds merged into subtitle above */}
-                                        <div className="flex items-center gap-1 p-0.5 rounded-lg bg-white/[0.06]">
-                                            {(([{ id: '30d', label: `Last 30 days · ${dealsInLast30d.length}` }, { id: 'all', label: `All · ${accountDeals.length}` }] as const)).map(r => (
-                                                <button
-                                                    key={r.id}
-                                                    type="button"
-                                                    onClick={() => setImportRange(r.id)}
-                                                    className={`flex-1 py-1.5 rounded-md text-[11px] font-semibold transition-all ${importRange === r.id ? 'bg-[#FF4F00] text-white shadow-sm' : 'text-zinc-400 hover:text-white'}`}
-                                                >
-                                                    {r.label}
-                                                </button>
-                                            ))}
-                                        </div>
-
-                                        {/* Action / In-flight progress */}
-                                        {isBulkAdding ? (
-                                            <div className="p-3 rounded-lg bg-white/[0.06] space-y-2.5">
-                                                <div className="flex items-center justify-between text-[11px]">
-                                                    <span className="flex items-center gap-1.5 text-white font-medium">
-                                                        <Loader2 size={13} className="animate-spin text-[#FF4F00] shrink-0" />
-                                                        Importing {bulkProgress.done} of {bulkProgress.total} deals…
-                                                    </span>
-                                                    <span className="text-[#FF4F00] font-bold tabular-nums">{pct}%</span>
-                                                </div>
-                                                <div className="w-full bg-white/10 rounded-full h-2 overflow-hidden">
-                                                    <div
-                                                        className="bg-[#FF4F00] h-full transition-all duration-200 ease-out"
-                                                        style={{ width: `${pct}%` }}
-                                                    />
-                                                </div>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => { guidedCancelRef.current = true; }}
-                                                    className="w-full py-1.5 rounded-md bg-white/[0.06] text-[11px] font-semibold text-zinc-400 hover:text-white transition-all"
-                                                >
-                                                    Pause / Cancel
-                                                </button>
-                                            </div>
-                                        ) : (
-                                            <button
-                                                type="button"
-                                                onClick={() => handleGuidedImport(importRange)}
-                                                disabled={isBulkAdding}
-                                                className="w-full py-2.5 rounded-lg bg-[#FF4F00] hover:bg-[#FF4F00]/90 disabled:opacity-60 disabled:cursor-wait text-white text-[13px] font-bold shadow-lg shadow-[#FF4F00]/25 flex items-center justify-center gap-2 transition-all active:scale-[0.99]"
-                                            >
-                                                <Download size={15} />
-                                                Import {rangePending.length} closed deal{rangePending.length === 1 ? '' : 's'}
-                                            </button>
-                                        )}
-
-                                        {/* Status message or error banner */}
-                                        {bulkResult && (
-                                            <div className={`p-2.5 rounded-lg text-[11px] leading-snug ${
-                                                bulkResult.includes('✓')
-                                                    ? 'bg-emerald-500/10 text-emerald-300'
-                                                    : bulkResult.includes('failed') || bulkResult.includes('Failed')
-                                                    ? 'bg-rose-500/10 text-rose-300'
-                                                    : 'bg-white/[0.06] text-zinc-300'
-                                            }`}>
-                                                <p>{bulkResult}</p>
-                                            </div>
-                                        )}
-
-                                        <details className="group rounded-lg bg-white/[0.06]">
-                                            <summary className="px-2.5 py-2 text-[11px] font-semibold text-zinc-400 hover:text-zinc-200 cursor-pointer list-none flex items-center justify-between transition-colors">
-                                                <span>Details · {rangeDeals.length} found, {pendingAll} to import</span>
-                                                <ChevronDown size={13} className="transition-transform group-open:rotate-180 shrink-0" />
-                                            </summary>
-                                            <div className="px-2.5 pb-2.5 pt-1 space-y-2">
-                                                <p className="text-[10px] text-zinc-500 leading-snug pt-1.5">
-                                                    Into {destPortfolioName} · Only closed deals import · Open positions track in real-time
-                                                </p>
-                                                <div className="flex items-center justify-between gap-2">
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => {
-                                                            if (selectedAccountId != null) ctraderStoreSet(dismissedKey(selectedAccountId), '1');
-                                                            setShowImportPrompt(false);
-                                                            setActiveTab('history');
-                                                        }}
-                                                        className="text-[11px] text-zinc-400 hover:text-zinc-200 transition-colors"
-                                                    >
-                                                        Pick manually in History
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        onClick={toggleAutoSync}
-                                                        className="text-[11px] text-zinc-400 hover:text-zinc-200 transition-colors"
-                                                        title="New closes sync automatically when open"
-                                                    >
-                                                        Auto-sync: <span className={autoSync ? 'text-emerald-400 font-semibold' : 'font-semibold'}>{autoSync ? 'On' : 'Off'}</span>
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        onClick={handleSwitchAccount}
-                                                        className="text-[11px] font-semibold text-[#FF4F00] hover:underline"
-                                                    >
-                                                        Switch
-                                                    </button>
-                                                </div>
-                                            </div>
-                                        </details>
-                                    </div>
-                                );
-                            })()}
 
                             {/* Loading state while fetching accounts */}
 
@@ -2950,7 +2592,18 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                                                     </button>
                                                 </div>
                                             )}
-
+                                            {/* Retry feedback from the stashed-deal retry (flash message) */}
+                                            {selectedAccount && bulkResult && (
+                                                <div className={`mx-2.5 mt-2 p-2.5 rounded-md text-[11px] leading-snug ${
+                                                    bulkResult.includes('✓')
+                                                        ? 'bg-emerald-500/10 text-emerald-300'
+                                                        : bulkResult.includes('failed') || bulkResult.includes('Failed')
+                                                        ? 'bg-rose-500/10 text-rose-300'
+                                                        : 'bg-white/[0.06] text-zinc-300'
+                                                }`}>
+                                                    <p>{bulkResult}</p>
+                                                </div>
+                                            )}
                                             {isLoadingDetails && (
                                                 <div className="flex items-center justify-center gap-2 py-6">
                                                     <Loader2 size={16} className="animate-spin text-[#FF4F00]" />
@@ -3107,16 +2760,27 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
             {/* Bottom Action Button */}
             <div className="flex justify-center pt-0.5 pb-4">
                 {authState === 'connected' ? (
-                    <button
-                        onClick={async () => {
-                            await handleDisconnect();
-                            onBack();
-                        }}
-                        className="px-2 py-1 text-[11px] font-medium text-red-400/80 hover:text-red-300 transition-all flex items-center gap-1"
-                    >
-                        <LogOut size={11} />
-                        Disconnect
-                    </button>
+                    <div className="flex items-center gap-5">
+                        {isScopeLinked && onDoneLink && (
+                            <button
+                                onClick={onDoneLink}
+                                className="px-2 py-1 text-[11px] font-semibold text-[#FF4F00] hover:text-[#FF4F00]/80 transition-all flex items-center gap-1"
+                            >
+                                <ArrowRight size={11} />
+                                Done
+                            </button>
+                        )}
+                        <button
+                            onClick={async () => {
+                                await handleDisconnect();
+                                onBack();
+                            }}
+                            className="px-2 py-1 text-[11px] font-medium text-red-400/80 hover:text-red-300 transition-all flex items-center gap-1"
+                        >
+                            <LogOut size={11} />
+                            Disconnect
+                        </button>
+                    </div>
                 ) : (
                     <button
                         onClick={onBack}

@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Check, ChevronLeft, Lock, Plus, Trash2, Zap } from 'lucide-react';
 import { haptic } from '../../lib/haptics';
-import { groupCtraderSymbol, SYMBOL_GROUP_ORDER, type CtraderSymbolGroup } from '../../lib/ctraderSymbolGroups';
+import { groupCtraderSymbol, bySymbolPopularity, SYMBOL_GROUP_ORDER, type CtraderSymbolGroup } from '../../lib/ctraderSymbolGroups';
 import type { CtraderQuoteSymbol } from '../../hooks/useCtraderSymbols';
 import { useCtraderSpots } from '../../hooks/useCtraderSpots';
 import { useCtraderOpenPositions } from '../../hooks/useCtraderOpenPositions';
@@ -334,7 +334,8 @@ export const CtraderQuotesTab: React.FC<CtraderQuotesTabProps> = ({
     const base = grouped.get(browseGroup) ?? [];
     const q = browseQuery.trim().toUpperCase();
     const list = q ? base.filter((s) => s.symbolName.toUpperCase().includes(q)) : base;
-    return list;
+    // Lead with the most popular pairs (search results too)
+    return [...list].sort((a, b) => bySymbolPopularity(a.symbolName, b.symbolName));
   }, [grouped, browseGroup, browseQuery]);
 
   // Watchlist rows in the user's order; live prices for those only.

@@ -743,25 +743,25 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
         </div>
       )}
 
-      {/* SELL / BUY */}
-      <div className="mt-4 grid grid-cols-2 divide-x divide-zinc-800">
-        <button
-          onClick={() => void placeOrder('sell')}
-          disabled={isPlacing !== null || symbolId === null || !lockVerdict.allowed}
-          className="py-3 flex flex-col items-center justify-center active:scale-[0.98] transition-all disabled:opacity-50 touch-manipulation"
-        >
-          <span className="text-[15px] font-bold tracking-wide text-[#e5484d]/55">{isPlacing === 'sell' ? '…' : 'SELL'}</span>
-          <span className="text-[11px] font-medium tracking-wide text-zinc-600">BY MARKET</span>
-        </button>
-        <button
-          onClick={() => void placeOrder('buy')}
-          disabled={isPlacing !== null || symbolId === null || !lockVerdict.allowed}
-          className="py-3 flex flex-col items-center justify-center active:scale-[0.98] transition-all disabled:opacity-50 touch-manipulation"
-        >
-          <span className="text-[15px] font-bold tracking-wide text-[#5b8def]/55">{isPlacing === 'buy' ? '…' : 'BUY'}</span>
-          <span className="text-[11px] font-medium tracking-wide text-zinc-600">BY MARKET</span>
-        </button>
-      </div>
+      {/* Market execution CTA — label/color follow the side armed on the split card */}
+      <button
+        type="button"
+        onClick={() => void placeOrder(side)}
+        disabled={isPlacing !== null || symbolId === null || !lockVerdict.allowed}
+        aria-label={`${side === 'buy' ? 'Buy' : 'Sell'} ${volume.toFixed(2)} ${activeSymbol?.symbolName ?? ''} by market`}
+        className={`mt-4 w-full py-3.5 rounded-2xl flex flex-col items-center justify-center gap-0.5 select-none active:scale-[0.98] transition-all disabled:opacity-40 touch-manipulation ${
+          side === 'buy' ? 'bg-[#128F7A]' : 'bg-[#DC2626]'
+        }`}
+      >
+        <span className="text-[20px] font-extrabold tracking-tight text-white leading-none">
+          {side === 'buy' ? 'Buy' : 'Sell'} {volume.toFixed(2)} {activeSymbol?.symbolName ?? ''}
+        </span>
+        <span className="text-[11px] font-bold tracking-[0.12em] uppercase text-white/70 tabular-nums leading-none mt-1">
+          Market · {side === 'buy'
+            ? (resolvedDigits === null ? '—' : formatPrice(ask, resolvedDigits))
+            : (resolvedDigits === null ? '—' : formatPrice(bid, resolvedDigits))}
+        </span>
+      </button>
       {anyLockActive && lockVerdict.allowed && (
         <p className="mt-2 text-center text-[10px] font-medium text-zinc-600">
           Trading locks on for this portfolio · {fillsToday ?? '…'} trade(s) opened today

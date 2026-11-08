@@ -4,7 +4,7 @@ import {
   Calendar as CalendarIcon, ChevronLeft, ChevronRight, Activity, 
   Brain, ShieldCheck, ArrowUpRight, ArrowDownRight, Edit3,
   ChevronDown, Clock, CheckCircle2, Trash2, CheckSquare, Square, 
-  Trophy, CheckCircle, LayoutPanelTop, Target, Star, Eye, Link, Unlink, RefreshCw, Mic,
+  Trophy, CheckCircle, LayoutPanelTop, Target, Star, Eye, Link, Unlink, RefreshCw, Mic, Loader2,
   Pencil, Check, XCircle
 } from 'lucide-react';
 import { Trade, UserProfile, Portfolio } from '../types';
@@ -43,6 +43,8 @@ interface JournalProps {
   onSelectPortfolioId?: (id: string) => void;
   /** Empty-state Log Trade entry: always lands on the connection gate ("Ready for the next step?"). */
   onLogTrade?: () => void;
+  /** True while the cTrader auto-import is writing trades into this portfolio. */
+  ctraderImporting?: boolean;
 }
 
 interface GroupedTrade {
@@ -747,8 +749,8 @@ const CalendarView = ({ isDarkMode, trades, userProfile, onSelectTrade }: { isDa
                                 <div key={d} className="text-[10px] font-bold uppercase opacity-40">{d}</div>
                             ))}
                         </div>
-                        <div className="grid grid-cols-7 gap-1 auto-rows-fr">
-                            {blanks.map(b => <div key={`blank-${b}`} className="min-h-[70px] sm:min-h-[80px]" />)}
+                        <div className="grid grid-cols-7 gap-1">
+                            {blanks.map(b => <div key={`blank-${b}`} className="h-[92px] sm:h-[80px]" />)}
                             {days.map(day => { 
                                 const dayTrades = getTradesForDay(day); 
                                 const hasTrades = dayTrades.length > 0; 
@@ -775,7 +777,7 @@ const CalendarView = ({ isDarkMode, trades, userProfile, onSelectTrade }: { isDa
                                         disabled={!hasTrades}
                                         aria-label={hasTrades ? `View ${dayTrades.length} ${dayTrades.length === 1 ? 'trade' : 'trades'} on ${dateStrForDay(day)}` : `No trades on ${dateStrForDay(day)}`}
                                         onClick={() => { if (!hasTrades) return; try { haptic.selection(); } catch {} setSelectedDateStr(dateStrForDay(day)); }}
-                                        className={`relative rounded-lg border p-1.5 sm:p-2 flex flex-col items-center justify-center min-h-[70px] sm:min-h-[80px] transition-all duration-200 overflow-hidden group w-full text-center ${getBgColor()} ${hasTrades ? 'cursor-pointer active:scale-[0.98]' : 'cursor-default'} ${isDarkMode ? 'hover:border-zinc-600' : 'hover:shadow-md hover:-translate-y-0.5'} ${isCurrentDay ? 'ring-1.5 ring-indigo-500 ring-offset-1 ring-offset-[#000000]' : ''} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF4F01]`}>
+                                        className={`relative rounded-lg border p-1.5 sm:p-2 flex flex-col items-center justify-center h-[92px] sm:h-[80px] transition-all duration-200 overflow-hidden group w-full text-center ${getBgColor()} ${hasTrades ? 'cursor-pointer active:scale-[0.98]' : 'cursor-default'} ${isDarkMode ? 'hover:border-zinc-600' : 'hover:shadow-md hover:-translate-y-0.5'} ${isCurrentDay ? 'ring-1.5 ring-indigo-500 ring-offset-1 ring-offset-[#000000]' : ''} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF4F01]`}>
                                         <div className="absolute top-1.5 right-2 z-10">
                                             <span className={`text-[9px] font-bold ${isCurrentDay ? 'text-indigo-400 font-black' : isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>{day}</span>
                                         </div>
@@ -1009,6 +1011,7 @@ const Journal: React.FC<JournalProps> = ({
     activePortfolioName,
     onSelectPortfolioId,
     onLogTrade,
+    ctraderImporting = false,
 }) => {
     // Empty-state "Log Trade" entry point routes through the dedicated handler
     // (mobile shells use it to land on the connection gate) with the direct
@@ -2057,6 +2060,12 @@ const Journal: React.FC<JournalProps> = ({
                     {/* Mobile closed trade rows matching screenshot */}
                     <div className="sm:hidden flex flex-col px-0 py-1 pb-nav overflow-y-auto no-scrollbar flex-1 min-h-0">
                         {filteredTrades.length === 0 ? (
+                            ctraderImporting && !searchTerm && !dateRange ? (
+                                <div className="flex flex-col items-center justify-center py-16 px-6 text-center">
+                                    <Loader2 size={26} className="animate-spin text-[#FF4F00]" />
+                                    <p className="text-[13px] font-medium text-zinc-500 mt-3">Importing…</p>
+                                </div>
+                            ) : (
                             <div className="flex flex-col items-center justify-center py-14 px-6 text-center rounded-2xl border border-dashed border-zinc-700/60 bg-zinc-900/20 my-3">
                                 <div className="w-12 h-12 rounded-2xl bg-zinc-900 border border-zinc-800 flex items-center justify-center mb-3 text-zinc-500"><Search size={20} /></div>
                                 <p className="text-[13px] font-black tracking-tight text-white">
@@ -2078,6 +2087,7 @@ const Journal: React.FC<JournalProps> = ({
                                     </button>
                                 </div>
                             </div>
+                            )
                         ) : (
                             <>
                                 {groupedTrades.slice(0, visibleGroupCount).map((group) => (
@@ -2144,6 +2154,12 @@ const Journal: React.FC<JournalProps> = ({
                             {isLoading ? (
                                 <JournalSkeleton isDarkMode={isDarkMode} />
                             ) : groupedTrades.length === 0 ? (
+                                ctraderImporting && !searchTerm && !dateRange ? (
+                                    <div className="flex flex-col items-center justify-center pt-24 text-center">
+                                        <Loader2 size={28} className="animate-spin text-[#FF4F00]" />
+                                        <p className="text-sm font-medium text-zinc-500 mt-3">Importing…</p>
+                                    </div>
+                                ) : (
                                 <EmptyState
                                     isDarkMode={isDarkMode}
                                     type="trades"
@@ -2154,6 +2170,7 @@ const Journal: React.FC<JournalProps> = ({
                                         onClick: handleLogTradeNav
                                     } : undefined}
                                 />
+                                )
                             ) : (
                                 groupedTrades.slice(0, visibleGroupCount).map(group => {
                                     if (group.type === 'pending') {

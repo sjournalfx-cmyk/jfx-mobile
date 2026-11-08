@@ -14,6 +14,8 @@ interface CustomChartProps {
   timeframe?: string;
   // TradingView-style overlays: crosshair, OHLC legend, last-price line, watermark.
   tradingView?: boolean;
+  /** Top-left symbol/timeframe + OHLC legend (default on for TradingView charts). */
+  showOhlcLegend?: boolean;
   onCoordinatesChange?: (chart: any, series: any) => void;
   onMouseUpdate?: (x: number, y: number, coords: { time: number, price: number, logical: number } | null) => void;
   onSelectBar?: (index: number) => void;
@@ -154,6 +156,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
   symbol = '',
   timeframe = '',
   tradingView = false,
+  showOhlcLegend = true,
   onCoordinatesChange,
   onMouseUpdate,
   onSelectBar,
@@ -1325,7 +1328,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
 
     // 5c. TradingView-style OHLC legend (top-left) — shows the hovered bar,
     // or the latest bar when not hovering.
-    if (tradingView) {
+    if (tradingView && showOhlcLegend) {
       const hoverBar = showCross && crossPos
         ? data[Math.round(getIndexFromX(crossPos.x))]
         : data[data.length - 1];

@@ -5,6 +5,7 @@ import { Trade, Candle } from '../types';
 import {
   fetchCtraderCandles,
   isAuthenticated as isCtraderAuthenticated,
+  refreshToken as refreshCtraderToken,
   getAccounts as getCtraderAccounts,
   getSelectedAccountId,
 } from '../services/ctraderService';
@@ -368,10 +369,17 @@ const TradeChartView: React.FC<TradeChartViewProps> = ({
       return;
     }
 
-    // Guard: need auth
+    // Guard: need auth. The sync check is stale in the native shell —
+    // memory-only access tokens are wiped when Android kills the backgrounded
+    // app process, while the session itself survives via the DB-stored grant
+    // (server resolves it from the Supabase JWT). Mirror BacktestLab: try a
+    // silent refresh first, and only give up when both come back empty.
     if (!isCtraderAuthenticated()) {
-      setStatus('no-auth');
-      return;
+      try { await refreshCtraderToken(); } catch { /* fall through */ }
+      if (!isCtraderAuthenticated()) {
+        setStatus('no-auth');
+        return;
+      }
     }
 
     const id = ++fetchIdRef.current;

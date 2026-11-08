@@ -49,6 +49,39 @@ export const requestCtraderAutoSync = (delayMs = 0): void => {
   });
 };
 
+// --- Import status pub/sub (journal "Importing…" indicator) ---
+export interface CtraderSyncStatus {
+  importing: boolean;
+  /** Portfolio the import is writing into, when known. */
+  portfolioId: string | null;
+}
+
+let syncStatus: CtraderSyncStatus = { importing: false, portfolioId: null };
+const statusListeners = new Set<(status: CtraderSyncStatus) => void>();
+
+const setSyncStatus = (next: CtraderSyncStatus): void => {
+  if (syncStatus.importing === next.importing && syncStatus.portfolioId === next.portfolioId) return;
+  syncStatus = next;
+  statusListeners.forEach(listener => {
+    try {
+      listener(next);
+    } catch {
+      /* stale listener */
+    }
+  });
+};
+
+/** Subscribes to import status; fires immediately with the current state. */
+export const subscribeCtraderSyncStatus = (
+  listener: (status: CtraderSyncStatus) => void
+): (() => void) => {
+  statusListeners.add(listener);
+  listener(syncStatus);
+  return () => {
+    statusListeners.delete(listener);
+  };
+};
+
 interface LinkedAccount {
   scope: string;
   accountId: number;
@@ -112,20 +145,29 @@ const runInitialHistoryImport = async (
       return Number.isFinite(id) && !known.has(id);
     });
     let added = 0;
-    for (let i = 0; i < deals.length; i += HISTORY_CHUNK) {
-      const chunk = deals.slice(i, i + HISTORY_CHUNK);
-      const built = await Promise.all(
-        chunk.map(deal => withAgentTag(buildDealTrade(deal, item.portfolioId, symbolNames), deal))
-      );
-      const saved = await dataService.batchAddTrades(built as Trade[]);
-      const rows = Array.isArray(saved) ? saved : [];
-      for (const row of rows) {
-        if ((row as Trade & { __duplicate?: boolean }).__duplicate) continue;
-        added += 1;
-        notifyAdded(row as Trade);
+    // Import NEWEST-first (deals are sorted oldest-first): recent closures
+    // save in the very first chunk instead of after the whole history, so
+    // the journal stops showing "Importing…" within seconds and older
+    // history fills in behind it.
+    try {
+      if (deals.length > 0) setSyncStatus({ importing: true, portfolioId: item.portfolioId });
+      for (let end = deals.length; end > 0; end -= HISTORY_CHUNK) {
+        const chunk = deals.slice(Math.max(0, end - HISTORY_CHUNK), end);
+        const built = await Promise.all(
+          chunk.map(deal => withAgentTag(buildDealTrade(deal, item.portfolioId, symbolNames), deal))
+        );
+        const saved = await dataService.batchAddTrades(built as Trade[]);
+        const rows = Array.isArray(saved) ? saved : [];
+        for (const row of rows) {
+          if ((row as Trade & { __duplicate?: boolean }).__duplicate) continue;
+          added += 1;
+          notifyAdded(row as Trade);
+        }
+        persistSavedDealIds(item.accountId, item.portfolioId, chunk.map(deal => Number(deal.dealId)));
+        chunk.forEach(deal => known.add(Number(deal.dealId)));
       }
-      persistSavedDealIds(item.accountId, item.portfolioId, chunk.map(deal => Number(deal.dealId)));
-      chunk.forEach(deal => known.add(Number(deal.dealId)));
+    } finally {
+      setSyncStatus({ importing: false, portfolioId: null });
     }
     if (deals.length > 0) {
       notifySynced(added, item.portfolioName);
@@ -263,14 +305,6 @@ export const useCtraderAutoSync = ({
             symbols.map((symbol: any) => [Number(symbol.symbolId), String(symbol.symbolName || '')])
           );
           const digitsById = svc.buildDigitsMap(symbols);
-          const deals = await svc.getClosedDeals(
-            item.accountId,
-            Date.now() - LOOKBACK_MS,
-            undefined,
-            item.isDemo,
-            digitsById
-          );
-          if (cancelled) return;
 
           if (!seededRef.current.has(item.scope)) {
             seededRef.current.add(item.scope);
@@ -278,6 +312,8 @@ export const useCtraderAutoSync = ({
             readSavedDealIds(item.accountId, item.portfolioId).forEach(id => known.add(id));
             if (isAutoSyncEnabled() && !readImportedFlag(item.accountId, item.portfolioId)) {
               // Freshly linked: import ALL closed deals once (full history).
+              // No 24h pre-fetch — the full-range walk already covers it;
+              // fetching both back-to-back just doubles the wait.
               await runInitialHistoryImport(
                 item,
                 symbols,
@@ -286,11 +322,28 @@ export const useCtraderAutoSync = ({
                 trade => tradeAddedRef.current?.(trade),
                 (count, name) => syncedRef.current?.(count, name)
               );
-            } else {
-              deals.forEach(deal => known.add(Number(deal.dealId)));
+              continue;
             }
+            const seedDeals = await svc.getClosedDeals(
+              item.accountId,
+              Date.now() - LOOKBACK_MS,
+              undefined,
+              item.isDemo,
+              digitsById
+            );
+            if (cancelled) return;
+            seedDeals.forEach(deal => known.add(Number(deal.dealId)));
             continue;
           }
+
+          const deals = await svc.getClosedDeals(
+            item.accountId,
+            Date.now() - LOOKBACK_MS,
+            undefined,
+            item.isDemo,
+            digitsById
+          );
+          if (cancelled) return;
 
           const fresh = deals.filter(deal => {
             const id = Number(deal.dealId);

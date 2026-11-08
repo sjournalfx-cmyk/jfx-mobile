@@ -34,3 +34,38 @@ export const groupCtraderSymbol = (symbolName: string): CtraderSymbolGroup => {
   if (containsToken(name, INDEX_TOKENS)) return 'Indices';
   return 'Forex';
 };
+
+/**
+ * Most-traded instruments first (TradingView default ordering). Broker feeds
+ * name variants with suffixes/prefixes (EURUSD.i, mEURUSD), so symbols are
+ * ranked on a sanitized name and everything unranked sorts alphabetically
+ * after the popular block.
+ */
+const POPULAR_SYMBOL_PREFIXES = [
+  // Majors
+  'EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'USDCAD', 'USDCHF', 'NZDUSD',
+  // Metals
+  'XAUUSD', 'GOLD', 'XAGUSD', 'SILVER',
+  // Crypto
+  'BTCUSD', 'ETHUSD',
+  // Indices
+  'NAS100', 'USTEC', 'US100', 'US30', 'SPX500', 'US500', 'GER40', 'DE40', 'UK100',
+  // Crosses
+  'EURGBP', 'EURJPY', 'GBPJPY', 'AUDJPY', 'EURAUD', 'GBPAUD', 'GBPCHF', 'EURCHF', 'CADJPY',
+];
+
+/** 0-based popularity rank; symbols not on the list get one past the end. */
+export const symbolPopularityRank = (symbolName: string): number => {
+  const name = (symbolName || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  for (let i = 0; i < POPULAR_SYMBOL_PREFIXES.length; i++) {
+    if (name.startsWith(POPULAR_SYMBOL_PREFIXES[i]) || name.includes(POPULAR_SYMBOL_PREFIXES[i])) return i;
+  }
+  return POPULAR_SYMBOL_PREFIXES.length;
+};
+
+/** Comparator: popular block first (in fixed popularity order), then alphabetical. */
+export const bySymbolPopularity = (a: string, b: string): number => {
+  const d = symbolPopularityRank(a) - symbolPopularityRank(b);
+  if (d !== 0) return d;
+  return (a || '').localeCompare(b || '');
+};
