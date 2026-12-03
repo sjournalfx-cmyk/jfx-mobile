@@ -46,7 +46,7 @@ jobs:
         run: npx vite build
 
       - name: Copy to Android
-        run: npx cap copy android
+        run: npx cap sync android
 
       - name: Make gradlew executable
         run: chmod +x android/gradlew
