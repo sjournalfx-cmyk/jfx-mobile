@@ -12,7 +12,7 @@ export const isAndroid = Capacitor.getPlatform() === 'android';
  * must go to the production deployment.
  */
 export const apiBaseUrl: string = isNative
-  ? ((import.meta as any)?.env?.VITE_API_BASE_URL || 'https://www.jfxjournal.site')
+  ? ((import.meta as any)?.env?.VITE_API_BASE_URL || 'https://jfx8.vercel.app')
   : '';
 
 /** Prefix a same-origin API path with the hosted base when running natively. */

@@ -47,7 +47,7 @@ const formatDate = (value: string | null) => (value ? new Date(value).toLocaleDa
 // hand agents correct URLs instead of baked-in production hosts.
 const SUPABASE_REST_BASE = ((import.meta as any)?.env?.VITE_SUPABASE_URL || 'https://lwlikhjgwazyrahucatl.supabase.co').replace(/\/$/, '');
 const JFX_API_BASE = `${SUPABASE_REST_BASE}/functions/v1/jfx-api`;
-const WEB_ORIGIN = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'https://www.jfxjournal.site';
+const WEB_ORIGIN = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'https://jfx8.vercel.app';
 const JFX_CTRADER_TRADE_URL = `${apiBaseUrl || WEB_ORIGIN}/api/ctrader/trade`;
 const JFX_CTRADER_CANDLES_URL = `${apiBaseUrl || WEB_ORIGIN}/api/ctrader/candles`;
 const DEFAULT_SCOPES: Scope[] = ['trades:read', 'trades:write'];

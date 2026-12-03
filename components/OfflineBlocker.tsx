@@ -19,7 +19,7 @@ export async function testInternetConnectivity(): Promise<boolean> {
       // In native Capacitor environment, direct native HTTP bypasses WebView restrictions
       const { CapacitorHttp } = await import('@capacitor/core');
       const res = await CapacitorHttp.request({
-        url: 'https://www.jfxjournal.site/favicon.ico?_t=' + Date.now(),
+        url: 'https://jfx8.vercel.app/?_t=' + Date.now(),
         method: 'GET',
         connectTimeout: 4000,
         readTimeout: 4000,
@@ -27,7 +27,7 @@ export async function testInternetConnectivity(): Promise<boolean> {
       return res.status >= 200 && res.status < 400;
     } else {
       // In web browser, perform a lightweight cache-busted fetch
-      const res = await fetch('https://www.jfxjournal.site/favicon.ico?_t=' + Date.now(), {
+      const res = await fetch('https://jfx8.vercel.app/?_t=' + Date.now(), {
         method: 'HEAD',
         mode: 'no-cors',
         cache: 'no-store',

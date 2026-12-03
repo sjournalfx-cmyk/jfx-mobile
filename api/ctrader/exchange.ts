@@ -21,6 +21,7 @@ const DEFAULT_ALLOWED_REDIRECT_HOSTS = new Set([
   '127.0.0.1',
   'jfxjournal.site',
   'www.jfxjournal.site',
+  'jfx8.vercel.app',
 ]);
 
 function getAllowedRedirectHosts(): Set<string> {

@@ -5,7 +5,7 @@ export const generateMQL5Code = (syncKey: string, backendUrl: string, anonKey: s
 //|                                       https://www.jfxjournal.site |
 //+------------------------------------------------------------------+
 #property copyright "JFX"
-#property link      "https://www.jfxjournal.site"
+#property link      "https://jfx8.vercel.app"
 #property version   "2.20"
 #property strict
 
