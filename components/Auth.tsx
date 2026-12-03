@@ -553,9 +553,9 @@ const Auth: React.FC<AuthProps> = ({ isDarkMode, onLogin, onRegister }) => {
 
           <p className="mt-6 text-center text-[11px] leading-relaxed text-zinc-500 px-2">
             By continuing you agree to our{' '}
-            <a href="https://jfxjournal.site/terms" className="font-bold text-zinc-400 hover:text-zinc-200 underline underline-offset-2">Terms of Service</a>
+            <a href="https://jfx8.vercel.app/terms" className="font-bold text-zinc-400 hover:text-zinc-200 underline underline-offset-2">Terms of Service</a>
             {' '}and{' '}
-            <a href="https://jfxjournal.site/privacy" className="font-bold text-zinc-400 hover:text-zinc-200 underline underline-offset-2">Privacy Policy</a>.
+            <a href="https://jfx8.vercel.app/privacy" className="font-bold text-zinc-400 hover:text-zinc-200 underline underline-offset-2">Privacy Policy</a>.
           </p>
 
           <p className="mt-10 text-center text-xs font-bold text-zinc-500">

@@ -5,7 +5,7 @@ export const generateHeadlessMQL5Code = (syncKey: string, backendUrl: string, an
 //|                                  HEADLESS + SOCKET BRIDGE         |
 //+------------------------------------------------------------------+
 #property copyright "JFX"
-#property link      "https://www.jfxjournal.site"
+#property link      "https://jfx8.vercel.app"
 #property version   "1.10"
 #property strict
 
