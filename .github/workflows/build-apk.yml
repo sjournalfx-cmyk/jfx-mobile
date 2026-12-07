@@ -44,6 +44,13 @@ jobs:
 
       - name: Build web (Vite)
         run: npx vite build
+        env:
+          # Public values (Supabase anon key / OAuth client id are public by design)
+          VITE_SUPABASE_URL: https://lwlikhjgwazyrahucatl.supabase.co
+          VITE_SUPABASE_ANON_KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imx3bGlraGpnd2F6eXJhaHVjYXRsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Njc0MTM5OTgsImV4cCI6MjA4Mjk4OTk5OH0.E-Gb2DIkSOrNNK4gfQRkAcDRRaMOcMM0fh0XFRRUx3Q
+          VITE_CTRADER_CLIENT_ID: 18969_5wtIWO4mGDl44ePKQdFXhXuMwjJxbLp5oGOqnZuMs7HqbG0QoZ
+          VITE_CTRADER_CLIENT_SECRET: ${{ secrets.VITE_CTRADER_CLIENT_SECRET }}
+          VITE_MOBILE_ENABLED: 'true'
 
       - name: Copy to Android
         run: npx cap sync android
