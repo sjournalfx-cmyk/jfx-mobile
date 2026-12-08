@@ -1,6 +1,6 @@
 import React from 'react';
 export const DesktopOnlyStub: React.FC<{ title?: string; description?: string; viewId?: string }> = ({ title = 'Available on Desktop', description, viewId }) => {
-  const msg = description || (viewId === 'charts' || viewId === 'market-grid' ? 'Market Grid — live charts & watchlist — is desktop-only. Log and review trades here on mobile; open jfxjournal.site on your PC for charts. Data stays synced.' : 'This section is desktop-only. Open jfxjournal.site on a PC. Your trades & journal stay synced.');
+  const msg = description || (viewId === 'charts' || viewId === 'market-grid' ? 'Market Grid — live charts & watchlist — is desktop-only. Log and review trades here on mobile; open jfx8.vercel.app on your PC for charts. Data stays synced.' : 'This section is desktop-only. Open jfx8.vercel.app on a PC. Your trades & journal stay synced.');
   return (
     <div className="flex min-h-[60vh] w-full items-center justify-center bg-[#000000] p-4 pb-nav">
       <div className="w-full max-w-[360px] rounded-[24px] border border-zinc-800/80 bg-[#0a0a0a] p-6 text-center shadow-[0_8px_32px_rgba(0,0,0,0.5)]">
