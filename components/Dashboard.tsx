@@ -28,16 +28,11 @@ import { EquityCurveWidget } from './analytics/EquityCurveWidget';
 import { PerformanceBySession } from './analytics/PerformanceBySession';
 import { Tooltip } from './ui/Tooltip';
 import { getSASTDateTime } from '../lib/timeUtils';
-import { sortTradesChronologically } from '../lib/analyticsUtils';
+import { currentStreak, dashboardSummary, equityCurve } from '../lib/statsEngine';
 import { APP_CONSTANTS, normalizePlan } from '../lib/constants';
 import { haptic } from '../lib/haptics';
 import { fetchEconomicCalendar, getCalendarWindow } from '../lib/economicCalendarClient';
 import { DESKTOP_BRIDGE_ENABLED } from '../config/features';
-
-const safePnL = (value: unknown): number => {
-    const n = typeof value === 'number' ? value : Number(value);
-    return Number.isFinite(n) ? n : 0;
-};
 
 type EconomicCalendarItem = {
     date: string;
@@ -639,41 +634,14 @@ const Dashboard: React.FC<DashboardProps> = ({ isDarkMode, trades, dailyBias, on
         useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
     );
 
-    const equityData = useMemo(() => {
-        let cumulative = 0;
-        const data = [0];
-        sortTradesChronologically(trades)
-            .forEach(t => {
-                cumulative += Number.isFinite(Number(t.pnl)) ? Number(t.pnl) : 0;
-                data.push(cumulative);
-            });
-        return data;
-    }, [trades]);
+    const equityData = useMemo(() => equityCurve(trades), [trades]);
 
     const totalFloatingPnL = useMemo(() => {
         return (eaSession?.data?.openPositions || []).reduce((sum: number, pos: any) => sum + Number(pos.profit || 0), 0);
     }, [eaSession]);
 
     // Streak tracking visual (research: progressive disclosure + motivation)
-    const streakInfo = useMemo(() => {
-        if (trades.length === 0) return null;
-        const sorted = sortTradesChronologically([...trades]);
-        let currentStreak = 0;
-        let currentType: 'Win' | 'Loss' | null = null;
-        // walk backwards from most recent
-        for (let i = sorted.length - 1; i >= 0; i--) {
-            const r = sorted[i].result;
-            if (r !== 'Win' && r !== 'Loss') break;
-            if (currentType === null) {
-                currentType = r as 'Win' | 'Loss';
-                currentStreak = 1;
-            } else if (r === currentType) {
-                currentStreak++;
-            } else break;
-        }
-        if (!currentType) return null;
-        return { count: currentStreak, type: currentType };
-    }, [trades]);
+    const streakInfo = useMemo(() => currentStreak(trades), [trades]);
 
     const InfoPanel = ({ info, onClose }: { info: { title: string, content: string }, onClose: () => void }) => (
         <div className="fixed inset-0 z-[300] flex items-center justify-center p-4 sm:p-12 animate-in fade-in duration-300">
@@ -735,13 +703,8 @@ const Dashboard: React.FC<DashboardProps> = ({ isDarkMode, trades, dailyBias, on
 
     // Calculate Stats (memoized: runs once per trade-list change, not per render)
     const { totalPnL, profitFactor } = useMemo(() => {
-        const pnl = trades.reduce((acc, t) => acc + (Number.isFinite(Number(t.pnl)) ? Number(t.pnl) : 0), 0);
-        const w = trades.filter(t => t.result === 'Win');
-        const l = trades.filter(t => t.result === 'Loss');
-        const grossProfit = w.reduce((acc, t) => acc + safePnL(t.pnl), 0);
-        const grossLoss = Math.abs(l.reduce((acc, t) => acc + safePnL(t.pnl), 0));
-        const pf = grossLoss > 0 ? (grossProfit / grossLoss).toFixed(2) : (grossProfit > 0 ? "9.9" : "0.00");
-        return { totalPnL: pnl, profitFactor: pf };
+        const summary = dashboardSummary(trades);
+        return { totalPnL: summary.totalPnL, profitFactor: summary.profitFactor };
     }, [trades]);
     const isPro = currentPlan === APP_CONSTANTS.PLANS.HOBBY;
 

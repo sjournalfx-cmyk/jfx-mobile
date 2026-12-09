@@ -19,7 +19,8 @@ import {
 } from 'recharts';
 import { Trade } from '../../types';
 import { clsx } from 'clsx';
-import { getTimezoneLabel, getSastHourFromTrade, getSastWeekdayFromDate } from '../../lib/timeUtils';
+import { getTimezoneLabel, getSastWeekdayFromDate } from '../../lib/timeUtils';
+import { hourlyBreakdown, hourlyRanking, sessionBreakdown } from '../../lib/statsEngine';
 import { Tooltip as InfoTooltip } from '../ui/Tooltip';
 
 const safePnL = (value: unknown): number => {
@@ -42,31 +43,6 @@ const getSessionIcon = (session: string) => {
     case 'New York': return <Sunset size={18} className="text-orange-500" />;
     default: return <Clock size={18} className="text-gray-500" />;
   }
-};
-
-const getTradeSession = (trade: Trade) => {
-  const session = (trade.session && trade.session !== 'Session' ? trade.session : '') || '';
-  if (session) return session;
-
-  const hour = getSastHourFromTrade(trade);
-  if (hour === null) return 'Unknown';
-  if (hour >= 0 && hour < 9) return 'Asian';
-  if (hour >= 9 && hour < 15) return 'London';
-  if (hour >= 15 && hour < 18) return 'Overlap';
-  if (hour >= 18) return 'New York';
-  return 'Unknown';
-};
-
-const getTradeHour = (trade: Trade) => getSastHourFromTrade(trade);
-
-const calculateHoldMinutes = (trade: Trade) => {
-  if (!trade.openTime || !trade.closeTime) return null;
-
-  const start = new Date(trade.openTime).getTime();
-  const end = new Date(trade.closeTime).getTime();
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
-
-  return (end - start) / (1000 * 60);
 };
 
 const formatDuration = (minutes: number) => {
@@ -97,34 +73,7 @@ const formatSignedPnL = (value: number, currencySymbol: string) => {
 };
 
 export const MarketSessionWidget: React.FC<WidgetProps> = ({ trades, isDarkMode, currencySymbol, onInfoClick }) => {
-  const data = useMemo(() => {
-    const stats: Record<string, { pnl: number, wins: number, count: number }> = {
-      'Asian': { pnl: 0, wins: 0, count: 0 },
-      'London': { pnl: 0, wins: 0, count: 0 },
-      'Overlap': { pnl: 0, wins: 0, count: 0 },
-      'New York': { pnl: 0, wins: 0, count: 0 },
-    };
-    
-    trades.forEach(trade => {
-      const session = getTradeSession(trade);
-      let key = 'New York';
-      if (/Asia|Tokyo|Sydney/i.test(session)) key = 'Asian';
-      else if (/London/i.test(session)) key = 'London';
-      else if (/Overlap/i.test(session)) key = 'Overlap';
-      else if (/York/i.test(session)) key = 'New York';
-      
-      stats[key].pnl += safePnL(trade.pnl);
-      stats[key].count += 1;
-      if (trade.result === 'Win') stats[key].wins += 1;
-    });
-
-    return Object.entries(stats).map(([name, d]) => ({
-      name,
-      pnl: d.pnl,
-      winRate: d.count > 0 ? (d.wins / d.count) * 100 : 0,
-      count: d.count
-    }));
-  }, [trades]);
+  const data = useMemo(() => sessionBreakdown(trades), [trades]);
 
   return (
     <div className={clsx(
@@ -196,69 +145,9 @@ export const MarketSessionWidget: React.FC<WidgetProps> = ({ trades, isDarkMode,
 };
 
 export const HourlyPerformanceWidget: React.FC<WidgetProps> = ({ trades, isDarkMode, currencySymbol, onInfoClick }) => {
-  const data = useMemo(() => {
-    const stats: Record<number, { count: number, wins: number, pnl: number, holdMinutes: number, holdCount: number }> = {};
-    Array.from({ length: 24 }).forEach((_, i) => {
-      stats[i] = { pnl: 0, count: 0, wins: 0, holdMinutes: 0, holdCount: 0 };
-    });
-    
-    trades.forEach(t => {
-      const hour = getTradeHour(t);
-      if (hour !== null) {
-        const holdMinutes = calculateHoldMinutes(t);
-        stats[hour].pnl += safePnL(t.pnl);
-        stats[hour].count += 1;
-        if (t.result === 'Win') stats[hour].wins += 1;
-        if (holdMinutes !== null) {
-          stats[hour].holdMinutes += holdMinutes;
-          stats[hour].holdCount += 1;
-        }
-      }
-    });
+  const data = useMemo(() => hourlyBreakdown(trades), [trades]);
 
-    return Object.entries(stats).map(([hour, d]) => ({
-      hour: parseInt(hour),
-      label: `${hour}:00`,
-      pnl: d.pnl,
-      count: d.count,
-      avgHoldMinutes: d.holdCount > 0 ? d.holdMinutes / d.holdCount : 0,
-    })).filter(d => d.count > 0);
-  }, [trades]);
-
-  const rankingData = useMemo(() => {
-    const stats: Record<number, { count: number, wins: number, pnl: number, holdMinutes: number, holdCount: number }> = {};
-    Array.from({ length: 24 }).forEach((_, i) => {
-      stats[i] = { count: 0, wins: 0, pnl: 0, holdMinutes: 0, holdCount: 0 };
-    });
-
-    trades.forEach(t => {
-      const hour = getTradeHour(t);
-      if (hour === null) return;
-
-      const holdMinutes = calculateHoldMinutes(t);
-      const bucket = stats[hour];
-      bucket.pnl += safePnL(t.pnl);
-      bucket.count += 1;
-      if (t.result === 'Win') bucket.wins += 1;
-      if (holdMinutes !== null) {
-        bucket.holdMinutes += holdMinutes;
-        bucket.holdCount += 1;
-      }
-    });
-
-    return Object.entries(stats)
-      .map(([hour, d]) => ({
-        hour: parseInt(hour),
-        label: `${hour}:00`,
-        count: d.count,
-        wins: d.wins,
-        winRate: d.count > 0 ? (d.wins / d.count) * 100 : 0,
-        avgHoldMinutes: d.holdCount > 0 ? d.holdMinutes / d.holdCount : 0,
-        avgPnL: d.count > 0 ? d.pnl / d.count : 0,
-      }))
-      .filter(d => d.count >= 3)
-      .sort((a, b) => b.winRate - a.winRate || b.avgPnL - a.avgPnL || b.count - a.count);
-  }, [trades]);
+  const rankingData = useMemo(() => hourlyRanking(trades), [trades]);
 
   const bestHour = rankingData[0] || null;
   const worstHour = rankingData.length > 0 ? [...rankingData].sort((a, b) => a.winRate - b.winRate || a.avgPnL - b.avgPnL || a.count - b.count)[0] : null;

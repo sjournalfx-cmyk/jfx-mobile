@@ -3,7 +3,8 @@
  *
  * Signatures mirror the TS originals (`lib/statsUtils.ts`,
  * `lib/trade-calculations.ts`, and the Dashboard/widget inline memos).
- * Nothing in the app imports this file yet — wiring is a later decision.
+ * The app reaches this wrapper only through `lib/statsEngine.ts`, which
+ * adds the TypeScript fallback.
  *
  * Usage:
  *   import { initJfxStats, calculateStats } from './jfxStats';
@@ -11,13 +12,19 @@
  *   const stats = calculateStats(trades);
  *
  * Build the WASM with:  wasm-pack build --target web rust/crates/jfx_stats
- * (output lands in rust/crates/jfx_stats/pkg, gitignored).
+ * (output lands in rust/crates/jfx_stats/pkg and is committed, so the
+ * Node-only APK build needs no Rust toolchain).
  */
 
 // The wasm-pack "web" target output. Typed structurally below so this
 // wrapper compiles without the generated .d.ts being present in tree.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 import * as wasmPkg from '../crates/jfx_stats/pkg/jfx_stats.js';
+// Vite `?url` import: emits the .wasm as a bundled asset and yields its
+// URL. Passed to the wasm-pack init below so the asset is fetched from
+// the app bundle itself — works in dev, in the production build, and
+// offline in the Capacitor Android WebView (no network, no plugin).
+import wasmUrl from '../crates/jfx_stats/pkg/jfx_stats_bg.wasm?url';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const wasm = wasmPkg as any;
@@ -175,7 +182,7 @@ export async function initJfxStats(
   input?: BufferSource | URL | RequestInfo,
 ): Promise<void> {
   if (ready) return;
-  await wasm.default(input);
+  await wasm.default(input ?? wasmUrl);
   ready = true;
 }
 

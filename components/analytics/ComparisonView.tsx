@@ -1,7 +1,7 @@
 import React, { useMemo, useState, useEffect } from 'react';
 import { Trade } from '../../types';
 import { getSASTDateTime } from '../../lib/timeUtils';
-import { calculateStats } from '../../lib/statsUtils';
+import { calculateStats } from '../../lib/statsEngine';
 import { Select } from '../Select';
 import { Card } from '../ui/Card';
 import {

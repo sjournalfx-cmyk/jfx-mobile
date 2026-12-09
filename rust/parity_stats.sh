@@ -18,6 +18,9 @@ if command -v wasm-pack >/dev/null 2>&1; then
 else
   echo "[parity-stats] wasm-pack not found; using existing $PKG" >&2
 fi
+# The pkg folder is committed on purpose (Node-only APK builds): drop the
+# `*` .gitignore wasm-pack regenerates so the build output stays visible.
+rm -f "$PKG/.gitignore"
 test -f "$PKG/jfx_stats_bg.wasm"
 
 echo "[parity-stats] bundling original TS functions with esbuild"

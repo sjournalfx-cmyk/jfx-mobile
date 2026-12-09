@@ -35,6 +35,7 @@ import { ApiKeysPanel } from './ApiKeysPanel';
 import { APP_BUILD_ID } from '../lib/buildInfo';
 import ConfirmationModal from './ConfirmationModal';
 import { DESKTOP_BRIDGE_ENABLED } from '../config/features';
+import { getStatsEngine } from '../lib/statsEngine';
 
 const freeAvatars = [
   'https://api.dicebear.com/7.x/bottts/svg?seed=1&backgroundColor=f1f5f9',
@@ -1136,6 +1137,9 @@ const Settings: React.FC<SettingsProps> = ({
                     )}
                     <p className="text-[10px] font-black uppercase tracking-[0.18em] opacity-40">
                       App {APP_BUILD_ID}
+                    </p>
+                    <p className="text-[10px] font-black uppercase tracking-[0.18em] opacity-40">
+                      Stats engine: {getStatsEngine() === 'rust' ? 'Rust' : 'TS'}
                     </p>
                   </div>
                   <div className="space-y-1.5">

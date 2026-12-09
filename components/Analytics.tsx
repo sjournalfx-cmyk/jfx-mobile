@@ -32,7 +32,7 @@ import { resolveBridgeBackedInitialBalance } from '../lib/bridgeBalance';
 import { calculateDisciplineScore } from '../lib/disciplineScore';
 import { type PsychologyInsightsEntry } from '../lib/psychologyInsights';
 
-import { calculateStats } from '../lib/statsUtils';
+import { calculateStats } from '../lib/statsEngine';
 import { getCompletedTrades, sortTradesChronologically } from '../lib/analyticsUtils';
 
 type PsychologyBriefTone = 'insight' | 'warning' | 'action';

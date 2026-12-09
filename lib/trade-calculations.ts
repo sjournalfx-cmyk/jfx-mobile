@@ -34,6 +34,27 @@ const getForexPipInfo = (pair?: string): { pipSize: number; pipValuePerLot: numb
 };
 
 /**
+ * Pip size by asset type: Forex JPY pairs 0.01, other Forex 0.0001;
+ * Commodities XAU/GOLD 0.1, other commodities 0.01; everything else 1.
+ * Mirrors `rust/crates/jfx_stats/src/pnl.rs::get_pip_size` (the Rust port
+ * was made from this function; the parity harness imports it from here).
+ * Note this is NOT the display-oriented `getPipSize(pair)` in
+ * `lib/tradeDirectionRepair.ts`, which has different semantics for
+ * indices/gold/crypto and is used by Journal/EASetup.
+ */
+export const getPipSize = (assetType?: string, pair?: string): number => {
+  const sym = (pair || '').toUpperCase().replace('/', '').replace('_', '');
+  const at = assetType || '';
+  const isForex = at === 'Forex' || (at === '' && sym.length === 6 && /^[A-Z]{6}$/.test(sym));
+  if (isForex) return getForexPipInfo(sym).pipSize;
+  if (at === 'Commodities') {
+    if (sym.includes('XAU') || sym.includes('GOLD')) return 0.1;
+    return 0.01;
+  }
+  return 1;
+};
+
+/**
  * Returns the standard contract multiplier for non-Forex assets.
  * This is the number of units (oz, barrels, contracts) per 1 lot.
  * Traders can override this per-trade via trade.contractSize for non-standard brokers.

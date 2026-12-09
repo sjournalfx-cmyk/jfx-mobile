@@ -1,6 +1,6 @@
 import React, { useMemo } from 'react';
 import { Trade, UserProfile, EASession, Portfolio } from '../../../types';
-import { calculateStats } from '../../../lib/statsUtils';
+import { calculateStats } from '../../../lib/statsEngine';
 import { getCompletedTrades } from '../../../lib/analyticsUtils';
 import { resolveBridgeBackedBalance } from '../../../lib/bridgeBalance';
 import SessionClock from '../../SessionClock';

@@ -1,6 +1,7 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
+import { initStatsEngine } from './lib/statsEngine';
 
 // Renders any boot/render crash on-screen instead of a blank screen, so
 // device users can report the underlying error (no WebView console needed).
@@ -42,10 +43,28 @@ if (!rootElement) {
 }
 
 const root = ReactDOM.createRoot(rootElement);
-root.render(
-  <React.StrictMode>
-    <ErrorBoundary>
-      <App />
-    </ErrorBoundary>
-  </React.StrictMode>
-);
+
+// Initialise the Rust stats WASM once before first render so Analytics
+// and the Dashboard compute through it from the first paint. The init
+// never rejects (statsEngine falls back to TypeScript on any failure),
+// so the app always boots either way.
+void (async () => {
+  try {
+    // Boot must never hang on the WASM load: render after init settles
+    // or after a short timeout (init keeps running in the background
+    // and later stats calls pick the engine up; TS covers the gap).
+    await Promise.race([
+      initStatsEngine(),
+      new Promise<void>(resolve => setTimeout(resolve, 4000)),
+    ]);
+  } catch {
+    // initStatsEngine already falls back internally; render regardless.
+  }
+  root.render(
+    <React.StrictMode>
+      <ErrorBoundary>
+        <App />
+      </ErrorBoundary>
+    </React.StrictMode>
+  );
+})();

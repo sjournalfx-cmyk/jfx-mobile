@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { HelpCircle } from 'lucide-react';
 import { Trade, UserProfile } from '../../types';
 import { Tooltip } from '../ui/Tooltip';
-import { sortTradesChronologically } from '../../lib/analyticsUtils';
+import { drawdownSeriesPct } from '../../lib/statsEngine';
 
 interface DrawdownOverTimeWidgetProps {
     trades: Trade[];
@@ -18,17 +18,7 @@ export const DrawdownOverTimeWidget: React.FC<DrawdownOverTimeWidgetProps> = ({ 
 
     const drawdownData = useMemo(() => {
         if (!trades.length) return [];
-        
-        const sortedTrades = sortTradesChronologically(trades);
-        let currentBalance = startingBalance || userProfile?.initialBalance || 0;
-        let peak = currentBalance;
-        
-        return sortedTrades.map(t => {
-            currentBalance += Number.isFinite(Number(t.pnl)) ? Number(t.pnl) : 0;
-            if (currentBalance > peak) peak = currentBalance;
-            const drawdown = peak > 0 ? ((peak - currentBalance) / peak) * 100 : 0;
-            return { balance: currentBalance, drawdown };
-        });
+        return drawdownSeriesPct(trades, startingBalance || userProfile?.initialBalance || 0);
     }, [trades, userProfile?.initialBalance, startingBalance]);
 
     const maxDrawdown = drawdownData.length > 0 ? Math.max(...drawdownData.map(d => d.drawdown)) : 0;

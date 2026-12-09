@@ -1,0 +1,17 @@
+{
+  "name": "jfx_stats",
+  "type": "module",
+  "description": "Pure trade-statistics core for JournalFX (WASM analytics), ported from lib/statsUtils.ts and lib/trade-calculations.ts. No I/O, no env config.",
+  "version": "0.1.0",
+  "license": "MIT",
+  "files": [
+    "jfx_stats_bg.wasm",
+    "jfx_stats.js",
+    "jfx_stats.d.ts"
+  ],
+  "main": "jfx_stats.js",
+  "types": "jfx_stats.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}
