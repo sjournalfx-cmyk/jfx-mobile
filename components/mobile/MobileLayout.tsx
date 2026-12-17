@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef, Suspense } from 'react';
-import { Trade, UserProfile, DailyBias, EASession, Note, Goal, Portfolio, CashTransaction, MAX_PORTFOLIOS } from '../../types';
+import { Trade, UserProfile, DailyBias, EASession, Note, Goal, Portfolio, CashTransaction } from '../../types';
 import { useToast } from '../ui/Toast';
 import { type PsychologyInsightsEntry } from '../../lib/psychologyInsights';
 import { MobileTopHeader, HomeSubTab } from './MobileTopHeader';
@@ -27,7 +27,8 @@ import { TradingLocks } from '../discipline/TradingLocks';
 import { BrandedLoader } from '../ui/BrandedLoader';
 import { useLockChangeNotifications } from '../../hooks/useLockChangeNotifications';
 import { safeLazy } from '../../lib/safeLazy';
-import { viewAfterPortfolioCreate, findReusableCtraderPortfolio, nextCtraderPortfolioName } from '../../lib/portfolioCreation';
+import { viewAfterPortfolioCreate } from '../../lib/portfolioCreation';
+import { useGateConnect } from '../../hooks/useGateConnect';
 
 const BacktestLab = safeLazy(() => import('../BacktestLab'));
 
@@ -275,42 +276,14 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   // Gate ("Ready for the next step?") → Connect cTrader / broker / prop firm:
   // adopt an unlinked cTrader portfolio or create one, make it active, and
   // open its connector directly — never the chooser, never the manual form.
-  const connectingCtraderRef = useRef(false);
-  const handleGateConnectCtrader = async () => {
-    if (connectingCtraderRef.current) return;
-    if (isDemoMode) {
-      addToast({ type: 'info', title: 'Demo mode', message: 'Switch back to your real journal before connecting accounts.', duration: 5000 });
-      return;
-    }
-    const existing = findReusableCtraderPortfolio(portfolios || []);
-    if (existing) {
-      onSelectPortfolioId?.(existing.id);
-      onViewChange('ea-setup');
-      return;
-    }
-    if (!onAddPortfolio) {
-      addToast({ type: 'error', title: 'Portfolios unavailable', message: 'Try again in a moment — the portfolio service is still loading.', duration: 5000 });
-      return;
-    }
-    if (!canAddPortfolio) {
-      addToast({
-        type: 'warning',
-        title: 'Portfolio slots full',
-        message: `All ${MAX_PORTFOLIOS} portfolio slots are used. Remove one in Portfolios, then connect again.`,
-        duration: 7000,
-      });
-      return;
-    }
-    connectingCtraderRef.current = true;
-    try {
-      await onAddPortfolio({ name: nextCtraderPortfolioName(portfolios || []), source: 'ctrader', purpose: 'Journal' });
-      // App routes to the connector itself (viewAfterPortfolioCreate → ea-setup).
-    } catch (e: any) {
-      addToast({ type: 'error', title: 'Could not create portfolio', message: e?.message || 'Try again in a moment.', duration: 6000 });
-    } finally {
-      connectingCtraderRef.current = false;
-    }
-  };
+  const handleGateConnectCtrader = useGateConnect({
+    isDemoMode,
+    portfolios,
+    canAddPortfolio,
+    onSelectPortfolioId,
+    onAddPortfolio,
+    onViewChange,
+  });
 
   // Gate Import CSV card: MT4/MT5 exports parse straight into the active
   // portfolio's journal (same parser the chooser screen used to offer).

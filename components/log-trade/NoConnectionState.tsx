@@ -1,6 +1,5 @@
 import React, { useRef, useState } from 'react';
 import { Coins, NotebookPen, SquarePlus, Trophy, FileSpreadsheet } from 'lucide-react';
-import { DESKTOP_BRIDGE_ENABLED } from '../../config/features';
 import { CtraderBrokersDrawer } from '../ctrader/CtraderBrokersDrawer';
 import { CtraderPropFirmsDrawer } from '../ctrader/CtraderPropFirmsDrawer';
 
@@ -11,6 +10,12 @@ interface NoConnectionStateProps {
   onManualLog?: () => void;
   /** Raw CSV text of an MT4/MT5 export; parsing + saving is handled by the caller. */
   onImportFile?: (csvText: string) => void | Promise<void>;
+  /** Overrides the built-in broker drawer (used by the onboarding gate to defer it). */
+  onPickBroker?: () => void;
+  /** Overrides the built-in prop-firm drawer (used by the onboarding gate to defer it). */
+  onPickPropFirm?: () => void;
+  /** Opens one of the drawers immediately (e.g. post-onboarding destination). */
+  initialSheet?: SheetKind;
 }
 
 type SheetKind = 'brokers' | 'prop-firms' | null;
@@ -67,8 +72,15 @@ const ConnectionCard: React.FC<ConnectionCardProps> = ({
  * portfolio is connected. The actions only route into existing flows; no new
  * authentication is started here.
  */
-export const NoConnectionState: React.FC<NoConnectionStateProps> = ({ onConnect, onManualLog, onImportFile }) => {
-  const [openSheet, setOpenSheet] = useState<SheetKind>(null);
+export const NoConnectionState: React.FC<NoConnectionStateProps> = ({
+  onConnect,
+  onManualLog,
+  onImportFile,
+  onPickBroker,
+  onPickPropFirm,
+  initialSheet = null,
+}) => {
+  const [openSheet, setOpenSheet] = useState<SheetKind>(initialSheet);
   const csvInputRef = useRef<HTMLInputElement>(null);
 
   const handleCsvChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -105,7 +117,7 @@ export const NoConnectionState: React.FC<NoConnectionStateProps> = ({ onConnect,
               title="Pick a broker"
               description="See brokers that work with JFX and open an account with your own funds."
               glow={ORANGE_GLOW}
-              onClick={() => setOpenSheet('brokers')}
+              onClick={() => (onPickBroker ? onPickBroker() : setOpenSheet('brokers'))}
               opensSheet
             />
 
@@ -114,7 +126,7 @@ export const NoConnectionState: React.FC<NoConnectionStateProps> = ({ onConnect,
               title="Pick a prop firm"
               description="See prop firms that run on cTrader, take a challenge and get funded."
               glow={ORANGE_GLOW}
-              onClick={() => setOpenSheet('prop-firms')}
+              onClick={() => (onPickPropFirm ? onPickPropFirm() : setOpenSheet('prop-firms'))}
               opensSheet
             />
 
@@ -127,11 +139,7 @@ export const NoConnectionState: React.FC<NoConnectionStateProps> = ({ onConnect,
             <ConnectionCard
               icon={<SquarePlus size={40} strokeWidth={1.5} aria-hidden />}
               title="Connect cTrader"
-              description={
-                DESKTOP_BRIDGE_ENABLED
-                  ? 'Already have a Deriv, cTrader or MT5 account? Connect it to log trades from here.'
-                  : 'Already have a Deriv or cTrader account? Connect it to log trades from here.'
-              }
+              description="Already have a cTrader account? Connect it to log trades from here."
               glow={NEUTRAL_GLOW}
               onClick={() => onConnect?.()}
             />

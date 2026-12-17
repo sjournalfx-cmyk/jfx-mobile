@@ -46,6 +46,10 @@ describe('NoConnectionState', () => {
     expect(screen.getByRole('button', { name: /pick a prop firm/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /connect ctrader/i })).toBeInTheDocument();
     expect(screen.getByText('OR')).toBeInTheDocument();
+    expect(
+      screen.getByText('Already have a cTrader account? Connect it to log trades from here.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Deriv or cTrader/i)).not.toBeInTheDocument();
   }, 15000);
 
   it('opens the cTrader brokers drawer when Pick a broker is clicked', () => {

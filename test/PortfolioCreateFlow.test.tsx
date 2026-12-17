@@ -188,7 +188,7 @@ describe('portfolio creation flow', () => {
     });
   });
 
-  it('uses the shortened connect copy while the bridge is off', () => {
+  it('uses the cTrader-only connect copy', () => {
     render(
       <LogTrade
         isDarkMode
@@ -201,8 +201,9 @@ describe('portfolio creation flow', () => {
     );
 
     expect(
-      screen.getByText('Already have a Deriv or cTrader account? Connect it to log trades from here.'),
+      screen.getByText('Already have a cTrader account? Connect it to log trades from here.'),
     ).toBeInTheDocument();
-    expect(screen.queryByText(/or MT5 account/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Deriv/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/MT5/i)).not.toBeInTheDocument();
   });
 });

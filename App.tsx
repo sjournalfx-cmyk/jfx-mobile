@@ -8,7 +8,7 @@ import Auth from './components/Auth';
 import BetaSplash from './components/BetaSplash';
 
 import { Trade, Note, DailyBias, UserProfile, Goal } from './types';
-import Onboarding from './components/Onboarding';
+import Onboarding, { type OnboardingGateDestination } from './components/Onboarding';
 import Settings from './components/Settings';
 import EASetup from './components/EASetup';
 import ConfirmationModal from './components/ConfirmationModal';
@@ -53,6 +53,8 @@ import { DESKTOP_BRIDGE_ENABLED } from './config/features';
 import { viewAfterPortfolioCreate } from './lib/portfolioCreation';
 import { useCtraderLiveBalance, clearCachedCtraderBalances } from './hooks/useCtraderLiveBalance';
 import { useCtraderAutoSync, subscribeCtraderSyncStatus, requestCtraderAutoSync } from './hooks/useCtraderAutoSync';
+import { useGateConnect } from './hooks/useGateConnect';
+import { NoConnectionState } from './components/log-trade/NoConnectionState';
 
 
 // Lazy load heavy components for performance
@@ -87,6 +89,9 @@ const AppContent: React.FC = () => {
     }
     return true;
   });
+  const [onboardingGateActive, setOnboardingGateActive] = useState(false);
+  const [pendingOnboardingDestination, setPendingOnboardingDestination] = useState<OnboardingGateDestination | null>(null);
+  const [postOnboardingSheet, setPostOnboardingSheet] = useState<'brokers' | 'prop-firms' | null>(null);
 
   const [currentMigrationVersion] = useState('v20250201.1');
 
@@ -453,6 +458,14 @@ const {
     if (nextView) setCurrentView(nextView);
     return created;
   }, [addPortfolio, setActivePortfolioId]);
+  const handleGateConnectCtrader = useGateConnect({
+    isDemoMode,
+    portfolios,
+    canAddPortfolio,
+    onSelectPortfolioId: setActivePortfolioId,
+    onAddPortfolio: handleAddPortfolioAndConnect,
+    onViewChange: setCurrentView,
+  });
   const linkPortfolio = activePortfolio && (activePortfolio.source || 'manual') !== 'manual' ? activePortfolio : null;
   const activeTrades = isDemoMode ? demoTrades : portfolioTrades;
   const activeNotes = isDemoMode ? demoNotes : notes;
@@ -1610,11 +1623,15 @@ const onDirectLogout = async () => {
     );
   }
 
-  if (!userProfile || !userProfile.onboarded) {
+  if ((!userProfile || !userProfile.onboarded) || onboardingGateActive) {
     return <Onboarding isDarkMode={isDarkMode} onComplete={async (profile) => {
+      setOnboardingGateActive(true);
       await handleOnboardingComplete(profile);
       setCurrentView(profile.syncMethod === 'EA_CONNECT' && DESKTOP_BRIDGE_ENABLED ? 'ea-setup' : 'dashboard');
       setTrades([]);
+    }} onGateAction={(destination) => {
+      setOnboardingGateActive(false);
+      setPendingOnboardingDestination(destination);
     }} onExploreDemo={() => {
       // Enter demo immediately; a real profile gets created when the user
       // eventually finishes onboarding normally. Demo profile overlays this
@@ -1643,7 +1660,33 @@ const onDirectLogout = async () => {
   }
 
   if (showBetaSplash) {
-    return <BetaSplash onContinue={() => setShowBetaSplash(false)} />;
+    return <BetaSplash onContinue={() => {
+      setShowBetaSplash(false);
+      const destination = pendingOnboardingDestination;
+      if (!destination) return;
+      setPendingOnboardingDestination(null);
+      if (destination === 'ctrader') {
+        void handleGateConnectCtrader();
+      } else {
+        setPostOnboardingSheet(destination);
+      }
+    }} />;
+  }
+
+  if (postOnboardingSheet) {
+    return (
+      <ErrorBoundary isDarkMode={isDarkMode}>
+        <div className="fixed inset-0 z-[200] overflow-hidden bg-black text-white">
+          <NoConnectionState
+            initialSheet={postOnboardingSheet}
+            onConnect={() => {
+              setPostOnboardingSheet(null);
+              void handleGateConnectCtrader();
+            }}
+          />
+        </div>
+      </ErrorBoundary>
+    );
   }
 
   const totalPnL = activeTrades.reduce((acc, t) => acc + getSafePnL(t.pnl), 0);
