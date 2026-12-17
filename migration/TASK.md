@@ -1,44 +1,38 @@
-# Task: fix pending-order display and trade-result notifications (JFX mobile)
+# Task: make the "Ready for the next step?" gate the final onboarding step (JFX mobile)
 
-Repo: jfx-mobile, branch rust-stats. Demo cTrader accounts only. Do not commit secrets.
+Repo: jfx-mobile, branch rust-stats. Do not commit secrets. Keep the existing visual style (orange #FF4F01, dark cards).
 
-## Bug 1: pending orders show "UNKNOWN" and "0.00" lots
-On the Trade tab (components/mobile/CtraderAccountCard.tsx), Pending (2) shows each order as
-"UNKNOWN / Sell Limit · 0.00 @ 0.6685" and "UNKNOWN / Sell Limit · 1.1008".
-- `symbolNameFor()` falls back to 'Unknown' because pending orders carry the symbol id under a
-  different field (e.g. `tradeData.symbolId`, `symbolId` as Long/string) than positions, and/or the
-  symbols list does not include that id yet. Read the symbol id from every shape the order payload
-  uses (order.symbolId, order.tradeData.symbolId), compare ids as numbers, and if the symbol is not
-  in the loaded list, fetch it (symbol-by-id) and cache it. Never render "UNKNOWN" when an id exists;
-  show the id as last resort.
-- Volume shows 0.00: cTrader volume is in cents of units (volume / 100 = units; lots = units / lotSize,
-  usually 100000 for FX). Orders may store volume under `tradeData.volume`. Convert to lots the same
-  way open positions do, so 0.10 lot shows "0.10". Also show the side, order type (Limit/Stop), price, SL/TP if present.
-- Apply the same fix anywhere else pending orders are listed or cancelled.
+## Context
+- Flow today (App.tsx ~1600-1650): Auth -> components/Onboarding.tsx (5 steps: 1 name+country, 2 experience/strategy/style,
+  3 terms, 4 account name + initial balance + base currency, 5 persona; "Get Started" on step 5) -> BetaSplash -> dashboard.
+- The gate is components/log-trade/NoConnectionState.tsx ("Ready for the next step?": Pick a broker, Pick a prop firm,
+  OR Connect cTrader). Today it is only reached from the Journal empty state / Log Trade / Chart tab with no connection
+  (components/mobile/MobileLayout.tsx, handleGateConnectCtrader, logTradeEntry 'gate').
 
-## Bug 2: notifications claim success when the broker rejects the order
-Opening a 0.10 lot EURUSD buy on a $9.84 demo balance showed
-"Position Opened (Order Executed) – Buy 0.10 EURUSD @ 1.06751 is now live." The order cannot have filled.
-- Find where notifyPositionOpened / notifyOrderPlaced are called (lib/tradingNotifications.ts and the
-  order-placing code). Only fire "Position Opened" after the broker confirms the fill
-  (ProtoOAExecutionEvent with executionType ORDER_FILLED / position present), and only "Order Placed"
-  for ORDER_ACCEPTED on pending orders.
-- On ProtoOAOrderErrorEvent, ProtoOAErrorRes, ORDER_REJECTED, or a failed HTTP response, do NOT show
-  success. Route the error code/description through the existing classifier (classify function near
-  line 386) and show the matching error toast + error haptic.
-- Extend the classifier and add notify functions as needed so each case has a clear message, e.g.:
-  - NOT_ENOUGH_MONEY / insufficient margin -> "Not enough money: free margin too low for 0.10 EURUSD."
-  - TRADING_BAD_VOLUME / volume above max, below min, or not a step multiple -> "Lot size not allowed: min X, max Y, step Z."
-  - MARKET_CLOSED, OFF_QUOTES/NO_QUOTES, TRADING_BAD_STOPS/invalid SL/TP, POSITION_NOT_FOUND,
-    ORDER_NOT_FOUND, ACCOUNT_DISABLED/trading disabled, TRADING_DISABLED for symbol, timeout.
-  - Unknown errors: "Order rejected: <broker description>". Never a success message.
-- Add a client-side pre-check before sending: use the symbol's minVolume, maxVolume, stepVolume and the
-  account's free margin (balance/equity/leverage) to block obviously invalid orders with the same messages.
-  The broker's answer stays authoritative.
-- Wait for the broker response (with a timeout) instead of notifying on request send.
+## Do exactly this
+1. Remove onboarding step 4 (account name, initial balance, base currency). Onboarding becomes 4 steps:
+   identity -> background -> terms -> persona. Update step counts, progress dots, "steps left" labels, "Final step" badge,
+   and the Continue/disabled logic. Keep sensible defaults for the removed fields so handleOnboardingComplete and the
+   default portfolio still work (e.g. accountName "Main Account", initialBalance 0, currency USD / "$").
+   Do not break the "Explore demo" path.
+2. Replace the "Get Started" finish with the gate as the final onboarding screen: after the persona step, finishing
+   onboarding saves the profile and shows the "Ready for the next step?" gate (reuse NoConnectionState, do not copy it).
+   - Pick a broker -> opens the existing broker list/drawer.
+   - Pick a prop firm -> opens the existing cTrader prop firms drawer.
+   - Connect cTrader -> same behavior as MobileLayout's handleGateConnectCtrader (adopt or create a cTrader portfolio,
+     make it active, open its connector 'ea-setup').
+   Extract shared logic into a hook/helper if needed so onboarding and MobileLayout use the same code.
+3. Order after onboarding: gate -> BetaSplash -> the destination they picked (connector, broker list, or prop firm list).
+   BetaSplash must still show once, as it does today.
+4. Fix copy: the Connect card says "Already have a Deriv or cTrader account?" but it only connects cTrader.
+   Change it to "Already have a cTrader account? Connect it to log trades from here." everywhere the card appears.
+
+## Out of scope (do NOT add now)
+- No "Log trades manually" / "Explore demo first" escape links under the gate cards.
+- No "Finish setup" reminder card on Home or remembering a skipped choice.
 
 ## Done when
-- `npm run build` (or the project's typecheck/lint) passes.
-- Add small unit tests for: lots conversion of order volume, symbolNameFor with tradeData.symbolId,
-  and the error classifier mapping (NOT_ENOUGH_MONEY, TRADING_BAD_VOLUME, MARKET_CLOSED, unknown).
-- Write a short summary of changed files in migration/RESULT.md.
+- Typecheck/build passes and existing tests pass; update test/LogTradeNoConnection.test.tsx for the new copy.
+- Add tests: onboarding has 4 steps with no balance step; finishing onboarding renders the "Ready for the next step?" heading;
+  each gate card calls its handler.
+- Write a short summary of changed files in migration/RESULT.md (replace the previous content).
