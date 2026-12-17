@@ -1083,7 +1083,7 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
               const msg = JSON.parse(data.toString());
               if (msg.clientMsgId && pending.has(msg.clientMsgId)) {
                 const p = pending.get(msg.clientMsgId); pending.delete(msg.clientMsgId);
-                if (msg.payloadType === PT_DEV.ERROR_RES) p.reject(new Error(msg.payload?.description || msg.payload?.errorCode || 'cTrader Error')); else p.resolve(msg.payload);
+                if (msg.payloadType === PT_DEV.ERROR_RES) { const desc = msg.payload?.description || msg.payload?.errorCode || 'cTrader Error'; const e2 = new Error(desc); e2.code = msg.payload?.errorCode !== undefined ? String(msg.payload.errorCode) : undefined; e2.description = desc; p.reject(e2); } else p.resolve(msg.payload);
               }
             } catch {}
           });
@@ -1305,7 +1305,7 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
               const td = pos.tradeData || pos;
               return { positionId: Number(pos.positionId), symbol: td.symbolName || td.symbol || String(td.symbolId || ''), symbolId: Number(td.symbolId), volumeLots: Number(td.volume ?? 0) / 10000000, tradeSide: td.tradeSide === 1 ? 'buy' : 'sell', openPrice: Number(pos.price ?? td.openPrice ?? 0), currentPrice: Number(pos.currentPrice ?? 0), profit: Number(pos.profit ?? 0) / 100, stopLoss: pos.stopLoss ? Number(pos.stopLoss) : null, takeProfit: pos.takeProfit ? Number(pos.takeProfit) : null, openTimestamp: new Date(Number(td.openTimestamp ?? Date.now())).toISOString() };
             });
-            const orders = rawOrders.map((ord) => ({ orderId: Number(ord.orderId), symbol: ord.symbolName || ord.symbol || String(ord.symbolId || ''), symbolId: Number(ord.symbolId), volumeLots: Number(ord.volume ?? 0) / 10000000, tradeSide: ord.tradeSide === 1 ? 'buy' : 'sell', orderType: ord.orderType === 1 ? 'market' : ord.orderType === 2 ? 'limit' : ord.orderType === 3 ? 'stop' : 'stop_limit', limitPrice: ord.limitPrice ? Number(ord.limitPrice) : null, stopPrice: ord.stopPrice ? Number(ord.stopPrice) : null, stopLoss: ord.stopLoss ? Number(ord.stopLoss) : null, takeProfit: ord.takeProfit ? Number(ord.takeProfit) : null }));
+            const orders = rawOrders.map((ord) => { const td = ord.tradeData && typeof ord.tradeData === 'object' ? ord.tradeData : ord; const sid = Number(td.symbolId ?? ord.symbolId); const sideRaw = td.tradeSide ?? ord.tradeSide; const typeRaw = td.orderType ?? ord.orderType; return { orderId: Number(ord.orderId), symbol: td.symbolName || ord.symbolName || td.symbol || ord.symbol || String(sid || ''), symbolId: sid, volumeLots: Number(td.volume ?? ord.volume ?? 0) / 10000000, tradeSide: sideRaw === 1 || sideRaw === 'buy' ? 'buy' : 'sell', orderType: typeRaw === 1 ? 'market' : typeRaw === 2 ? 'limit' : typeRaw === 3 ? 'stop' : 'stop_limit', limitPrice: td.limitPrice ? Number(td.limitPrice) : ord.limitPrice ? Number(ord.limitPrice) : null, stopPrice: td.stopPrice ? Number(td.stopPrice) : ord.stopPrice ? Number(ord.stopPrice) : null, stopLoss: td.stopLoss ? Number(td.stopLoss) : ord.stopLoss ? Number(ord.stopLoss) : null, takeProfit: td.takeProfit ? Number(td.takeProfit) : ord.takeProfit ? Number(ord.takeProfit) : null }; });
             session.close(); res.statusCode = 200; res.end(JSON.stringify({ ok: true, accountId, isDemo, ...(devPortfolioCtx.fields ? devPortfolioCtx.fields : {}), ...(devPortfolioCtx.warnings.length ? { warnings: devPortfolioCtx.warnings } : {}), positions, orders })); return;
           }
           if (action === 'open' || action === 'new_order' || action === 'order' || action === 'buy' || action === 'sell') {
@@ -1338,6 +1338,8 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
             const payload = { ctidTraderAccountId: accountId, symbolId, orderType, tradeSide, volume: volumeCents };
             if (body.limitPrice) payload.limitPrice = Number(body.limitPrice); if (body.stopPrice) payload.stopPrice = Number(body.stopPrice); if (body.stopLoss) payload.stopLoss = Number(body.stopLoss); if (body.takeProfit) payload.takeProfit = Number(body.takeProfit); if (body.comment) payload.comment = String(body.comment);
             const result = await session.send(PT_DEV.NEW_ORDER_REQ, payload); session.close();
+            const execTypeDev = result?.executionType; const errCodeDev = result?.errorCode;
+            if (execTypeDev === 3 || execTypeDev === 6 || execTypeDev === 'ORDER_REJECTED' || (errCodeDev !== undefined && errCodeDev !== null && errCodeDev !== '' && errCodeDev !== 0 && !result?.position)) { const codeDev = errCodeDev !== undefined && errCodeDev !== null && errCodeDev !== '' ? String(errCodeDev) : 'ORDER_REJECTED'; res.statusCode = 422; res.end(JSON.stringify({ ok: false, error: codeDev, errorCode: codeDev, message: String(result?.description || result?.message || codeDev), accountId, isDemo, result })); return; }
             const devBody = { ok: true, message: 'Order submitted', accountId, isDemo, ...(devPortfolioCtx.fields ? devPortfolioCtx.fields : {}), ...(devPortfolioCtx.warnings.length ? { warnings: devPortfolioCtx.warnings } : {}), result };
             if (keyId && idemKey) idemDevStore.set(`${authenticatedUserId}:${idemKey}`, { hash: idemHash, result: devBody });
             res.statusCode = 200; res.end(JSON.stringify(devBody)); return;

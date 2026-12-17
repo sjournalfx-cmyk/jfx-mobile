@@ -13,6 +13,16 @@ import {
   type LockRuleKey,
   type PortfolioLocks,
 } from './tradingLocks';
+import {
+  extractOrderSide,
+  extractOrderType,
+  extractSymbolId,
+  formatWirePrice,
+  normalizeExecutionType,
+  orderVolumeLots,
+} from './ctraderOrders';
+import { inferDigitsFromSymbol } from './ctraderPnl';
+import { badVolumeMessage } from './orderPrecheck';
 
 export type TradingToastType = 'success' | 'error' | 'info' | 'warning';
 
@@ -69,6 +79,7 @@ export interface OrderPlacedNotificationParams {
   orderType?: 'limit' | 'stop' | 'stop_limit' | string;
   price?: number | string;
   comment?: string;
+  orderId?: number | string;
 }
 
 export interface PositionOpenedNotificationParams {
@@ -77,6 +88,12 @@ export interface PositionOpenedNotificationParams {
   volume: number;
   price?: number | string;
   positionId?: number | string;
+  dealId?: number | string;
+}
+
+export interface OrderCancelledNotificationParams {
+  symbol: string;
+  orderId?: number | string;
 }
 
 export interface PositionModifiedNotificationParams {
@@ -121,10 +138,34 @@ export interface InvalidStopsNotificationParams extends FailureNotificationParam
    ========================================================================= */
 
 /**
+ * Success toasts can arrive twice for one fill: once from the HTTP order
+ * response and once from the pushed execution event. Collapse repeats for
+ * the same position/order/deal inside a short window.
+ */
+const recentSuccessNotifications = new Map<string, number>();
+const SUCCESS_NOTIFICATION_DEDUPE_MS = 20_000;
+
+const claimSuccessNotification = (key: string | null): boolean => {
+  if (!key) return true;
+  const now = Date.now();
+  const last = recentSuccessNotifications.get(key);
+  if (last !== undefined && now - last < SUCCESS_NOTIFICATION_DEDUPE_MS) return false;
+  recentSuccessNotifications.set(key, now);
+  if (recentSuccessNotifications.size > 100) {
+    for (const [k, at] of recentSuccessNotifications) {
+      if (now - at >= SUCCESS_NOTIFICATION_DEDUPE_MS) recentSuccessNotifications.delete(k);
+    }
+  }
+  return true;
+};
+
+/**
  * 1. Order Placed
- * Sent when a pending order (like a Buy Limit or Sell Stop) is successfully logged onto the broker's server.
+ * Sent only when the broker confirms acceptance (ORDER_ACCEPTED) of a
+ * pending order — never on mere request send.
  */
 export function notifyOrderPlaced(params: OrderPlacedNotificationParams): void {
+  if (!claimSuccessNotification(params.orderId ? `placed:${params.orderId}` : null)) return;
   try {
     haptic.selection();
   } catch {}
@@ -144,10 +185,16 @@ export function notifyOrderPlaced(params: OrderPlacedNotificationParams): void {
 
 /**
  * 2. Position Opened (Order Executed)
- * Sent the exact moment your market order is filled or your pending order triggers.
- * States that a new position is now live.
+ * Sent only after the broker confirms the fill (ORDER_FILLED with a
+ * position/deal present) — never on request send or rejection.
  */
 export function notifyPositionOpened(params: PositionOpenedNotificationParams): void {
+  const dedupeKey = params.positionId
+    ? `opened:${params.positionId}`
+    : params.dealId
+      ? `opened-deal:${params.dealId}`
+      : null;
+  if (!claimSuccessNotification(dedupeKey)) return;
   try {
     haptic.impact('medium');
   } catch {}
@@ -221,6 +268,24 @@ export function notifyPositionClosed(params: PositionClosedNotificationParams): 
     title: 'Position Closed',
     message,
     duration: 5000,
+  });
+}
+
+/**
+ * Pending order cancelled (broker-confirmed).
+ */
+export function notifyOrderCancelled(params: OrderCancelledNotificationParams): void {
+  if (!claimSuccessNotification(params.orderId ? `cancelled:${params.orderId}` : null)) return;
+  try {
+    haptic.selection();
+  } catch {}
+
+  const idStr = params.orderId ? ` #${params.orderId}` : '';
+  dispatchToast({
+    type: 'info',
+    title: 'Order Cancelled',
+    message: `Pending ${params.symbol} order${idStr} cancelled.`,
+    duration: 4500,
   });
 }
 
@@ -382,39 +447,403 @@ export function notifyTradeContextBusy(params?: FailureNotificationParams): void
   });
 }
 
+export interface BadVolumeNotificationParams extends FailureNotificationParams {
+  minVolume?: number;
+  maxVolume?: number;
+  stepVolume?: number;
+}
+
 /**
- * Intelligent error classifier: takes any error object, code or message from cTrader
- * and dispatches the exact corresponding failure notification.
+ * 12. Lot Size Not Allowed (TRADING_BAD_VOLUME)
+ * Volume above max, below min, or not a step multiple for the symbol.
+ */
+export function notifyBadVolume(params?: BadVolumeNotificationParams): void {
+  try {
+    haptic.notification('error');
+  } catch {}
+
+  const message =
+    params?.message ||
+    badVolumeMessage({
+      symbolName: params?.symbol,
+      minVolumeLots: params?.minVolume,
+      maxVolumeLots: params?.maxVolume,
+      stepVolumeLots: params?.stepVolume,
+    });
+
+  dispatchToast({
+    type: 'error',
+    title: 'Lot Size Not Allowed',
+    message,
+    duration: 7000,
+  });
+}
+
+/**
+ * 13. Position Not Found (POSITION_NOT_FOUND)
+ */
+export function notifyPositionNotFound(params?: FailureNotificationParams): void {
+  try {
+    haptic.notification('error');
+  } catch {}
+
+  const target = params?.symbol ? ` (${params.symbol})` : '';
+  const message = params?.message || `Position not found${target}. It may have already closed — refresh positions.`;
+
+  dispatchToast({
+    type: 'error',
+    title: 'Position Not Found',
+    message,
+    duration: 6000,
+  });
+}
+
+/**
+ * 14. Order Not Found (ORDER_NOT_FOUND)
+ */
+export function notifyOrderNotFound(params?: FailureNotificationParams): void {
+  try {
+    haptic.notification('error');
+  } catch {}
+
+  const target = params?.symbol ? ` (${params.symbol})` : '';
+  const message = params?.message || `Pending order not found${target}. It may have already filled or been cancelled.`;
+
+  dispatchToast({
+    type: 'error',
+    title: 'Order Not Found',
+    message,
+    duration: 6000,
+  });
+}
+
+/**
+ * 15. Account Trading Disabled (ACCOUNT_DISABLED)
+ */
+export function notifyAccountDisabled(params?: FailureNotificationParams): void {
+  try {
+    haptic.notification('error');
+  } catch {}
+
+  const message = params?.message || 'Trading is disabled on this account. Contact your broker to re-enable trading.';
+
+  dispatchToast({
+    type: 'error',
+    title: 'Account Trading Disabled',
+    message,
+    duration: 7000,
+  });
+}
+
+/**
+ * 16. Trading Disabled for Symbol (TRADING_DISABLED)
+ */
+export function notifyTradingDisabled(params?: FailureNotificationParams): void {
+  try {
+    haptic.notification('error');
+  } catch {}
+
+  const target = params?.symbol || 'this symbol';
+  const message = params?.message || `Trading is disabled for ${target} by the broker.`;
+
+  dispatchToast({
+    type: 'error',
+    title: 'Trading Disabled for Symbol',
+    message,
+    duration: 7000,
+  });
+}
+
+/**
+ * 17. Execution Timeout — no broker confirmation arrived in time.
+ * The order may or may not have reached the broker; never claim success.
+ */
+export function notifyExecutionTimeout(params?: FailureNotificationParams): void {
+  try {
+    haptic.notification('error');
+  } catch {}
+
+  const target = params?.symbol ? ` for ${params.symbol}` : '';
+  const message =
+    params?.message ||
+    `No broker confirmation received${target}. Check open positions before retrying to avoid a duplicate order.`;
+
+  dispatchToast({
+    type: 'error',
+    title: 'Order Timed Out',
+    message,
+    duration: 8000,
+  });
+}
+
+/**
+ * 18. Generic broker rejection — unknown errors keep the broker's own
+ * description and are never presented as success.
+ */
+export function notifyOrderRejected(params?: FailureNotificationParams): void {
+  try {
+    haptic.notification('error');
+  } catch {}
+
+  const detail = params?.message?.trim() ? params.message.trim() : 'unknown broker error';
+  const message = detail.toLowerCase().startsWith('order rejected') ? detail : `Order rejected: ${detail}`;
+
+  dispatchToast({
+    type: 'error',
+    title: 'Order Rejected',
+    message,
+    duration: 7000,
+  });
+}
+
+export type ExecutionFailureKind =
+  | 'timeout'
+  | 'not_enough_money'
+  | 'bad_volume'
+  | 'invalid_stops'
+  | 'market_closed'
+  | 'off_quotes'
+  | 'requote'
+  | 'position_not_found'
+  | 'order_not_found'
+  | 'account_disabled'
+  | 'trading_disabled'
+  | 'trade_context_busy'
+  | 'unknown';
+
+export interface ExecutionFailureContext {
+  symbol?: string;
+  volume?: number;
+  minVolume?: number;
+  maxVolume?: number;
+  stepVolume?: number;
+}
+
+export interface ClassifiedExecutionFailure {
+  kind: ExecutionFailureKind;
+  title: string;
+  message: string;
+  toastType: TradingToastType;
+}
+
+const collectErrorText = (error: any): { code?: string; description?: string; combined: string } => {
+  const parts: string[] = [];
+  const push = (value: unknown) => {
+    if (value === undefined || value === null || value === '') return;
+    parts.push(String(value));
+  };
+  if (typeof error === 'string') {
+    push(error);
+  } else if (error && typeof error === 'object') {
+    push(error.code);
+    push(error.errorCode);
+    push(error.description);
+    push(error.message);
+    push(error.data?.errorCode);
+    push(error.data?.error);
+    push(error.data?.description);
+    push(error.data?.message);
+    push(error.result?.errorCode);
+    push(error.result?.description);
+    push(error.orderError?.errorCode);
+    push(error.orderError?.description);
+  }
+  const code = typeof error?.code === 'string' || typeof error?.errorCode === 'string'
+    ? String(error.code ?? error.errorCode)
+    : undefined;
+  const description =
+    (typeof error?.description === 'string' && error.description) ||
+    (typeof error?.message === 'string' && error.message) ||
+    (typeof error?.data?.description === 'string' && error.data.description) ||
+    (typeof error?.data?.message === 'string' && error.data.message) ||
+    undefined;
+  return { code, description, combined: parts.join(' ') };
+};
+
+/**
+ * Pure classifier: maps any broker/HTTP/pre-check error to the failure
+ * notification it should produce. Never returns a success shape — unknown
+ * broker errors always surface as "Order rejected: <description>".
+ */
+export function classifyExecutionFailure(
+  error: any,
+  context: ExecutionFailureContext = {}
+): ClassifiedExecutionFailure {
+  const { description, combined } = collectErrorText(error);
+  const lower = combined.toLowerCase();
+  const symbol = context.symbol;
+
+  if (/timed?\s*out|timeout|etimedout|order[_\s]?unconfirmed|did[_\s]?not[_\s]?confirm|no[_\s]?(broker[_\s]?)?confirmation|unconfirmed/i.test(lower)) {
+    return {
+      kind: 'timeout',
+      title: 'Order Timed Out',
+      message:
+        description && /confirm|timed?\s*out|timeout/i.test(description)
+          ? description
+          : `No broker confirmation received${symbol ? ` for ${symbol}` : ''}. Check open positions before retrying to avoid a duplicate order.`,
+      toastType: 'error',
+    };
+  }
+  if (/position[_\s]?not[_\s]?found|unknown[_\s]?position|no[_\s]?such[_\s]?position/i.test(lower)) {
+    return {
+      kind: 'position_not_found',
+      title: 'Position Not Found',
+      message: `Position not found${symbol ? ` (${symbol})` : ''}. It may have already closed — refresh positions.`,
+      toastType: 'error',
+    };
+  }
+  if (/order[_\s]?not[_\s]?found|unknown[_\s]?order|no[_\s]?such[_\s]?order/i.test(lower)) {
+    return {
+      kind: 'order_not_found',
+      title: 'Order Not Found',
+      message: `Pending order not found${symbol ? ` (${symbol})` : ''}. It may have already filled or been cancelled.`,
+      toastType: 'error',
+    };
+  }
+  if (/account[_\s]?(disabled|suspended|locked)|disabled[_\s]?account|account[_\s]?is[_\s]?disabled/i.test(lower)) {
+    return {
+      kind: 'account_disabled',
+      title: 'Account Trading Disabled',
+      message: 'Trading is disabled on this account. Contact your broker to re-enable trading.',
+      toastType: 'error',
+    };
+  }
+  if (/trading[_\s]?disabled|symbol[_\s]?disabled|instrument[_\s]?disabled|disabled[_\s]?for[_\s]?symbol|not[_\s]?tradable/i.test(lower)) {
+    return {
+      kind: 'trading_disabled',
+      title: 'Trading Disabled for Symbol',
+      message: `Trading is disabled for ${symbol || 'this symbol'} by the broker.`,
+      toastType: 'error',
+    };
+  }
+  if (/not[_\s]?enough[_\s]?(money|funds|margin)|insufficient[_\s]?(funds|margin|money|balance)|no[_\s]?margin|margin[_\s]?(is[_\s]?)?exceeded|free[_\s]?margin[_\s]?(too[_\s]?low|insufficient)|enough[_\s]?money/i.test(lower)) {
+    const vol = typeof context.volume === 'number' && Number.isFinite(context.volume) ? context.volume.toFixed(2) : undefined;
+    const target = vol && symbol ? ` for ${vol} ${symbol}` : symbol ? ` for ${symbol}` : vol ? ` for ${vol} lots` : '';
+    return {
+      kind: 'not_enough_money',
+      title: 'Not Enough Money / Insufficient Funds',
+      message: `Not enough money: free margin too low${target}.`,
+      toastType: 'error',
+    };
+  }
+  if (/bad[_\s]?volume|invalid[_\s]?volume|volume[_\s]?(too|is)[_\s]?(large|small|high|low|big)|volume[_\s]?(above|below|exceed)|lot[_\s]?size[_\s]?not[_\s]?allowed|not[_\s]?a[_\s]?(valid[_\s]?)?step|step[_\s]?multiple|volume[_\s]?range|min(imum)?[_\s]?volume|max(imum)?[_\s]?volume/i.test(lower)) {
+    return {
+      kind: 'bad_volume',
+      title: 'Lot Size Not Allowed',
+      message: badVolumeMessage({
+        symbolName: symbol,
+        minVolumeLots: context.minVolume,
+        maxVolumeLots: context.maxVolume,
+        stepVolumeLots: context.stepVolume,
+      }),
+      toastType: 'error',
+    };
+  }
+  if (/bad[_\s]?stops?|invalid[_\s]?stops?|stop[_\s]?loss[_\s]?(too|invalid)|take[_\s]?profit[_\s]?(too|invalid)|protection[_\s]?(out[_\s]?of[_\s]?bounds|invalid)|too[_\s]?close[_\s]?to[_\s]?(the[_\s]?)?(market|current)|min(imum)?[_\s]?(stop|distance)|invalid[_\s]?(price|sl|tp)\b/i.test(lower)) {
+    return {
+      kind: 'invalid_stops',
+      title: 'Invalid Stops',
+      message: `Stop Loss or Take Profit level is too close to the market price${symbol ? ` on ${symbol}` : ''}, violating the broker's minimum stop distance rules.`,
+      toastType: 'error',
+    };
+  }
+  if (/market[_\s]?(is[_\s]?)?closed|market[_\s]?closed|session[_\s]?closed|outside[_\s]?trading[_\s]?hours|weekend/i.test(lower)) {
+    return {
+      kind: 'market_closed',
+      title: 'Market is Closed',
+      message: `Market is closed${symbol ? ` for ${symbol}` : ''}. Try again when trading reopens.`,
+      toastType: 'warning',
+    };
+  }
+  if (/off[_\s]?quotes?|no[_\s]?quotes?|quotes?[_\s]?(unavailable|timeout|timed)|price[_\s]?(no[_\s]?longer[_\s]?available|unavailable)|no[_\s]?price/i.test(lower)) {
+    return {
+      kind: 'off_quotes',
+      title: 'Off Quotes',
+      message: `Market is moving too fast or connectivity is lost. The price you clicked on${symbol ? ` for ${symbol}` : ''} is no longer available.`,
+      toastType: 'warning',
+    };
+  }
+  if (/requote|price[_\s]?changed|accept[_\s]?new[_\s]?price|slippage[_\s]?exceeded/i.test(lower)) {
+    return {
+      kind: 'requote',
+      title: 'Requote',
+      message: `The price has changed${symbol ? ` for ${symbol}` : ''}. Please accept the new price to execute.`,
+      toastType: 'warning',
+    };
+  }
+  if (/context[_\s]?(is[_\s]?)?busy|request[_\s]?frequency[_\s]?exceeded|too[_\s]?many[_\s]?requests|server[_\s]?busy|bottleneck|already[_\s]?placing|rate[_\s]?limit/i.test(lower)) {
+    return {
+      kind: 'trade_context_busy',
+      title: 'Trade Context is Busy',
+      message: 'Too many trade requests are being sent simultaneously, causing a bottleneck. Please wait a moment.',
+      toastType: 'warning',
+    };
+  }
+
+  const detail = (description || combined || 'unknown broker error').trim().slice(0, 240);
+  return {
+    kind: 'unknown',
+    title: 'Order Rejected',
+    message: `Order rejected: ${detail}`,
+    toastType: 'error',
+  };
+}
+
+/**
+ * Dispatch the failure notification matching a broker/HTTP/pre-check error.
+ * Failures always show an error toast + error haptic — never success.
  */
 export function handleExecutionFailure(
   error: any,
-  context?: { symbol?: string; volume?: number }
+  context?: ExecutionFailureContext
 ): void {
-  const rawMsg = String(
-    error?.description || error?.message || error?.errorCode || error || ''
-  );
-  const lower = rawMsg.toLowerCase();
-
-  if (/off[_\s]?quotes?|no[_\s]?quotes?|price[_\s]?(no[_\s]?longer[_\s]?available|unavailable)|quote[_\s]?timeout/i.test(lower)) {
-    notifyOffQuotes({ symbol: context?.symbol, message: rawMsg });
-  } else if (/requote|price[_\s]?changed|accept[_\s]?new[_\s]?price|slippage[_\s]?exceeded/i.test(lower)) {
-    notifyRequote({ symbol: context?.symbol, message: rawMsg });
-  } else if (/invalid[_\s]?stops?|stop[_\s]?(loss|limit)?[_\s]?too[_\s]?close|protection[_\s]?out[_\s]?of[_\s]?bounds|min[_\s]?(stop[_\s]?)?distance|invalid[_\s]?price/i.test(lower)) {
-    notifyInvalidStops({ symbol: context?.symbol, message: rawMsg });
-  } else if (/not[_\s]?enough[_\s]?money|insufficient[_\s]?(funds|margin)|no[_\s]?margin|margin[_\s]?(is[_\s]?)?exceeded/i.test(lower)) {
-    notifyNotEnoughMoney({ symbol: context?.symbol, message: rawMsg });
-  } else if (/market[_\s]?is[_\s]?closed|market[_\s]?closed|trading[_\s]?disabled|outside[_\s]?trading[_\s]?hours|session[_\s]?closed|weekend/i.test(lower)) {
-    notifyMarketClosed({ symbol: context?.symbol, message: rawMsg });
-  } else if (/context[_\s]?(is[_\s]?)?busy|request[_\s]?frequency[_\s]?exceeded|too[_\s]?many[_\s]?requests|server[_\s]?busy|bottleneck|already[_\s]?placing/i.test(lower)) {
-    notifyTradeContextBusy({ message: rawMsg });
-  } else {
-    // Default fallback
-    dispatchToast({
-      type: 'error',
-      title: 'Execution Failed',
-      message: rawMsg || 'Trade execution failed. Check connection and retry.',
-      duration: 5000,
-    });
+  const classified = classifyExecutionFailure(error, context);
+  const params = { symbol: context?.symbol, message: classified.message };
+  switch (classified.kind) {
+    case 'timeout':
+      notifyExecutionTimeout(params);
+      break;
+    case 'not_enough_money':
+      notifyNotEnoughMoney(params);
+      break;
+    case 'bad_volume':
+      notifyBadVolume({
+        ...params,
+        minVolume: context?.minVolume,
+        maxVolume: context?.maxVolume,
+        stepVolume: context?.stepVolume,
+      });
+      break;
+    case 'invalid_stops':
+      notifyInvalidStops(params);
+      break;
+    case 'market_closed':
+      notifyMarketClosed(params);
+      break;
+    case 'off_quotes':
+      notifyOffQuotes(params);
+      break;
+    case 'requote':
+      notifyRequote(params);
+      break;
+    case 'position_not_found':
+      notifyPositionNotFound(params);
+      break;
+    case 'order_not_found':
+      notifyOrderNotFound(params);
+      break;
+    case 'account_disabled':
+      notifyAccountDisabled(params);
+      break;
+    case 'trading_disabled':
+      notifyTradingDisabled(params);
+      break;
+    case 'trade_context_busy':
+      notifyTradeContextBusy(params);
+      break;
+    default:
+      notifyOrderRejected(params);
+      break;
   }
 }
 
@@ -438,79 +867,98 @@ export function initTradingNotificationsListener(): () => void {
 
         // 1. EXECUTION_EVENT (ProtoOAExecutionEvent = 2126)
         if (payloadType === svc.PT.EXECUTION_EVENT) {
-          const execType = payload.executionType;
+          const kind = normalizeExecutionType(payload.executionType);
           const order = payload.order;
           const position = payload.position;
           const deal = payload.deal;
-          const symbolName = payload.symbolName || order?.symbolName || position?.symbolName || 'Position';
+          const symbolId =
+            extractSymbolId(position) ?? extractSymbolId(order) ?? extractSymbolId(payload);
+          const symbolName =
+            payload.symbolName ||
+            order?.symbolName ||
+            order?.tradeData?.symbolName ||
+            position?.symbolName ||
+            position?.tradeData?.symbolName ||
+            (symbolId !== undefined ? `#${symbolId}` : 'Position');
+          const digits = inferDigitsFromSymbol(symbolName);
 
-          // ORDER_ACCEPTED (1)
-          if (execType === 1 && order) {
-            // Pending order placed (orderType: 2=LIMIT, 3=STOP, 4=STOP_LIMIT)
-            if (order.orderType && order.orderType > 1) {
-              const typeMap: Record<number, string> = { 2: 'Limit', 3: 'Stop', 4: 'Stop Limit' };
-              const volLots = order.volume ? Number(order.volume) / 100000 : 0.01;
-              notifyOrderPlaced({
-                symbol: symbolName,
-                side: order.tradeSide === 2 ? 'sell' : 'buy',
-                volume: volLots,
-                orderType: typeMap[order.orderType] || 'Pending',
-                price: order.limitPrice ?? order.stopPrice,
-              });
-            }
+          // ORDER_ACCEPTED — only pending orders are "placed" here.
+          if (kind === 'accepted' && order && extractOrderType(order) !== 'market') {
+            const typeLabel =
+              extractOrderType(order) === 'limit'
+                ? 'Limit'
+                : extractOrderType(order) === 'stop'
+                  ? 'Stop'
+                  : 'Stop Limit';
+            notifyOrderPlaced({
+              symbol: symbolName,
+              side: extractOrderSide(order),
+              volume: orderVolumeLots(order),
+              orderType: typeLabel,
+              price: formatWirePrice(
+                order.limitPrice ?? order.tradeData?.limitPrice ?? order.stopPrice ?? order.tradeData?.stopPrice,
+                digits
+              ),
+              orderId: order.orderId,
+            });
           }
 
-          // ORDER_FILLED (2)
-          else if (execType === 2) {
-            // If deal indicates close or position is closed
+          // ORDER_FILLED — position opened only with a position/deal present.
+          else if (kind === 'filled') {
             if (deal?.closePositionDetail || position?.positionStatus === 2) {
               const pnl = deal?.closePositionDetail?.grossProfit
                 ? Number(deal.closePositionDetail.grossProfit) / 100
                 : undefined;
-              const vol = deal?.volume ? Number(deal.volume) / 100000 : undefined;
               notifyPositionClosed({
                 symbol: symbolName,
-                volume: vol,
+                volume: orderVolumeLots(deal),
                 pnl,
                 reason: 'Execution Fill',
               });
-            } else if (order || position) {
-              // Position opened / Market order filled
-              const volLots = order?.volume
-                ? Number(order.volume) / 100000
-                : position?.volume
-                  ? Number(position.volume) / 100000
-                  : 0.01;
-              const side = (order?.tradeSide ?? position?.tradeData?.tradeSide) === 2 ? 'sell' : 'buy';
-              const price = deal?.executionPrice ?? order?.executionPrice ?? position?.price;
+            } else if (position || deal) {
+              const volLots =
+                orderVolumeLots(position) || orderVolumeLots(order) || orderVolumeLots(deal);
               notifyPositionOpened({
                 symbol: symbolName,
-                side,
+                side: extractOrderSide(position ?? order),
                 volume: volLots,
-                price,
+                price: formatWirePrice(
+                  deal?.executionPrice ?? order?.executionPrice ?? position?.price,
+                  digits
+                ),
+                positionId: position?.positionId ?? order?.positionId,
+                dealId: deal?.dealId,
               });
             }
           }
 
-          // ORDER_AMENDED (5)
-          else if (execType === 5) {
+          // ORDER_AMENDED
+          else if (kind === 'amended') {
             notifyPositionModified({
               symbol: symbolName,
               positionId: position?.positionId ?? order?.positionId,
-              stopLoss: position?.stopLoss ?? order?.stopLoss,
-              takeProfit: position?.takeProfit ?? order?.takeProfit,
+              stopLoss: formatWirePrice(position?.stopLoss ?? order?.stopLoss, digits),
+              takeProfit: formatWirePrice(position?.takeProfit ?? order?.takeProfit, digits),
             });
           }
 
-          // ORDER_REJECTED (6) or order execution failure
-          else if (execType === 6 || payload.errorCode) {
+          // ORDER_CANCELLED
+          else if (kind === 'cancelled') {
+            notifyOrderCancelled({ symbol: symbolName, orderId: order?.orderId });
+          }
+
+          // ORDER_REJECTED or any execution failure — never success.
+          else if (kind === 'rejected' || payload.errorCode) {
             handleExecutionFailure(payload, { symbol: symbolName });
           }
         }
 
         // 2. ORDER_ERROR_EVENT (ProtoOAOrderErrorEvent = 2132)
         else if (payloadType === svc.PT.ORDER_ERROR_EVENT) {
-          handleExecutionFailure(payload, { symbol: payload.symbolName });
+          const sid = extractSymbolId(payload) ?? extractSymbolId(payload?.order);
+          handleExecutionFailure(payload, {
+            symbol: payload.symbolName || (sid !== undefined ? `#${sid}` : undefined),
+          });
         }
 
         // 3. ERROR_RES (ProtoOAErrorRes = 2142)

@@ -574,7 +574,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         if (Number.isSafeInteger(sid) && sid > 0) symbolIds.add(sid);
       }
       for (const ord of rawOrders) {
-        const sid = Number(ord?.symbolId);
+        const sid = Number(ord?.tradeData?.symbolId || ord?.symbolId);
         if (Number.isSafeInteger(sid) && sid > 0) symbolIds.add(sid);
       }
       let symbolNames: Record<string, string> = {};
@@ -671,19 +671,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       });
 
       const orders = rawOrders.map((ord: any) => {
-        const symbolId = Number(ord.symbolId);
-        const name = symbolNames[String(symbolId)] || ord.symbolName || ord.symbol || String(symbolId || '');
+        // Orders nest symbol/volume/side/type under tradeData like positions.
+        const td = ord.tradeData && typeof ord.tradeData === 'object' ? ord.tradeData : ord;
+        const symbolId = Number(td.symbolId ?? ord.symbolId);
+        const name = symbolNames[String(symbolId)] || td.symbolName || ord.symbolName || td.symbol || ord.symbol || String(symbolId || '');
+        const sideRaw = td.tradeSide ?? ord.tradeSide;
+        const typeRaw = td.orderType ?? ord.orderType;
         return {
           orderId: Number(ord.orderId),
           symbol: name,
           symbolId,
-          volumeLots: Number(ord.volume ?? 0) / 10000000,
-          tradeSide: ord.tradeSide === 1 ? 'buy' : 'sell',
-          orderType: ord.orderType === 1 ? 'market' : ord.orderType === 2 ? 'limit' : ord.orderType === 3 ? 'stop' : 'stop_limit',
-          limitPrice: ord.limitPrice ? Number(ord.limitPrice) : null,
-          stopPrice: ord.stopPrice ? Number(ord.stopPrice) : null,
-          stopLoss: ord.stopLoss ? Number(ord.stopLoss) : null,
-          takeProfit: ord.takeProfit ? Number(ord.takeProfit) : null,
+          volumeLots: Number(td.volume ?? ord.volume ?? 0) / 10000000,
+          tradeSide: sideRaw === 1 || sideRaw === 'buy' ? 'buy' : 'sell',
+          orderType: typeRaw === 1 ? 'market' : typeRaw === 2 ? 'limit' : typeRaw === 3 ? 'stop' : 'stop_limit',
+          limitPrice: td.limitPrice ? Number(td.limitPrice) : ord.limitPrice ? Number(ord.limitPrice) : null,
+          stopPrice: td.stopPrice ? Number(td.stopPrice) : ord.stopPrice ? Number(ord.stopPrice) : null,
+          stopLoss: td.stopLoss ? Number(td.stopLoss) : ord.stopLoss ? Number(ord.stopLoss) : null,
+          takeProfit: td.takeProfit ? Number(td.takeProfit) : ord.takeProfit ? Number(ord.takeProfit) : null,
         };
       });
 
@@ -902,6 +906,31 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       const result = await session.send(PT.NEW_ORDER_REQ, payload);
       session.close();
+      // Broker rejections arrive as a resolved execution payload
+      // (ORDER_REJECTED / errorCode), not as a thrown error. Never report
+      // them as a successful open — surface the broker code/description.
+      const execType = (result as any)?.executionType;
+      const resultErrorCode = (result as any)?.errorCode;
+      const isRejected =
+        execType === 3 ||
+        execType === 6 ||
+        execType === 'ORDER_REJECTED' ||
+        (resultErrorCode !== undefined && resultErrorCode !== null && resultErrorCode !== '' && resultErrorCode !== 0 && !(result as any)?.position);
+      if (isRejected) {
+        const code = resultErrorCode !== undefined && resultErrorCode !== null && resultErrorCode !== '' ? String(resultErrorCode) : 'ORDER_REJECTED';
+        const desc = String((result as any)?.description || (result as any)?.message || code);
+        await auditLog(422);
+        res.status(422).json({
+          ok: false,
+          error: code,
+          errorCode: code,
+          message: desc,
+          accountId,
+          isDemo,
+          result,
+        });
+        return;
+      }
       // Agent opened this position — stamp provenance for the journal badge.
       recordAgentMark({
         action: 'open',

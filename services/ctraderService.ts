@@ -2,6 +2,16 @@ import { Candle, EADeal, EAPosition } from '../types';
 import { supabase } from '../lib/supabase';
 import { apiBaseUrl, apiUrl, isNative } from '../lib/capacitor';
 import { CapacitorHttp } from '@capacitor/core';
+import {
+  assertBrokerOrderConfirmed,
+  assertNoBrokerExecutionError,
+  extractOrderSide,
+  extractOrderType,
+  extractSymbolId,
+  normalizeCtraderSymbol,
+  orderVolumeLots,
+  type NormalizedCtraderSymbol,
+} from '../lib/ctraderOrders';
 
 const CTRADER_ID_BASE = 'https://id.ctrader.com';
 
@@ -706,6 +716,36 @@ async function authenticatedRequest(
     return proxyRequest(ctidTraderAccountId, payloadType, payload, !isDemo);
   }
 }
+
+/** How long to wait for the broker to confirm an order placement. */
+export const BROKER_ORDER_TIMEOUT_MS = 20000;
+
+/**
+ * Wait for a broker response with a timeout. On expiry the request may
+ * still land broker-side, so callers must surface a timeout error (never
+ * success) and tell the user to check positions before retrying.
+ */
+export async function withBrokerTimeout<T>(
+  promise: Promise<T>,
+  ms: number = BROKER_ORDER_TIMEOUT_MS
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(
+        `Broker did not confirm the order within ${Math.round(ms / 1000)}s. Check open positions before retrying.`
+      ) as Error & { code?: string; description?: string };
+      err.code = 'ORDER_TIMEOUT';
+      err.description = err.message;
+      reject(err);
+    }, ms);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 export interface CtraderPositionUnrealizedPnL {
   positionId: number;
   grossUnrealizedPnL: number;
@@ -830,19 +870,32 @@ function mapReconcilePositions(data: any, pnlList: CtraderPositionUnrealizedPnL[
   });
 }
 
-function mapReconcileOrders(data: any): CtraderOrder[] {
-  return (data?.order || []).map((ord: any) => ({
-    orderId: Number(ord.orderId),
-    symbolId: ord.symbolId !== undefined ? Number(ord.symbolId) : undefined,
-    symbol: ord.symbolName || ord.symbol || String(ord.symbolId || ''),
-    volume: Number(ord.volume ?? 0) / 10000000,
-    tradeSide: ord.tradeSide === 1 ? 'buy' : 'sell',
-    orderType: ord.orderType === 1 ? 'market' : ord.orderType === 2 ? 'limit' : ord.orderType === 3 ? 'stop' : 'stop_limit',
-    limitPrice: ord.limitPrice ? Number(ord.limitPrice) : undefined,
-    stopPrice: ord.stopPrice ? Number(ord.stopPrice) : undefined,
-    stopLoss: ord.stopLoss ? Number(ord.stopLoss) : undefined,
-    takeProfit: ord.takeProfit ? Number(ord.takeProfit) : undefined,
-  })) as CtraderOrder[];
+export function mapReconcileOrders(data: any): CtraderOrder[] {
+  return (data?.order || []).map((ord: any) => {
+    // Orders nest symbol/volume/side/type under tradeData just like
+    // positions do; flat fields are the fallback for older payloads.
+    const td = ord?.tradeData && typeof ord.tradeData === 'object' ? ord.tradeData : ord;
+    const symbolId = extractSymbolId(ord);
+    const volumeLots = orderVolumeLots(ord);
+    const rawPrice = (value: unknown) => {
+      const n = Number(value);
+      return Number.isFinite(n) && n > 0 ? n : undefined;
+    };
+    return {
+      orderId: Number(ord.orderId),
+      symbolId,
+      symbol:
+        td.symbolName || ord.symbolName || td.symbol || ord.symbol || (symbolId ? String(symbolId) : ''),
+      volume: volumeLots,
+      volumeLots,
+      tradeSide: extractOrderSide(ord),
+      orderType: extractOrderType(ord),
+      limitPrice: rawPrice(td.limitPrice ?? ord.limitPrice),
+      stopPrice: rawPrice(td.stopPrice ?? ord.stopPrice),
+      stopLoss: rawPrice(td.stopLoss ?? ord.stopLoss),
+      takeProfit: rawPrice(td.takeProfit ?? ord.takeProfit),
+    } as CtraderOrder;
+  });
 }
 
 export async function getPositions(ctidTraderAccountId: number, isDemo: boolean = true): Promise<CtraderPosition[]> {
@@ -1285,7 +1338,9 @@ export interface CtraderOrder {
   orderId: number;
   symbolId?: number;
   symbol: string;
+  /** Volume in lots (normalized at the reconcile boundary). */
   volume: number;
+  volumeLots?: number;
   tradeSide: 'buy' | 'sell';
   orderType: 'market' | 'limit' | 'stop' | 'stop_limit';
   limitPrice?: number;
@@ -1383,7 +1438,15 @@ export async function createNewOrder(
   if (takeProfit) payload.takeProfit = takeProfit;
   if (comment) payload.comment = comment;
 
-  const result = await authenticatedRequest(ctidTraderAccountId, PT.NEW_ORDER_REQ, payload, isDemo);
+  const result = await withBrokerTimeout(
+    authenticatedRequest(ctidTraderAccountId, PT.NEW_ORDER_REQ, payload, isDemo)
+  );
+  // The proxy resolves HTTP 200 even when the broker rejects the order
+  // (executionType ORDER_REJECTED / errorCode on a 200 body). Only a
+  // broker-confirmed fill (ORDER_FILLED) or acceptance (ORDER_ACCEPTED,
+  // pending orders) may be treated as success — anything else throws a
+  // typed error carrying the broker code/description for the classifier.
+  assertBrokerOrderConfirmed(result);
   invalidateReconcileCache(ctidTraderAccountId);
   return result;
 }
@@ -1407,6 +1470,7 @@ export async function closePosition(
     positionId,
     volume: volumeCents,
   }, isDemo);
+  assertNoBrokerExecutionError(result);
   invalidateReconcileCache(ctidTraderAccountId);
   return result;
 }
@@ -1425,6 +1489,7 @@ export async function cancelOrder(
     ctidTraderAccountId,
     orderId,
   }, isDemo);
+  assertNoBrokerExecutionError(result);
   invalidateReconcileCache(ctidTraderAccountId);
   return result;
 }
@@ -1461,6 +1526,7 @@ export async function amendPositionSltp(
   if (takeProfit !== undefined) payload.takeProfit = takeProfit;
 
   const result = await authenticatedRequest(ctidTraderAccountId, PT.AMEND_POSITION_SLTP_REQ, payload, isDemo);
+  assertNoBrokerExecutionError(result);
   invalidateReconcileCache(ctidTraderAccountId);
   return result;
 }
@@ -1501,6 +1567,7 @@ export async function amendOrder(
   if (expirationTimestamp !== undefined) payload.expirationTimestamp = expirationTimestamp;
 
   const result = await authenticatedRequest(ctidTraderAccountId, PT.AMEND_ORDER_REQ, payload, isDemo);
+  assertNoBrokerExecutionError(result);
   invalidateReconcileCache(ctidTraderAccountId);
   return result;
 }
@@ -1657,6 +1724,7 @@ export function clearCtraderCaches(): void {
   accountsCache = null;
   reconcileCache.clear();
   symbolsListCache.clear();
+  symbolByIdCache.clear();
 }
 
 export async function getCachedSymbolsList(ctidTraderAccountId: number, isDemo: boolean = true): Promise<any[]> {
@@ -1665,6 +1733,57 @@ export async function getCachedSymbolsList(ctidTraderAccountId: number, isDemo: 
   const symbols = await getSymbolsList(ctidTraderAccountId, isDemo);
   symbolsListCache.set(ctidTraderAccountId, { at: Date.now(), symbols });
   return symbols;
+}
+
+const symbolByIdCache = new Map<string, any>();
+const symbolByIdKey = (ctidTraderAccountId: number, isDemo: boolean, symbolId: number) =>
+  `${ctidTraderAccountId}:${isDemo ? 1 : 0}:${symbolId}`;
+
+/**
+ * Fetch one symbol by id (ProtoOASymbolByIdReq) and cache it. Used when a
+ * held position/pending order references a symbol that is not in the loaded
+ * symbols list yet, so the UI can show its real name (and lot limits)
+ * instead of falling back to the raw id. Returns null on any failure —
+ * callers keep showing the `#id` fallback.
+ */
+export async function getSymbolById(
+  ctidTraderAccountId: number,
+  symbolId: number,
+  isDemo: boolean = true
+): Promise<NormalizedCtraderSymbol | null> {
+  const id = Number(symbolId);
+  if (!Number.isFinite(id) || id <= 0) return null;
+  const key = symbolByIdKey(ctidTraderAccountId, isDemo, id);
+  const cached = symbolByIdCache.get(key);
+  if (cached) return normalizeCtraderSymbol(cached);
+
+  const listHit = symbolsListCache.get(ctidTraderAccountId)?.symbols.find(
+    (s: any) => Number(s?.symbolId ?? s?.id) === id
+  );
+  if (listHit) {
+    symbolByIdCache.set(key, listHit);
+    return normalizeCtraderSymbol(listHit);
+  }
+
+  try {
+    const data = await authenticatedRequest(
+      ctidTraderAccountId,
+      PT.SYMBOL_BY_ID_REQ,
+      { ctidTraderAccountId, symbolId: id },
+      isDemo,
+      { allowEnvironmentFallback: true }
+    );
+    const raw = Array.isArray(data?.symbol) ? data.symbol[0] : (data?.symbol ?? data);
+    if (!raw || typeof raw !== 'object' || Number(raw.symbolId ?? raw.id) !== id) return null;
+    symbolByIdCache.set(key, raw);
+    const entry = symbolsListCache.get(ctidTraderAccountId);
+    if (entry && !entry.symbols.some((s: any) => Number(s?.symbolId ?? s?.id) === id)) {
+      entry.symbols = [...entry.symbols, raw];
+    }
+    return normalizeCtraderSymbol(raw);
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchCtraderCandles(

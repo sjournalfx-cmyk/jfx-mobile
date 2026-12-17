@@ -3,6 +3,7 @@ import { X } from 'lucide-react';
 import { useToast } from '../ui/Toast';
 import { haptic } from '../../lib/haptics';
 import { notifyPositionClosed, handleExecutionFailure } from '../../lib/tradingNotifications';
+import { symbolNameFor } from '../../lib/ctraderOrders';
 import { useCtraderSpots } from '../../hooks/useCtraderSpots';
 import { requestCtraderAutoSync } from '../../hooks/useCtraderAutoSync';
 import { calculateLivePositionProfit } from '../../lib/ctraderPnl';
@@ -200,7 +201,8 @@ export const CtraderPositionsCard: React.FC<CtraderPositionsCardProps> = ({
       ) : (
         <div className="space-y-2">
           {positions.map((pos) => {
-            const digits = digitsForSymbol(Number(pos.symbolId), pos.symbol, symbols);
+            const displayName = symbolNameFor(pos, symbols);
+            const digits = digitsForSymbol(Number(pos.symbolId), displayName, symbols);
             const tick = ticks[String(pos.symbolId)];
             const isBuy = pos.tradeSide === 'buy';
             const {
@@ -215,7 +217,7 @@ export const CtraderPositionsCard: React.FC<CtraderPositionsCardProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
-                      <span className="text-[15px] font-black text-white truncate">{pos.symbol}</span>
+                      <span className="text-[15px] font-black text-white truncate">{displayName}</span>
                       <span
                         className={`text-[10px] font-black px-1.5 py-0.5 rounded ${
                           isBuy ? 'bg-[#5b8def]/15 text-[#5b8def]' : 'bg-[#e5484d]/15 text-[#e5484d]'

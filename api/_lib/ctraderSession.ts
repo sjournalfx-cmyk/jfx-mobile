@@ -56,9 +56,21 @@ export function openCtraderSession(
     const send = (payloadType: number, payload: Record<string, any>): Promise<any> =>
       new Promise((res, rej) => {
         const clientMsgId = `api_${++msgId}_${Date.now()}`;
-        pending.set(clientMsgId, { resolve: res, reject: rej });
-      ws.send(JSON.stringify({ clientMsgId, payloadType, payload }));
-    });
+        // Per-request timeout: a broker that never answers must fail the
+        // request instead of hanging the HTTP call (and its caller) forever.
+        const timer = setTimeout(() => {
+          pending.delete(clientMsgId);
+          const err = new Error('cTrader request timed out') as Error & { code?: string; description?: string };
+          err.code = 'ORDER_TIMEOUT';
+          err.description = err.message;
+          rej(err);
+        }, timeoutMs);
+        pending.set(clientMsgId, {
+          resolve: (v: any) => { clearTimeout(timer); res(v); },
+          reject: (e: any) => { clearTimeout(timer); rej(e); },
+        });
+        ws.send(JSON.stringify({ clientMsgId, payloadType, payload }));
+      });
 
     const onEvent = (listener: (payloadType: number, payload: Record<string, any>) => void) => {
       eventListeners.add(listener);
@@ -73,7 +85,10 @@ export function openCtraderSession(
           pending.delete(msg.clientMsgId);
           if (msg.payloadType === 2142) {
             const desc = msg.payload?.description || msg.payload?.errorCode || 'cTrader Error';
-            p.reject(new Error(desc));
+            const err = new Error(desc) as Error & { code?: string; description?: string };
+            err.code = msg.payload?.errorCode !== undefined ? String(msg.payload.errorCode) : undefined;
+            err.description = desc;
+            p.reject(err);
           } else {
             p.resolve(msg.payload);
           }

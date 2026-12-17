@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useMemo } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { X } from 'lucide-react';
 import { haptic } from '../../lib/haptics';
 import { CtraderPositionRow } from '../CtraderPositionRow';
 import { useCtraderSpots } from '../../hooks/useCtraderSpots';
 import { requestCtraderAutoSync } from '../../hooks/useCtraderAutoSync';
 import { calculateLivePositionProfit } from '../../lib/ctraderPnl';
-import { notifyPositionClosed, notifyPositionModified, notifyMarginWarning, handleExecutionFailure } from '../../lib/tradingNotifications';
+import { describePendingOrder, extractSymbolId, symbolNameFor } from '../../lib/ctraderOrders';
+import { notifyPositionClosed, notifyPositionModified, notifyOrderCancelled, notifyMarginWarning, handleExecutionFailure } from '../../lib/tradingNotifications';
 import type { CtraderQuoteSymbol } from '../../hooks/useCtraderSymbols';
 import { refreshCtraderLive, useCtraderLive } from '../../lib/ctraderLiveStore';
 
@@ -14,16 +16,6 @@ interface CtraderAccountCardProps {
   symbols?: CtraderQuoteSymbol[];
   onGoConnect?: () => void;
 }
-
-const symbolNameFor = (p: { symbol?: unknown; symbolId?: unknown }, symbols: CtraderQuoteSymbol[]): string => {
-  if (typeof p.symbol === 'string' && p.symbol && Number.isNaN(Number(p.symbol))) return p.symbol;
-  const targetId = p.symbolId !== undefined ? p.symbolId : p.symbol;
-  if (targetId !== undefined && targetId !== null) {
-    const found = symbols.find((s) => String(s.symbolId) === String(targetId));
-    if (found?.symbolName) return found.symbolName;
-  }
-  return p.symbol ? String(p.symbol) : 'Unknown';
-};
 
 const digitsFor = (symbolId: number, symbols: CtraderQuoteSymbol[]): number | undefined => {
   const d = Number(symbols.find((s) => Number(s.symbolId) === Number(symbolId))?.digits);
@@ -54,6 +46,50 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
   const isLoading = numericAccountId !== null && live === null;
   const error = live?.error ?? null;
 
+  // Symbols referenced by held positions/orders but missing from the loaded
+  // list (e.g. pending orders carrying tradeData.symbolId) are fetched by
+  // id and cached locally, so rows never render "UNKNOWN" for a known id.
+  const [extraSymbols, setExtraSymbols] = useState<Record<number, CtraderQuoteSymbol>>({});
+  const attemptedSymbolIds = useRef<Set<number>>(new Set());
+  const displaySymbols = useMemo(() => {
+    const known = new Set(symbols.map((s) => Number(s.symbolId)));
+    const extra = Object.values(extraSymbols).filter((s) => !known.has(Number(s.symbolId)));
+    return extra.length > 0 ? [...symbols, ...extra] : symbols;
+  }, [symbols, extraSymbols]);
+
+  useEffect(() => {
+    if (numericAccountId === null) return;
+    const missing = [...positions, ...orders]
+      .map((o: any) => extractSymbolId(o))
+      .filter(
+        (id): id is number =>
+          id !== undefined &&
+          !displaySymbols.some((s) => Number(s.symbolId) === id) &&
+          !attemptedSymbolIds.current.has(id)
+      );
+    if (missing.length === 0) return;
+    missing.forEach((id) => attemptedSymbolIds.current.add(id));
+    let alive = true;
+    void (async () => {
+      try {
+        const svc = await import('../../services/ctraderService');
+        for (const id of missing) {
+          const sym = await svc.getSymbolById(numericAccountId, id, isDemo);
+          if (sym && alive) {
+            setExtraSymbols((prev) =>
+              prev[sym.symbolId] ? prev : { ...prev, [sym.symbolId]: sym as CtraderQuoteSymbol }
+            );
+          }
+        }
+      } catch {
+        /* offline: rows keep the #id fallback */
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [positions, orders, numericAccountId, isDemo, displaySymbols]);
+
   const refreshPositions = useCallback(async () => {
     if (numericAccountId === null) return;
     await refreshCtraderLive(numericAccountId, isDemo, true);
@@ -62,7 +98,7 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
   const handleClosePosition = useCallback(
     async (pos: any) => {
       if (numericAccountId === null) throw new Error('No cTrader account selected.');
-      const sName = symbolNameFor(pos, symbols);
+      const sName = symbolNameFor(pos, displaySymbols);
       try {
         const svc = await import('../../services/ctraderService');
         await svc.closePosition(numericAccountId, Number(pos.positionId), Number(pos.volume) || 0, isDemo);
@@ -80,13 +116,13 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
         handleExecutionFailure(e, { symbol: sName });
       }
     },
-    [numericAccountId, isDemo, refreshPositions, symbols]
+    [numericAccountId, isDemo, refreshPositions, displaySymbols]
   );
 
   const handleSaveSltp = useCallback(
     async (pos: any, stopLoss?: number, takeProfit?: number) => {
       if (numericAccountId === null) throw new Error('No cTrader account selected.');
-      const sName = symbolNameFor(pos, symbols);
+      const sName = symbolNameFor(pos, displaySymbols);
       try {
         const svc = await import('../../services/ctraderService');
         await svc.amendPositionSltp(numericAccountId, Number(pos.positionId), { stopLoss, takeProfit, isDemo });
@@ -101,15 +137,46 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
         handleExecutionFailure(e, { symbol: sName });
       }
     },
-    [numericAccountId, isDemo, refreshPositions, symbols]
+    [numericAccountId, isDemo, refreshPositions, displaySymbols]
+  );
+
+  const [cancellingOrderId, setCancellingOrderId] = useState<number | null>(null);
+
+  const handleCancelOrder = useCallback(
+    async (order: any) => {
+      if (numericAccountId === null) return;
+      const display = describePendingOrder(order, displaySymbols);
+      if (display.orderId === undefined || cancellingOrderId !== null) return;
+      setCancellingOrderId(display.orderId);
+      try {
+        try {
+          haptic.selection();
+        } catch {}
+        const svc = await import('../../services/ctraderService');
+        await svc.cancelOrder(numericAccountId, display.orderId, isDemo);
+        notifyOrderCancelled({ symbol: display.symbolName, orderId: display.orderId });
+        await refreshPositions();
+      } catch (e: any) {
+        handleExecutionFailure(e, { symbol: display.symbolName });
+      } finally {
+        setCancellingOrderId(null);
+      }
+    },
+    [numericAccountId, isDemo, refreshPositions, displaySymbols, cancellingOrderId]
   );
 
   const heldKey = useMemo(
     () =>
-      [...new Set(positions.map((p) => Number(p.symbolId)).filter((n) => Number.isFinite(n)))]
+      [
+        ...new Set(
+          [...positions, ...orders]
+            .map((p: any) => extractSymbolId(p))
+            .filter((n): n is number => n !== undefined)
+        ),
+      ]
         .sort((a, b) => a - b)
         .join(','),
-    [positions]
+    [positions, orders]
   );
   // Live spot ticks for all held symbols — used for real-time P/L in rows.
   const heldIds = useMemo(() => (heldKey === '' ? [] : heldKey.split(',').map(Number)), [heldKey]);
@@ -120,13 +187,14 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
   const liveFloatingTotal = useMemo(() => {
     let total = 0;
     for (const pos of positions) {
-      const symDigits = digitsFor(Number(pos.symbolId), symbols) ?? 5;
-      const tick = spotTicks[String(pos.symbolId)];
+      const posSymbolId = extractSymbolId(pos);
+      const symDigits = (posSymbolId !== undefined ? digitsFor(posSymbolId, displaySymbols) : undefined) ?? 5;
+      const tick = posSymbolId !== undefined ? spotTicks[String(posSymbolId)] : undefined;
       const res = calculateLivePositionProfit(pos, tick?.bid, tick?.ask, symDigits);
       total += res.floating;
     }
     return total;
-  }, [positions, spotTicks, symbols]);
+  }, [positions, spotTicks, displaySymbols]);
   const equity = positions.length > 0 ? balance + liveFloatingTotal : Number(trader?.equity ?? (account as any)?.equity ?? 0);
   const margin = Number(trader?.margin ?? 0);
 
@@ -216,13 +284,14 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
               ) : (
                 <div className="max-h-[320px] overflow-y-auto custom-scrollbar">
                   {positions.map((p, idx) => {
-                    const tick = spotTicks[String(p.symbolId)];
+                    const posSymbolId = extractSymbolId(p);
+                    const tick = posSymbolId !== undefined ? spotTicks[String(posSymbolId)] : undefined;
                     return (
                       <CtraderPositionRow
                         key={`pos_${p.positionId ?? idx}`}
                         position={p}
-                        symbolName={symbolNameFor(p, symbols)}
-                        digits={digitsFor(Number(p.symbolId), symbols)}
+                        symbolName={symbolNameFor(p, displaySymbols)}
+                        digits={posSymbolId !== undefined ? digitsFor(posSymbolId, displaySymbols) : undefined}
                         liveBid={tick?.bid}
                         liveAsk={tick?.ask}
                         onClose={handleClosePosition}
@@ -232,20 +301,29 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
                   })}
                   {orders.length > 0 && <p className="text-[10px] font-semibold text-zinc-500 pt-2 pb-0.5">Pending ({orders.length})</p>}
                   {orders.map((o: any, idx: number) => {
-                    const trigger = o.limitPrice ?? o.stopPrice;
+                    const display = describePendingOrder(o, displaySymbols);
+                    const isCancelling = display.orderId !== undefined && cancellingOrderId === display.orderId;
                     return (
-                      <div key={`ord_${o.orderId ?? idx}`} className="flex items-center justify-between py-2 border-b border-white/5 last:border-0">
+                      <div key={`ord_${display.orderId ?? idx}`} className="flex items-center justify-between py-2 border-b border-white/5 last:border-0">
                         <div className="min-w-0 pr-3 flex-1">
                           <h3 className="text-[13px] font-bold uppercase tracking-tight leading-tight text-white truncate">
-                            {symbolNameFor(o, symbols)}
+                            {display.symbolName}
                           </h3>
-                          <p className="text-[11px] leading-tight mt-0.5 text-zinc-500 capitalize">
-                            {o.tradeSide === 'sell' ? 'Sell' : 'Buy'} {String(o.orderType || '').replace('_', ' ')} · {Number(o.volume || 0).toFixed(2)}
+                          <p className="text-[11px] leading-tight mt-0.5 text-zinc-500">
+                            {display.summary}
                           </p>
                         </div>
-                        <span className="text-[11px] font-semibold tabular-nums text-zinc-500 shrink-0">
-                          {trigger !== undefined ? `@ ${trigger}` : 'Market'}
-                        </span>
+                        {display.orderId !== undefined && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCancelOrder(o)}
+                            disabled={isCancelling}
+                            aria-label={`Cancel pending ${display.symbolName} order`}
+                            className="h-8 min-w-[32px] px-2 grid place-items-center rounded-lg bg-white/[0.06] text-zinc-400 active:scale-95 transition-all disabled:opacity-50 shrink-0 touch-manipulation"
+                          >
+                            {isCancelling ? '…' : <X size={14} />}
+                          </button>
+                        )}
                       </div>
                     );
                   })}

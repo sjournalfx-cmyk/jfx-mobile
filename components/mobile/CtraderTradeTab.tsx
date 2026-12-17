@@ -11,6 +11,9 @@ import {
   notifyTradeContextBusy,
   syncNativeLockChangeNotifications,
 } from '../../lib/tradingNotifications';
+import { formatWirePrice, resolveOrderOutcome } from '../../lib/ctraderOrders';
+import { validateOrderPrecheck } from '../../lib/orderPrecheck';
+import { useCtraderLive } from '../../lib/ctraderLiveStore';
 import { useCtraderSymbols, type CtraderQuoteSymbol } from '../../hooks/useCtraderSymbols';
 import {
   bumpLockStat,
@@ -105,6 +108,9 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
   const isLoadingSymbols = isLoadingProp ?? fallback.isLoading;
   const symbolsError = symbolsErrorProp ?? fallback.error;
   const refreshSymbols = onRefreshSymbols ?? fallback.reload;
+
+  // Live account state for the pre-send margin check (free margin/leverage).
+  const live = useCtraderLive(numericAccountId, isDemo);
 
   // Controlled selection when provided; otherwise internal state.
   const [internalSymbolId, setInternalSymbolId] = useState<number | null>(null);
@@ -339,24 +345,94 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
         const tp = takeProfit.trim() === '' ? undefined : Number(takeProfit);
         if (sl !== undefined && !Number.isFinite(sl)) throw new Error('Stop loss must be a valid price.');
         if (tp !== undefined && !Number.isFinite(tp)) throw new Error('Take profit must be a valid price.');
-        await svc.createNewOrder(numericAccountId, Number(symbolId), side, volume, {
+
+        // Client-side pre-check (broker stays authoritative): block volume
+        // outside the symbol's min/max/step or margin clearly above the
+        // account's free margin, with the same messages as broker rejects.
+        const symbolForCheck =
+          activeSymbol?.minVolumeLots !== undefined ||
+          activeSymbol?.maxVolumeLots !== undefined ||
+          activeSymbol?.stepVolumeLots !== undefined
+            ? activeSymbol
+            : ((await svc.getSymbolById(numericAccountId, Number(symbolId), isDemo)) ?? activeSymbol);
+        const liveTrader: any = live?.trader ?? null;
+        const liveAccount: any = live?.account ?? null;
+        const liveEquity = Number(liveTrader?.equity ?? liveAccount?.equity);
+        const liveMargin = Number(liveTrader?.margin ?? liveAccount?.margin);
+        const freeMargin =
+          Number.isFinite(liveEquity) && Number.isFinite(liveMargin) && (liveTrader || liveAccount)
+            ? liveEquity - liveMargin
+            : Number.isFinite(Number(liveAccount?.freeMargin))
+              ? Number(liveAccount.freeMargin)
+              : null;
+        const leverage = liveTrader?.leverageInCents ? Number(liveTrader.leverageInCents) / 100 : null;
+        const entryRaw = side === 'buy' ? ask : bid;
+        const entryHuman =
+          entryRaw !== null && entryRaw !== undefined && resolvedDigits !== null
+            ? toDisplayPrice(entryRaw, resolvedDigits)
+            : null;
+        const precheck = validateOrderPrecheck({
+          volumeLots: volume,
+          symbolName: activeSymbol?.symbolName,
+          symbol: symbolForCheck,
+          freeMargin,
+          entryPrice: entryHuman,
+          leverage,
+          depositAsset: liveTrader?.depositAsset || liveAccount?.currency || 'USD',
+        });
+        if (!precheck.ok) {
+          setLastResult(precheck.message);
+          handleExecutionFailure(
+            { code: precheck.code, description: precheck.message },
+            {
+              symbol: activeSymbol?.symbolName,
+              volume,
+              minVolume: symbolForCheck?.minVolumeLots,
+              maxVolume: symbolForCheck?.maxVolumeLots,
+              stepVolume: symbolForCheck?.stepVolumeLots,
+            }
+          );
+          return;
+        }
+
+        const result = await svc.createNewOrder(numericAccountId, Number(symbolId), side, volume, {
           stopLoss: sl,
           takeProfit: tp,
           isDemo,
           comment: 'jfx-mobile',
         });
+        // createNewOrder only resolves on a broker-confirmed fill/acceptance
+        // (it throws typed errors on rejection/timeout). Still, claim
+        // "Position Opened" only when this response confirms the fill.
+        const outcome = resolveOrderOutcome(result);
         const currentPrice = side === 'buy' ? ask : bid;
         const currentHuman = currentPrice !== null && currentPrice !== undefined && resolvedDigits !== null ? toDisplayPrice(currentPrice, resolvedDigits) : null;
         const currentPriceFormatted = currentHuman !== null && resolvedDigits !== null ? currentHuman.toFixed(resolvedDigits) : undefined;
-        notifyPositionOpened({
-          symbol: activeSymbol?.symbolName ?? `#${symbolId}`,
-          side,
-          volume,
-          price: currentPriceFormatted,
-        });
-        const msg = `${side === 'buy' ? 'Buy' : 'Sell'} ${volume.toFixed(2)} ${activeSymbol?.symbolName ?? ''} placed`;
-        setLastResult(msg);
-        void refreshFills();
+        const symbolLabel = activeSymbol?.symbolName ?? `#${symbolId}`;
+        if (outcome.status === 'filled') {
+          notifyPositionOpened({
+            symbol: symbolLabel,
+            side,
+            volume,
+            price:
+              (outcome.executionPrice !== undefined
+                ? formatWirePrice(outcome.executionPrice, resolvedDigits ?? 5)
+                : undefined) ?? currentPriceFormatted,
+            positionId: outcome.positionId,
+            dealId: outcome.dealId,
+          });
+          setLastResult(`${side === 'buy' ? 'Buy' : 'Sell'} ${volume.toFixed(2)} ${activeSymbol?.symbolName ?? ''} placed`);
+          void refreshFills();
+        } else if (outcome.status === 'accepted' || outcome.status === 'amended') {
+          // Broker accepted but has not (yet) confirmed a fill — the pushed
+          // execution event fires "Position Opened" if/when it fills.
+          setLastResult(`${side === 'buy' ? 'Buy' : 'Sell'} ${volume.toFixed(2)} ${activeSymbol?.symbolName ?? ''} accepted — awaiting fill`);
+        } else {
+          handleExecutionFailure(
+            { code: outcome.errorCode, description: outcome.description },
+            { symbol: symbolLabel, volume }
+          );
+        }
       } catch (e: any) {
         const msg = e?.message || 'Order failed. Check connection and retry.';
         setLastResult(msg);
@@ -374,12 +450,18 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
           );
           return;
         }
-        handleExecutionFailure(e, { symbol: activeSymbol?.symbolName, volume });
+        handleExecutionFailure(e, {
+          symbol: activeSymbol?.symbolName,
+          volume,
+          minVolume: activeSymbol?.minVolumeLots,
+          maxVolume: activeSymbol?.maxVolumeLots,
+          stepVolume: activeSymbol?.stepVolumeLots,
+        });
       } finally {
         setIsPlacing(null);
       }
     },
-    [numericAccountId, symbolId, volume, stopLoss, takeProfit, isDemo, isDemoMode, activeSymbol, addToast, locks, fillsToday, portfolioId, timezone, refreshFills, isPlacing, ask, bid, resolvedDigits]
+    [numericAccountId, symbolId, volume, stopLoss, takeProfit, isDemo, isDemoMode, activeSymbol, addToast, locks, fillsToday, portfolioId, timezone, refreshFills, isPlacing, ask, bid, resolvedDigits, live]
   );
 
   if (numericAccountId === null) {

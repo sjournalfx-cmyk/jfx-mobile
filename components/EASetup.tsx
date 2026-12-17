@@ -23,6 +23,7 @@ import { hasActiveSession as hasCtraderSession, hasLoggedOut as hasCtraderLogged
 import { requestCtraderAutoSync } from '../hooks/useCtraderAutoSync';
 import { persistentGetSync, persistentSet } from '../lib/persistentStore';
 import { getPipSize } from '../lib/tradeDirectionRepair';
+import { describePendingOrder, symbolNameFor } from '../lib/ctraderOrders';
 import { parseMTTradeCSV } from '../lib/trade-import';
 import { isNative } from '../lib/capacitor';
 import { useToast } from './ui/Toast';
@@ -1618,19 +1619,10 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
     const [bulkProgress, setBulkProgress] = useState({ done: 0, total: 0 });
     const [bulkResult, setBulkResult] = useState<string | null>(null);
 
-    const getSymbolName = (d: any) => {
-        if (d.symbol && isNaN(Number(d.symbol))) {
-            return d.symbol;
-        }
-        const targetId = d.symbolId !== undefined ? d.symbolId : d.symbol;
-        if (targetId !== undefined && targetId !== null) {
-            const found = symbolsList.find(s => s.symbolId.toString() === targetId.toString());
-            if (found && found.symbolName) {
-                return found.symbolName;
-            }
-        }
-        return d.symbol || 'Unknown';
-    };
+    // Shared resolver: reads symbol ids from every payload shape
+    // (incl. tradeData.symbolId), compares as numbers, and shows "#id"
+    // instead of "Unknown" when the symbol is not loaded yet.
+    const getSymbolName = (d: any) => symbolNameFor(d, symbolsList);
 
 
     const buildDealTrade = (deal: any): Trade => {
@@ -2678,16 +2670,13 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                                                                             <p className="text-[10px] font-semibold text-zinc-500 pt-2 pb-0.5">Pending ({pendingOrders.length})</p>
                                                                         )}
                                                                         {pendingOrders.map((o: any, idx: number) => {
-                                                                            const trigger = o.limitPrice ?? o.stopPrice;
+                                                                            const display = describePendingOrder(o, symbolsList);
                                                                             return (
-                                                                                <div key={`ord_${o.orderId ?? idx}`} className="flex items-center justify-between py-2 border-b border-white/5 last:border-0">
+                                                                                <div key={`ord_${display.orderId ?? idx}`} className="flex items-center justify-between py-2 border-b border-white/5 last:border-0">
                                                                                     <div className="min-w-0 pr-3 flex-1">
-                                                                                        <h3 className="text-[13px] font-bold uppercase tracking-tight leading-tight text-white truncate">{getSymbolName(o)}</h3>
-                                                                                        <p className="text-[11px] leading-tight mt-0.5 text-zinc-500 capitalize">{o.tradeSide === 'sell' ? 'Sell' : 'Buy'} {String(o.orderType || '').replace('_', ' ')} · {Number(o.volume || 0).toFixed(2)}</p>
+                                                                                        <h3 className="text-[13px] font-bold uppercase tracking-tight leading-tight text-white truncate">{display.symbolName}</h3>
+                                                                                        <p className="text-[11px] leading-tight mt-0.5 text-zinc-500">{display.summary}</p>
                                                                                     </div>
-                                                                                    <span className="text-[11px] font-semibold tabular-nums text-zinc-500 shrink-0">
-                                                                                        {trigger !== undefined ? `@ ${trigger}` : 'Market'}
-                                                                                    </span>
                                                                                 </div>
                                                                             );
                                                                         })}

@@ -1,10 +1,17 @@
 import { useEffect, useState } from 'react';
+import { normalizeCtraderSymbol } from '../lib/ctraderOrders';
 
 export interface CtraderQuoteSymbol {
   symbolId: number;
   symbolName: string;
   digits?: number;
   description?: string;
+  /** Units per 1.0 lot from the broker symbol definition. */
+  lotSize?: number;
+  /** Volume limits in lots (converted from the broker's cents fields). */
+  minVolumeLots?: number;
+  maxVolumeLots?: number;
+  stepVolumeLots?: number;
 }
 
 interface UseCtraderSymbolsResult {
@@ -42,13 +49,8 @@ const loadSymbols = (accountId: number, forceAccounts: boolean = false): Promise
 
     const list = await svc.getCachedSymbolsList(accountId, demo);
     const symbols: CtraderQuoteSymbol[] = (list || [])
-      .map((s: any) => ({
-        symbolId: Number(s.symbolId ?? s.id),
-        symbolName: String(s.symbolName ?? s.name ?? `ID ${s.symbolId ?? s.id}`),
-        digits: s.digits !== undefined ? Number(s.digits) : undefined,
-        description: s.description ? String(s.description) : undefined,
-      }))
-      .filter((s: CtraderQuoteSymbol) => Number.isFinite(s.symbolId) && s.symbolName)
+      .map((s: any) => normalizeCtraderSymbol(s))
+      .filter((s): s is NonNullable<typeof s> => s !== null)
       .sort((a: CtraderQuoteSymbol, b: CtraderQuoteSymbol) => a.symbolName.localeCompare(b.symbolName));
 
     const entry: SymbolsCacheEntry = { symbols, isDemo: demo, at: Date.now() };

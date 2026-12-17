@@ -11,6 +11,9 @@ import {
   notifyTradeContextBusy,
   syncNativeLockChangeNotifications,
 } from '../../lib/tradingNotifications';
+import { formatWirePrice, resolveOrderOutcome, type NormalizedCtraderSymbol } from '../../lib/ctraderOrders';
+import { validateOrderPrecheck } from '../../lib/orderPrecheck';
+import { useCtraderLive } from '../../lib/ctraderLiveStore';
 import {
   bumpLockStat,
   countOpensToday,
@@ -51,6 +54,9 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
     const n = Number(ctidAccountId);
     return Number.isFinite(n) && n > 0 ? n : null;
   }, [ctidAccountId]);
+
+  // Live account state for the pre-send margin check (free margin/leverage).
+  const live = useCtraderLive(numericAccountId, isDemo);
 
   // Volume / Lot size state
   const [volume, setVolume] = useState<number>(() => {
@@ -228,25 +234,88 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
       }
 
       setIsPlacing(side);
+      let checkedSymbol: NormalizedCtraderSymbol | null = null;
       try {
         try {
           haptic.selection();
         } catch {}
 
         const svc = await import('../../services/ctraderService');
-        await svc.createNewOrder(numericAccountId, Number(symbolId), side, volume, {
+
+        // Client-side pre-check (broker stays authoritative): symbol volume
+        // limits + free-margin estimate, same messages as broker rejects.
+        checkedSymbol = await svc.getSymbolById(numericAccountId, Number(symbolId), isDemo);
+        const liveTrader: any = live?.trader ?? null;
+        const liveAccount: any = live?.account ?? null;
+        const liveEquity = Number(liveTrader?.equity ?? liveAccount?.equity);
+        const liveMargin = Number(liveTrader?.margin ?? liveAccount?.margin);
+        const freeMargin =
+          Number.isFinite(liveEquity) && Number.isFinite(liveMargin) && (liveTrader || liveAccount)
+            ? liveEquity - liveMargin
+            : Number.isFinite(Number(liveAccount?.freeMargin))
+              ? Number(liveAccount.freeMargin)
+              : null;
+        const leverage = liveTrader?.leverageInCents ? Number(liveTrader.leverageInCents) / 100 : null;
+        const entryRaw = side === 'buy' ? rawAsk : rawBid;
+        const entryPrice =
+          entryRaw !== null && entryRaw !== undefined && Number.isFinite(entryRaw)
+            ? entryRaw / divisor
+            : lastBar && Number.isFinite(lastBar.close)
+              ? lastBar.close
+              : null;
+        const precheck = validateOrderPrecheck({
+          volumeLots: volume,
+          symbolName,
+          symbol: checkedSymbol,
+          freeMargin,
+          entryPrice,
+          leverage,
+          depositAsset: liveTrader?.depositAsset || liveAccount?.currency || 'USD',
+        });
+        if (!precheck.ok) {
+          handleExecutionFailure(
+            { code: precheck.code, description: precheck.message },
+            {
+              symbol: symbolName,
+              volume,
+              minVolume: checkedSymbol?.minVolumeLots,
+              maxVolume: checkedSymbol?.maxVolumeLots,
+              stepVolume: checkedSymbol?.stepVolumeLots,
+            }
+          );
+          return;
+        }
+
+        const result = await svc.createNewOrder(numericAccountId, Number(symbolId), side, volume, {
           isDemo,
           comment: 'jfx-mobile',
         });
 
+        // createNewOrder only resolves on broker confirmation (throws typed
+        // errors on rejection/timeout). Claim the fill only when confirmed;
+        // an accepted-but-unfilled response leaves the toast to the pushed
+        // execution event.
+        const outcome = resolveOrderOutcome(result);
         const priceStr = side === 'buy' ? buyPriceDisplay : sellPriceDisplay;
-        notifyPositionOpened({
-          symbol: symbolName,
-          side,
-          volume,
-          price: priceStr,
-        });
-        void refreshFills();
+        if (outcome.status === 'filled') {
+          notifyPositionOpened({
+            symbol: symbolName,
+            side,
+            volume,
+            price:
+              (outcome.executionPrice !== undefined
+                ? formatWirePrice(outcome.executionPrice, digits)
+                : undefined) ?? priceStr,
+            positionId: outcome.positionId,
+            dealId: outcome.dealId,
+          });
+          void refreshFills();
+        } else if (outcome.status === 'rejected' || outcome.status === 'unknown') {
+          handleExecutionFailure(
+            { code: outcome.errorCode, description: outcome.description },
+            { symbol: symbolName, volume }
+          );
+        }
       } catch (err: any) {
         if (err?.code === 'locked_by_rule' || err?.data?.error === 'locked_by_rule') {
           notifyLockBlock(
@@ -262,7 +331,13 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
           );
           return;
         }
-        handleExecutionFailure(err, { symbol: symbolName, volume });
+        handleExecutionFailure(err, {
+          symbol: symbolName,
+          volume,
+          minVolume: checkedSymbol?.minVolumeLots,
+          maxVolume: checkedSymbol?.maxVolumeLots,
+          stepVolume: checkedSymbol?.stepVolumeLots,
+        });
       } finally {
         setIsPlacing(null);
       }
@@ -283,6 +358,12 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
       symbolName,
       addToast,
       refreshFills,
+      live,
+      rawAsk,
+      rawBid,
+      divisor,
+      digits,
+      lastBar,
     ]
   );
 
