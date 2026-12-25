@@ -148,7 +148,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete }) => {
 
   return (
     <div className={`fixed inset-0 z-[200] flex flex-col items-center justify-start overflow-y-auto ${containerBg} ${textColor} font-sans`}>
-      <div className="w-full max-w-6xl px-6 pt-[max(2.75rem,env(safe-area-inset-top))] pb-[max(5.5rem,calc(env(safe-area-inset-bottom)+4.5rem))] lg:py-20 flex flex-col min-h-full">
+      <div className="w-full max-w-6xl px-6 pt-[max(3.25rem,calc(env(safe-area-inset-top)+1.25rem))] pb-[max(6.25rem,calc(env(safe-area-inset-bottom)+5rem))] lg:py-20 flex flex-col min-h-full">
 
         {/* Header Navigation */}
         <div className="flex items-center justify-between gap-2 mb-6 lg:mb-12">

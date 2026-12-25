@@ -3254,7 +3254,7 @@ ${strategyProfile.whyITrade}`;
                     }
                   }}
                   placeholder={inputPlaceholder}
-                  className={`min-w-0 flex-1 resize-none overflow-y-auto bg-transparent px-2 py-2.5 leading-5 max-h-[140px] focus:outline-none text-sm ${
+                  className={`min-w-0 flex-1 resize-none overflow-y-auto no-scrollbar bg-transparent px-2 py-2.5 leading-5 max-h-[140px] focus:outline-none text-sm ${
                     isDarkMode ? 'text-white placeholder-zinc-500' : 'text-slate-900 placeholder-slate-400'
                   }`}
                   aria-label="Chat input"
@@ -3267,7 +3267,7 @@ ${strategyProfile.whyITrade}`;
                     scale: [1, 1.06, 1],
                   } : {}}
                   transition={{ repeat: Infinity, duration: 1.4 }}
-                  className={`shrink-0 flex items-center justify-center w-10 h-10 rounded-full transition-colors ${
+                  className={`shrink-0 flex items-center justify-center w-11 h-11 rounded-full transition-colors ${
                     isRecording || isTranscribing
                       ? (isDarkMode ? 'text-[#FF4F01] bg-[#FF4F01]/15' : 'text-[#FF4F01] bg-orange-50')
                       : (isDarkMode ? 'text-zinc-400 hover:text-zinc-200' : 'text-slate-500 hover:text-slate-800')
@@ -3275,7 +3275,7 @@ ${strategyProfile.whyITrade}`;
                   title={isTranscribing ? "Processing voice note..." : (isRecording ? "Stop voice note recording" : "Record a voice note")}
                   aria-label={isTranscribing ? "Processing voice note" : (isRecording ? "Stop voice note recording" : "Record a voice note")}
                 >
-                  {isTranscribing ? <Loader2 size={20} className="animate-spin" /> : <Mic size={20} strokeWidth={1.9} />}
+                  {isTranscribing ? <Loader2 size={22} className="animate-spin" /> : <Mic size={22} strokeWidth={1.9} />}
                 </motion.button>
 
                 {isRecording && (
@@ -3325,9 +3325,9 @@ ${strategyProfile.whyITrade}`;
                   aria-label={isGenerating ? "Stop Generating" : "Send Message"}
                 >
                   {isGenerating ? (
-                    <Square size={14} className="fill-white text-white rounded-[2px]" />
+                    <Square size={15} className="fill-white text-white rounded-[2px]" />
                   ) : (
-                    <ArrowUp size={20} strokeWidth={2.5} />
+                    <ArrowUp size={22} strokeWidth={2.5} />
                   )}
                 </button>
               </div>

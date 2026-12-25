@@ -148,7 +148,7 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
               className="w-full p-3 rounded-xl bg-[#0a0a0a] border-0 flex items-center justify-between text-left hover:bg-[#0a0a0a]"
             >
               <div className="text-left">
-                <p className="text-xs font-bold text-white text-left">Strategy Rules & Checklists</p>
+                <p className="text-xs font-bold text-white text-left">Rules & Trading Locks</p>
                 <p className="text-[10px] text-zinc-400 text-left">
                   Before entry / In-trade / After trade review
                 </p>

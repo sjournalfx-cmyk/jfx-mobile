@@ -1,13 +1,13 @@
-import React, { useMemo, useState } from 'react';
-import { Plus, Pencil, Trash2, Check, X, HelpCircle, ListChecks, ChevronDown } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Plus, Pencil, Trash2, Check, X, ChevronDown } from 'lucide-react';
 import type { ChecklistPhase, ChecklistTemplateItem } from '../../types';
-import { CHECKLIST_PHASES } from '../../lib/disciplineChecklist';
 import { useChecklistTemplates } from '../../lib/useChecklistTemplates';
 import { WidgetHelpDrawer } from '../ui/WidgetHelpDrawer';
 import { haptic } from '../../lib/haptics';
 
 interface ChecklistBuilderProps {
   isDarkMode?: boolean;
+  helpSignal?: number;
 }
 
 const PHASE_SHORT: Record<ChecklistPhase, string> = {
@@ -119,21 +119,20 @@ const RuleCard: React.FC<{
   );
 };
 
-export const ChecklistBuilder: React.FC<ChecklistBuilderProps> = ({ isDarkMode = true }) => {
+export const ChecklistBuilder: React.FC<ChecklistBuilderProps> = ({ isDarkMode = true, helpSignal = 0 }) => {
   const {
-    templates,
     activeTemplate,
-    setActiveTemplate,
     addItem,
     updateItem,
     removeItem,
-    renameTemplate,
-    createTemplate,
-    deleteTemplate,
     syncFailed,
     retrySync,
   } = useChecklistTemplates();
-  const [filter, setFilter] = useState<Filter>('all');
+  const [openPhases, setOpenPhases] = useState<Record<ChecklistPhase, boolean>>({
+    'pre-entry': false,
+    'in-trade': false,
+    'post-trade': false,
+  });
   const [composerOpen, setComposerOpen] = useState(false);
   const [newText, setNewText] = useState('');
   const [newPhase, setNewPhase] = useState<ChecklistPhase>('pre-entry');
@@ -141,24 +140,25 @@ export const ChecklistBuilder: React.FC<ChecklistBuilderProps> = ({ isDarkMode =
   const [editText, setEditText] = useState('');
   const [helpOpen, setHelpOpen] = useState(false);
 
+  useEffect(() => {
+    if (helpSignal > 0) setHelpOpen(true);
+  }, [helpSignal]);
+
+  const togglePhaseAccordion = (phaseId: ChecklistPhase) => {
+    try { haptic.selection(); } catch {}
+    setOpenPhases((prev) => ({ ...prev, [phaseId]: !prev[phaseId] }));
+  };
+
   const muted = isDarkMode ? 'text-zinc-500' : 'text-slate-400';
   const input = isDarkMode
     ? 'bg-black border-zinc-800 text-zinc-100 placeholder:text-zinc-600'
     : 'bg-slate-50 border-slate-200 text-slate-900 placeholder:text-slate-400';
   const sheetBg = isDarkMode ? 'bg-[#0a0a0a]' : 'bg-white';
 
-  const counts = useMemo(() => {
-    const c: Record<Filter, number> = { all: activeTemplate.items.length, 'pre-entry': 0, 'in-trade': 0, 'post-trade': 0 };
-    for (const i of activeTemplate.items) c[i.phase] += 1;
-    return c;
-  }, [activeTemplate.items]);
-
-  const visiblePhases: ChecklistPhase[] = filter === 'all' ? PHASE_ORDER : [filter];
-
   const openComposer = () => {
     try { haptic.light(); } catch {}
     setNewText('');
-    setNewPhase(filter === 'all' ? 'pre-entry' : filter);
+    setNewPhase('pre-entry');
     setComposerOpen(true);
   };
 
@@ -185,72 +185,8 @@ export const ChecklistBuilder: React.FC<ChecklistBuilderProps> = ({ isDarkMode =
     setEditText('');
   };
 
-  const filters: { id: Filter; label: string }[] = [
-    { id: 'all', label: 'All' },
-    { id: 'pre-entry', label: 'Before' },
-    { id: 'in-trade', label: 'In' },
-    { id: 'post-trade', label: 'After' },
-  ];
-
-  const handleRenameTemplate = () => {
-    try {
-      const name = window.prompt('Template name', activeTemplate.name);
-      if (name && name.trim()) renameTemplate(name);
-    } catch { /* prompt unavailable */ }
-  };
-
-  const handleDeleteTemplate = () => {
-    try {
-      if (window.confirm(`Delete template "${activeTemplate.name}" and all its rules?`)) {
-        deleteTemplate(activeTemplate.id);
-      }
-    } catch { /* confirm unavailable */ }
-  };
-
   return (
-    <div className="space-y-4 pb-24">
-      {/* Template switcher + management (templates sync across devices/agents) */}
-      <div className="flex items-center gap-1.5">
-        <select
-          value={activeTemplate.id}
-          onChange={(e) => { try { haptic.selection(); } catch {} setActiveTemplate(e.target.value); }}
-          aria-label="Active checklist template"
-          className={`flex-1 min-w-0 h-10 rounded-lg border px-3 text-[12px] font-bold outline-none ${
-            isDarkMode
-              ? 'bg-[#0a0a0a] border-zinc-800 text-white focus:border-[#FF4F01]'
-              : 'bg-white border-slate-200 text-slate-900 focus:border-[#FF4F01]'
-          }`}
-        >
-          {templates.map((t) => (
-            <option key={t.id} value={t.id} className="bg-black">
-              {t.name} ({t.items.length})
-            </option>
-          ))}
-        </select>
-        <button
-          onClick={handleRenameTemplate}
-          aria-label="Rename template"
-          className={`w-10 h-10 shrink-0 rounded-lg flex items-center justify-center touch-manipulation active:scale-95 transition-transform ${isDarkMode ? 'bg-white/[0.04] text-zinc-400' : 'bg-slate-100 text-slate-500'}`}
-        >
-          <Pencil size={14} />
-        </button>
-        <button
-          onClick={() => { try { haptic.selection(); } catch {} createTemplate(); }}
-          aria-label="New template"
-          className={`w-10 h-10 shrink-0 rounded-lg flex items-center justify-center touch-manipulation active:scale-95 transition-transform ${isDarkMode ? 'bg-white/[0.04] text-zinc-400' : 'bg-slate-100 text-slate-500'}`}
-        >
-          <Plus size={14} />
-        </button>
-        <button
-          onClick={handleDeleteTemplate}
-          disabled={templates.length <= 1}
-          aria-label="Delete template"
-          className={`w-10 h-10 shrink-0 rounded-lg flex items-center justify-center touch-manipulation active:scale-95 transition-transform disabled:opacity-30 ${isDarkMode ? 'bg-white/[0.04] text-zinc-400' : 'bg-slate-100 text-slate-500'}`}
-        >
-          <Trash2 size={14} />
-        </button>
-      </div>
-
+    <div className="space-y-2.5 pb-24">
       {syncFailed && (
         <div className="flex items-center justify-between gap-2 px-1">
           <p className="text-[11px] font-bold text-amber-300">Not synced: rules only on this device</p>
@@ -264,75 +200,61 @@ export const ChecklistBuilder: React.FC<ChecklistBuilderProps> = ({ isDarkMode =
         </div>
       )}
 
-      {/* Phase filter pills — help is the 5th cell so the row fills edge-to-edge */}
-      <div className="grid grid-cols-5 gap-1.5">
-        {filters.map((f) => {
-          const active = filter === f.id;
-          return (
-            <button
-              key={f.id}
-              onClick={() => { try { haptic.selection(); } catch {} setFilter(f.id); }}
-              className={`py-2 rounded-lg text-[11px] font-black uppercase tracking-widest touch-manipulation transition-colors ${
-                active
-                  ? 'bg-[#FF4F01] text-white'
-                  : isDarkMode ? 'bg-white/[0.04] text-zinc-500' : 'bg-slate-100 text-slate-500'
-              }`}
-            >
-              {f.label} <span className={active ? 'text-white/70' : 'opacity-60'}>{counts[f.id]}</span>
-            </button>
-          );
-        })}
-        <button
-          onClick={() => { try { haptic.selection(); } catch {} setHelpOpen(true); }}
-          aria-label="How do strategy rules work?"
-          className={`py-2 rounded-lg flex items-center justify-center touch-manipulation ${isDarkMode ? 'bg-white/[0.04] text-zinc-500' : 'bg-slate-100 text-slate-500'} hover:text-[#FF4F01]`}
-        >
-          <HelpCircle size={16} />
-        </button>
-      </div>
-
-      {/* Empty state */}
-      {activeTemplate.items.length === 0 && (
-        <div className={`rounded-xl border-0 p-6 flex flex-col items-center text-center gap-3 ${isDarkMode ? 'bg-[#0a0a0a]' : 'bg-white border border-slate-200'}`}>
-          <span className={`w-12 h-12 rounded-2xl flex items-center justify-center ${isDarkMode ? 'bg-white/[0.04] text-zinc-500' : 'bg-slate-100 text-slate-400'}`}>
-            <ListChecks size={22} />
-          </span>
-          <p className={`text-[13px] font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>No rules yet</p>
-          <p className={`text-[11px] leading-relaxed ${muted}`}>Build your before-entry, in-trade and after-trade checklist to grade every trade on execution.</p>
-        </div>
-      )}
-
-      {/* Phase-grouped rule cards */}
-      {visiblePhases.map((phaseId) => {
-        const phaseMeta = CHECKLIST_PHASES.find((p) => p.id === phaseId)!;
+      {/* 3 phase accordion cards: Before, In, After */}
+      {PHASE_ORDER.map((phaseId) => {
         const items = activeTemplate.items.filter((i) => i.phase === phaseId);
-        if (!items.length) return null;
+        const isOpen = openPhases[phaseId];
         return (
           <section key={phaseId} className="space-y-1.5">
-            <div className="flex items-baseline gap-2 px-1">
-              <h3 className={`text-[10px] font-black uppercase tracking-widest ${isDarkMode ? 'text-zinc-400' : 'text-slate-500'}`}>
-                {phaseMeta.label}
-              </h3>
-              <span className={`text-[10px] font-bold ${isDarkMode ? 'text-zinc-600' : 'text-slate-400'}`}>{items.length}</span>
-              <span className={`text-[10px] ${isDarkMode ? 'text-zinc-700' : 'text-slate-400'}`}>· {phaseMeta.hint}</span>
-            </div>
-            <div className="space-y-1.5">
-              {items.map((item) => (
-                <RuleCard
-                  key={item.id}
-                  item={item}
-                  isDarkMode={isDarkMode}
-                  editing={editingId === item.id}
-                  editText={editText}
-                  onEditText={setEditText}
-                  onBeginEdit={() => { setEditingId(item.id); setEditText(item.text); }}
-                  onCommitEdit={commitEdit}
-                  onCancelEdit={cancelEdit}
-                  onPhase={(p) => updateItem(item.id, { phase: p })}
-                  onDelete={() => removeItem(item.id)}
-                />
-              ))}
-            </div>
+            <button
+              type="button"
+              onClick={() => togglePhaseAccordion(phaseId)}
+              aria-expanded={isOpen}
+              className={`w-full rounded-xl px-4 py-3.5 flex items-center justify-between gap-3 text-left touch-manipulation active:scale-[0.99] transition-all ${
+                isDarkMode ? 'bg-[#0a0a0a] border border-white/[0.06]' : 'bg-white border border-slate-200'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className={`text-[12px] font-black uppercase tracking-widest ${PHASE_BADGE[phaseId]}`}>
+                  {PHASE_SHORT[phaseId]}
+                </span>
+                <span className={`text-[11px] font-bold ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>
+                  {items.length}
+                </span>
+              </div>
+              <ChevronDown
+                size={16}
+                className={`shrink-0 transition-transform duration-200 ${
+                  isOpen ? 'rotate-180 text-[#FF4F01]' : isDarkMode ? 'text-zinc-500' : 'text-slate-400'
+                }`}
+              />
+            </button>
+
+            {isOpen && (
+              <div className="space-y-1.5 pl-1">
+                {items.length === 0 ? (
+                  <p className={`text-[11px] px-3 py-2.5 rounded-xl ${muted} ${isDarkMode ? 'bg-[#0a0a0a]/60' : 'bg-slate-50'}`}>
+                    No {PHASE_SHORT[phaseId].toLowerCase()} rules yet.
+                  </p>
+                ) : (
+                  items.map((item) => (
+                    <RuleCard
+                      key={item.id}
+                      item={item}
+                      isDarkMode={isDarkMode}
+                      editing={editingId === item.id}
+                      editText={editText}
+                      onEditText={setEditText}
+                      onBeginEdit={() => { setEditingId(item.id); setEditText(item.text); }}
+                      onCommitEdit={commitEdit}
+                      onCancelEdit={cancelEdit}
+                      onPhase={(p) => updateItem(item.id, { phase: p })}
+                      onDelete={() => removeItem(item.id)}
+                    />
+                  ))
+                )}
+              </div>
+            )}
           </section>
         );
       })}

@@ -84,7 +84,7 @@ export const MobileTopHeader: React.FC<MobileTopHeaderProps> = ({
                 }}
                 className={`shrink-0 snap-start px-3.5 py-1.5 rounded-xl text-[12.5px] font-bold whitespace-nowrap transition-all touch-manipulation ${
                   isActive
-                    ? 'bg-[#FF4F01] text-white shadow-[0_2px_12px_rgba(255,79,1,0.35)]'
+                    ? 'bg-[#FF4F01]/15 text-[#FF4F01] border border-[#FF4F01]/35 backdrop-blur-md'
                     : 'text-zinc-400 hover:text-zinc-200 bg-zinc-900/60 hover:bg-zinc-800/80 border border-zinc-800/60'
                 }`}
               >

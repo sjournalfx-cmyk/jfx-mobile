@@ -1666,9 +1666,8 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
         }
 
         setSelectedAccountId(id);
-        await handleRefreshDetails(acc);
-        // If we arrived from "New cTrader portfolio", link this account to it
-        // so the portfolio stops showing "Not linked" and future syncs scope here.
+        // Link the portfolio immediately so App-level useCtraderAutoSync starts
+        // importing closed history without waiting for handleRefreshDetails().
         if (linkPortfolio && onLinkAccount) {
             const extId = String(id);
             setIsLinking(true);
@@ -1702,6 +1701,7 @@ const CtraderConnect: React.FC<CtraderConnectProps> = ({ isDarkMode, onBack, use
                 }
             }
         }
+        await handleRefreshDetails(acc);
     };
 
     // Auto-select when the cTrader ID exposes exactly one account so

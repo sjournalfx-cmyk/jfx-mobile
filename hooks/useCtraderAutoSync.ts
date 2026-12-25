@@ -94,6 +94,7 @@ interface UseCtraderAutoSyncOptions {
   portfolios: Portfolio[];
   enabled?: boolean;
   onTradeAdded?: (trade: Trade) => void;
+  onTradesAddedBatch?: (trades: Trade[]) => void;
   onSynced?: (count: number, portfolioName: string) => void;
 }
 
@@ -135,6 +136,7 @@ const runInitialHistoryImport = async (
   symbolNames: Map<number, string>,
   known: Set<number>,
   notifyAdded: (trade: Trade) => void,
+  notifyAddedBatch: ((trades: Trade[]) => void) | undefined,
   notifySynced: (count: number, portfolioName: string) => void
 ): Promise<boolean> => {
   const svc = await import('../services/ctraderService');
@@ -146,6 +148,7 @@ const runInitialHistoryImport = async (
       return Number.isFinite(id) && !known.has(id);
     });
     let added = 0;
+    let failed = 0;
     // Import NEWEST-first (deals are sorted oldest-first): recent closures
     // save in the very first chunk instead of after the whole history, so
     // the journal stops showing "Importing…" within seconds and older
@@ -155,25 +158,49 @@ const runInitialHistoryImport = async (
       const built = await Promise.all(
         chunk.map(deal => withAgentTag(buildDealTrade(deal, item.portfolioId, symbolNames), deal))
       );
-      const saved = await dataService.batchAddTrades(built as Trade[]);
-      const rows = Array.isArray(saved) ? saved : [];
+      const res = await dataService.batchAddTrades(built as Trade[]);
+      // dataService.batchAddTrades returns BatchAddResult ({ saved, failedCount, firstError });
+      // also tolerate bare arrays for backwards compatibility with older mocks/callers.
+      const rows: Array<Trade & { __duplicate?: boolean }> = Array.isArray(res)
+        ? res
+        : Array.isArray((res as any)?.saved)
+          ? (res as any).saved
+          : [];
+      failed += Array.isArray(res) ? 0 : Number((res as any)?.failedCount || 0);
+      const confirmedTickets = new Set<string>();
+      const newRows: Trade[] = [];
       for (const row of rows) {
-        if ((row as Trade & { __duplicate?: boolean }).__duplicate) continue;
-        added += 1;
-        notifyAdded(row as Trade);
+        const ticket = String(row?.ticketId || '').trim();
+        if (ticket) confirmedTickets.add(ticket);
+        if (row?.__duplicate || String(row?.id || '').startsWith('dupe-')) continue;
+        newRows.push(row as Trade);
       }
-      persistSavedDealIds(item.accountId, item.portfolioId, chunk.map(deal => Number(deal.dealId)));
-      chunk.forEach(deal => known.add(Number(deal.dealId)));
+      if (newRows.length > 0) {
+        added += newRows.length;
+        if (notifyAddedBatch) {
+          notifyAddedBatch(newRows);
+        } else {
+          for (const row of newRows) notifyAdded(row);
+        }
+      }
+      const confirmedDealIds = chunk
+        .filter(deal => confirmedTickets.size === 0 ? failed === 0 : confirmedTickets.has(String(deal.dealId).trim()))
+        .map(deal => Number(deal.dealId))
+        .filter(id => Number.isFinite(id));
+      if (confirmedDealIds.length > 0) {
+        persistSavedDealIds(item.accountId, item.portfolioId, confirmedDealIds);
+        confirmedDealIds.forEach(id => known.add(id));
+      }
     }
-    if (deals.length > 0) {
+    if (added > 0) {
       notifySynced(added, item.portfolioName);
     }
-    if (result.complete) {
+    if (result.complete && failed === 0) {
       writeImportedFlag(item.accountId, item.portfolioId);
       return true;
     } else {
       console.warn(
-        `[cTrader] history import incomplete for account ${item.accountId} (${result.failedWindows} window(s) failed); will retry`
+        `[cTrader] history import incomplete for account ${item.accountId} (${result.failedWindows} window(s) failed, ${failed} trade(s) failed); will retry`
       );
       return false;
     }
@@ -239,10 +266,12 @@ export const useCtraderAutoSync = ({
   portfolios,
   enabled = true,
   onTradeAdded,
+  onTradesAddedBatch,
   onSynced,
 }: UseCtraderAutoSyncOptions): void => {
   const portfoliosRef = useRef(portfolios);
   const tradeAddedRef = useRef(onTradeAdded);
+  const tradesAddedBatchRef = useRef(onTradesAddedBatch);
   const syncedRef = useRef(onSynced);
   const seededRef = useRef(new Set<string>());
   const knownRef = useRef(new Map<string, Set<number>>());
@@ -250,6 +279,7 @@ export const useCtraderAutoSync = ({
 
   portfoliosRef.current = portfolios;
   tradeAddedRef.current = onTradeAdded;
+  tradesAddedBatchRef.current = onTradesAddedBatch;
   syncedRef.current = onSynced;
 
   const linked = (portfolios || []).flatMap<LinkedAccount>(portfolio => {
@@ -278,6 +308,20 @@ export const useCtraderAutoSync = ({
     const poll = async () => {
       if (runningRef.current || cancelled || !isAutoSyncEnabled()) return;
       runningRef.current = true;
+      // Show the importing spinner immediately if a freshly linked portfolio
+      // still needs its one-time initial history import, even while accounts
+      // and symbols are still resolving.
+      const pendingInitial = (portfoliosRef.current || []).flatMap<LinkedAccount>(portfolio => {
+        const account = (portfolio.accounts || []).find(item => item.provider === 'ctrader' && item.externalAccountId);
+        const accountId = Number(account?.externalAccountId);
+        if (!Number.isFinite(accountId)) return [];
+        const scope = `${accountId}_${portfolio.id}`;
+        if (seededRef.current.has(scope) || readImportedFlag(accountId, portfolio.id)) return [];
+        return [{ scope, accountId, isDemo: false, portfolioId: portfolio.id, portfolioName: portfolio.name }];
+      });
+      if (pendingInitial.length > 0) {
+        setSyncStatus({ importing: true, portfolioId: pendingInitial[0].portfolioId });
+      }
       try {
         const svc = await import('../services/ctraderService');
         const accounts = await svc.getAccounts();
@@ -320,6 +364,7 @@ export const useCtraderAutoSync = ({
                 symbolNames,
                 known,
                 trade => tradeAddedRef.current?.(trade),
+                tradesAddedBatchRef.current,
                 (count, name) => syncedRef.current?.(count, name)
               );
               if (ok) seededRef.current.add(item.scope);
@@ -374,6 +419,7 @@ export const useCtraderAutoSync = ({
       } catch {
         /* not connected or offline; try again on the next poll */
       } finally {
+        setSyncStatus({ importing: false, portfolioId: null });
         runningRef.current = false;
       }
     };

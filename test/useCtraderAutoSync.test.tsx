@@ -87,9 +87,11 @@ beforeEach(() => {
   getAccounts.mockResolvedValue([{ ctidTraderAccountId: 101, isDemo: false }]);
   addCtraderListener.mockReturnValue(() => {});
   addTrade.mockImplementation(async (trade: any) => ({ ...trade, id: 'saved-trade' }));
-  batchAddTrades.mockImplementation(async (trades: any[]) =>
-    trades.map(trade => ({ ...trade, id: 'saved-trade' }))
-  );
+  batchAddTrades.mockImplementation(async (trades: any[]) => ({
+    saved: trades.map(trade => ({ ...trade, id: `saved-${trade.ticketId}` })),
+    failedCount: 0,
+    firstError: null,
+  }));
 });
 
 afterEach(() => {
@@ -186,7 +188,11 @@ describe('useCtraderAutoSync', () => {
       // Sample the module status synchronously *during* the batch: it must
       // read "importing" scoped to the target portfolio.
       subscribeCtraderSyncStatus(status => midFlight.push({ ...status }))();
-      return trades.map(trade => ({ ...trade, id: 'saved-trade' }));
+      return {
+        saved: trades.map(trade => ({ ...trade, id: `saved-${trade.ticketId}` })),
+        failedCount: 0,
+        firstError: null,
+      };
     });
 
     const seen: Array<{ importing: boolean; portfolioId: string | null }> = [];
@@ -225,5 +231,48 @@ describe('useCtraderAutoSync', () => {
     expect(firstChunk[199]).toBe('250'); // the newest 250th deal is in the FIRST batch
     expect(secondChunk).toHaveLength(50);
     expect(secondChunk[0]).toBe('1'); // oldest 50 saved LAST
+  });
+
+  it('delivers BatchAddResult.saved rows via onTradesAddedBatch and skips __duplicate stubs', async () => {
+    const onTradesAddedBatch = vi.fn();
+    getClosedDealHistory.mockResolvedValue({ deals: [deal(1), deal(2), deal(3)], complete: true, failedWindows: 0 });
+    batchAddTrades.mockResolvedValue({
+      saved: [
+        { ...deal(1), ticketId: '1', id: 'db-1', portfolio_id: 'portfolio-1' },
+        { ...deal(2), ticketId: '2', id: 'dupe-2', portfolio_id: 'portfolio-1', __duplicate: true },
+        { ...deal(3), ticketId: '3', id: 'db-3', portfolio_id: 'portfolio-1' },
+      ],
+      failedCount: 0,
+      firstError: null,
+    });
+
+    renderHook(() =>
+      useCtraderAutoSync({ portfolios: [portfolio], onTradeAdded, onTradesAddedBatch, onSynced })
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(onTradesAddedBatch).toHaveBeenCalledTimes(1);
+    expect(onTradesAddedBatch.mock.calls[0][0].map((t: any) => t.id)).toEqual(['db-1', 'db-3']);
+    expect(onTradeAdded).not.toHaveBeenCalled();
+    expect(onSynced).toHaveBeenCalledWith(2, 'Main');
+    expect(storage.getItem(IMPORT_FLAG)).toBe('1');
+  });
+
+  it('keeps failed dealIds unpersisted and retries when failedCount > 0', async () => {
+    getClosedDealHistory.mockResolvedValue({ deals: [deal(1), deal(2)], complete: true, failedWindows: 0 });
+    batchAddTrades.mockResolvedValue({
+      saved: [{ ...deal(1), ticketId: '1', id: 'db-1', portfolio_id: 'portfolio-1' }],
+      failedCount: 1,
+      firstError: 'timeout',
+    });
+
+    await runFirstPoll();
+
+    expect(onTradeAdded).toHaveBeenCalledTimes(1);
+    expect(onSynced).toHaveBeenCalledWith(1, 'Main');
+    expect(JSON.parse(persistentGetSync(SAVED_DEALS)!)).toEqual([1]);
+    expect(storage.getItem(IMPORT_FLAG)).toBeNull();
   });
 });

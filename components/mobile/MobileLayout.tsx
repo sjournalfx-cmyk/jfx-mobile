@@ -20,7 +20,7 @@ import { useCtraderSymbols } from '../../hooks/useCtraderSymbols';
 import EASetup from '../EASetup';
 import AIChat from '../AIChat';
 import Settings from '../Settings';
-import { ChevronLeft, ListChecks, Lock } from 'lucide-react';
+import { ChevronLeft, ListChecks, Lock, HelpCircle } from 'lucide-react';
 import { haptic } from '../../lib/haptics';
 import QuickLogModal from '../QuickLogModal';
 import { ChecklistBuilder } from '../discipline/ChecklistBuilder';
@@ -99,6 +99,8 @@ interface MobileLayoutProps {
   isLiveBalance?: boolean;
   /** Linked/selected cTrader account id (App resolves link -> selected fallback). */
   ctraderAccountId?: string | null;
+  /** True while cTrader is actively fetching/importing closed trades for the active portfolio. */
+  ctraderImporting?: boolean;
 }
 
 export const MobileLayout: React.FC<MobileLayoutProps> = ({
@@ -166,11 +168,13 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   liveBalanceSource = null,
   isLiveBalance = false,
   ctraderAccountId = null,
+  ctraderImporting = false,
 }) => {
   const { addToast } = useToast();
   // Sub-tabs
   const [homeSubTab, setHomeSubTab] = useState<HomeSubTab>('dashboard');
   const [disciplineTab, setDisciplineTab] = useState<'rules' | 'locks'>('rules');
+  const [disciplineHelpSignal, setDisciplineHelpSignal] = useState(0);
 
   // Apply/announce elapsed 24h loosening for every portfolio app-wide.
   const lockPortfolioIds = useMemo(() => (portfolios || []).map((p) => p.id), [portfolios]);
@@ -671,6 +675,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               defaultPortfolioId={defaultPortfolioId}
               activePortfolioName={activePortfolio?.name || displayPortfolioName}
               onSelectPortfolioId={onSelectPortfolioId}
+              ctraderImporting={ctraderImporting}
               onLogTrade={() => {
                 if (editingTrade?.id) onClearEditingTrade?.();
                 setLogTradeEntry('gate');
@@ -733,7 +738,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
         {currentView === 'discipline' && (
           <div className="bg-[#000000] min-h-full">
             <div className="sticky top-0 z-30 bg-[#000000]/90 backdrop-blur-xl border-b border-white/[0.06]">
-              <div className="relative flex items-center h-14 px-2">
+              <div className="relative flex items-center justify-between h-14 px-2">
                 <button
                   onClick={() => onViewChange('dashboard')}
                   aria-label="Back to home"
@@ -741,7 +746,15 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
                 >
                   <ChevronLeft size={22} strokeWidth={2.2} />
                 </button>
-                <h1 className="absolute left-1/2 -translate-x-1/2 text-[13px] font-black tracking-tight text-white pointer-events-none whitespace-nowrap">Rules & Checklists</h1>
+                <h1 className="absolute left-1/2 -translate-x-1/2 text-[13px] font-black tracking-tight text-white pointer-events-none whitespace-nowrap">Rules & Trading Locks</h1>
+                <button
+                  type="button"
+                  onClick={() => { try { haptic.selection(); } catch {} setDisciplineHelpSignal((s) => s + 1); }}
+                  aria-label="How do strategy rules work?"
+                  className="w-10 h-10 rounded-full flex items-center justify-center text-zinc-400 hover:text-[#FF4F01] active:scale-95 transition-all"
+                >
+                  <HelpCircle size={18} />
+                </button>
               </div>
             </div>
             <div className="px-4 pt-4 pb-8">
@@ -761,7 +774,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
                       aria-controls={`discipline-panel-${id}`}
                       onClick={() => { try { haptic.selection(); } catch {} setDisciplineTab(id); }}
                       className={`py-2.5 rounded-lg flex items-center justify-center gap-1.5 text-[11px] font-black uppercase tracking-widest touch-manipulation transition-colors ${
-                        active ? 'bg-[#FF4F01] text-white' : 'bg-white/[0.04] text-zinc-500'
+                        active ? 'bg-[#FF4F01]/15 text-[#FF4F01] border border-[#FF4F01]/35 backdrop-blur-md' : 'bg-white/[0.04] text-zinc-500 border border-transparent'
                       }`}
                     >
                       <Icon size={13} strokeWidth={2.5} /> {label}
@@ -771,7 +784,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               </div>
               {disciplineTab === 'rules' ? (
                 <div role="tabpanel" id="discipline-panel-rules" aria-labelledby="discipline-tab-rules">
-                  <ChecklistBuilder isDarkMode={true} />
+                  <ChecklistBuilder isDarkMode={true} helpSignal={disciplineHelpSignal} />
                 </div>
               ) : (
                 <div role="tabpanel" id="discipline-panel-locks" aria-labelledby="discipline-tab-locks">

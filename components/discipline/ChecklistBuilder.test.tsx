@@ -7,6 +7,10 @@ beforeEach(() => {
   try { window.localStorage.clear(); } catch { /* jsdom without storage */ }
 });
 
+// Accordion cards are labelled e.g. "Before1" (phase name + count, no space in accessible name).
+const toggleAccordion = (phase: 'Before' | 'In' | 'After') =>
+  fireEvent.click(screen.getByRole('button', { name: new RegExp(`^${phase}\\d+$`) }));
+
 describe('ChecklistBuilder hook stability (regression: rendered-more-hooks crash)', () => {
   it('mounts, re-renders with new props, unmounts and remounts cleanly', () => {
     const first = render(
@@ -14,7 +18,11 @@ describe('ChecklistBuilder hook stability (regression: rendered-more-hooks crash
         <ChecklistBuilder />
       </React.StrictMode>,
     );
-    expect(first.getByText('No rules yet')).toBeTruthy();
+    // Accordions start collapsed: no rules / empty-state text visible yet.
+    expect(screen.queryByText('No before rules yet.')).toBeNull();
+    expect(screen.getByRole('button', { name: /^Before0$/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^In0$/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^After0$/ })).toBeTruthy();
     first.rerender(
       <React.StrictMode>
         <ChecklistBuilder isDarkMode={false} />
@@ -27,9 +35,10 @@ describe('ChecklistBuilder hook stability (regression: rendered-more-hooks crash
     second.unmount();
   }, 40000);
 
-  it('adds a rule via bottom-sheet composer, edits via tap, opens help, deletes in edit mode', () => {
-    render(<ChecklistBuilder />);
-    expect(screen.getByText('No rules yet')).toBeTruthy();
+  it('adds a rule via bottom-sheet composer, edits via tap, deletes in edit mode, opens help via signal', () => {
+    const { rerender } = render(<ChecklistBuilder />);
+    toggleAccordion('Before');
+    expect(screen.getByText('No before rules yet.')).toBeTruthy();
 
     // Open composer
     fireEvent.click(screen.getByRole('button', { name: 'New rule' }));
@@ -45,16 +54,16 @@ describe('ChecklistBuilder hook stability (regression: rendered-more-hooks crash
     fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
     expect(screen.getByText('Edited rule?')).toBeTruthy();
 
-    // Help drawer opens with all three phases
-    fireEvent.click(screen.getByRole('button', { name: 'How do strategy rules work?' }));
-    expect(document.body.textContent).toContain('Before Entry Checks');
-    expect(document.body.textContent).toContain('In-Trade Management');
-    expect(document.body.textContent).toContain('After Trade Review');
-
     // Delete from edit mode
     fireEvent.click(screen.getByText('Edited rule?'));
     fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
     expect(screen.queryByText('Edited rule?')).toBeNull();
+
+    // Help drawer opens via helpSignal (header ? button in MobileLayout)
+    rerender(<ChecklistBuilder helpSignal={1} />);
+    expect(document.body.textContent).toContain('Before Entry Checks');
+    expect(document.body.textContent).toContain('In-Trade Management');
+    expect(document.body.textContent).toContain('After Trade Review');
   }, 40000);
 
   it('moves phases in edit mode via segmented chips', () => {
@@ -63,18 +72,27 @@ describe('ChecklistBuilder hook stability (regression: rendered-more-hooks crash
     fireEvent.change(screen.getByPlaceholderText('New rule…'), { target: { value: 'Phase rule?' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add rule' }));
 
+    toggleAccordion('Before');
     fireEvent.click(screen.getByText('Phase rule?'));
     const editInput = document.querySelector('input[value="Phase rule?"]') as HTMLInputElement;
     expect(editInput).toBeTruthy();
     const editCard = editInput.closest('div.rounded-xl') as HTMLElement;
     fireEvent.click(within(editCard).getByRole('button', { name: 'In' }));
+    // Phase chips apply immediately (updateItem), so the rule leaves the
+    // open Before accordion and the inline editor unmounts with it.
+    expect(screen.queryByRole('button', { name: 'Save rule' })).toBeNull();
+
+    // Rule now lives in the (still collapsed) In accordion, not under Before.
+    // The editor follows it (editingId unchanged), so expanding In shows the
+    // inline editor again; saving returns to the read-only card.
+    expect(screen.queryByText('Phase rule?')).toBeNull();
+    toggleAccordion('In');
+    expect(document.querySelector('input[value="Phase rule?"]')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
-    // NOTE: labels are mixed-case in the DOM ('In-Trade Management') — CSS
-    // uppercase only affects rendering, not text matching.
-    expect(screen.getByText('In-Trade Management')).toBeTruthy();
+    expect(screen.getByText('Phase rule?')).toBeTruthy();
   });
 
-  it('filters rules by phase pills', () => {
+  it('accordions are collapsed by default and toggle independently', () => {
     render(<ChecklistBuilder />);
     // Add a pre rule
     fireEvent.click(screen.getByRole('button', { name: 'New rule' }));
@@ -85,17 +103,21 @@ describe('ChecklistBuilder hook stability (regression: rendered-more-hooks crash
     fireEvent.click(within(screen.getByRole('dialog', { name: 'New rule' })).getByRole('button', { name: 'In' }));
     fireEvent.change(screen.getByPlaceholderText('New rule…'), { target: { value: 'In rule' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add rule' }));
-    expect(screen.getByText('Pre rule')).toBeTruthy();
-    expect(screen.getByText('In rule')).toBeTruthy();
 
-    // Filter to In — Pre rule hidden
-    fireEvent.click(screen.getByRole('button', { name: /^In \d+$/ }));
+    // Collapsed by default — neither rule visible
     expect(screen.queryByText('Pre rule')).toBeNull();
-    expect(screen.getByText('In rule')).toBeTruthy();
+    expect(screen.queryByText('In rule')).toBeNull();
 
-    // Back to All
-    fireEvent.click(screen.getByRole('button', { name: /^All \d+$/ }));
+    // Expand Before only
+    toggleAccordion('Before');
     expect(screen.getByText('Pre rule')).toBeTruthy();
+    expect(screen.queryByText('In rule')).toBeNull();
+
+    // Expand In; collapse Before again — phases toggle independently
+    toggleAccordion('In');
+    expect(screen.getByText('In rule')).toBeTruthy();
+    toggleAccordion('Before');
+    expect(screen.queryByText('Pre rule')).toBeNull();
     expect(screen.getByText('In rule')).toBeTruthy();
   });
 });

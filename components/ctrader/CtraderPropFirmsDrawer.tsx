@@ -410,7 +410,7 @@ export const CtraderPropFirmsDrawer: React.FC<CtraderPropFirmsDrawerProps> = ({
       <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} />
       <div className="relative w-full max-w-[420px] h-full bg-[#000000] border-l border-white/10 flex flex-col shadow-2xl">
         {/* header */}
-        <div className="p-6 border-b border-white/10 shrink-0">
+        <div className="px-5 pb-4 pt-[max(2.75rem,calc(env(safe-area-inset-top)+1rem))] border-b border-white/10 shrink-0">
           <div className="flex items-start justify-between gap-4 mb-4">
             <div className="flex items-center gap-3">
               <div className="w-11 h-11 rounded-xl bg-transparent flex items-center justify-center shrink-0 overflow-hidden">
@@ -506,7 +506,7 @@ export const CtraderPropFirmsDrawer: React.FC<CtraderPropFirmsDrawerProps> = ({
         </div>
 
         {/* footer cta */}
-        <div className="p-4 border-t border-white/10 shrink-0 bg-[#000000]">
+        <div className="px-4 pt-4 pb-[max(3.75rem,calc(env(safe-area-inset-bottom)+1.25rem))] border-t border-white/10 shrink-0 bg-[#000000]">
           <button
             onClick={onConnect}
             className="w-full h-11 rounded-xl bg-[#FF4F00] hover:bg-[#ff5a0f] text-white text-sm font-bold tracking-wide flex items-center justify-center gap-2"

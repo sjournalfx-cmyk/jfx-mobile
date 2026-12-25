@@ -1062,6 +1062,7 @@ const {
       });
     },
     onTradeAdded: handleBrokerTradeAdded,
+    onTradesAddedBatch: (rows) => handleTradesAddedBatch(rows),
   });
 
   // Live import status for the journal "Importing…" empty state: show the
@@ -1085,12 +1086,13 @@ const {
       portfolio_id: t.portfolio_id || targetPid,
     }));
 
-    // 2. Persist to trade portfolio overlay immediately
-    if (userId && targetPid) {
+    // 2. Persist to trade portfolio overlay immediately (preserve each trade's own portfolio_id)
+    if (userId) {
       const overlayEntries: Record<string, string> = {};
       for (const t of stamped) {
-        if (t.id && !String(t.id).startsWith('dupe-')) {
-          overlayEntries[t.id] = targetPid;
+        const pid = t.portfolio_id || targetPid;
+        if (t.id && !String(t.id).startsWith('dupe-') && pid) {
+          overlayEntries[t.id] = pid;
         }
       }
       if (Object.keys(overlayEntries).length > 0) {
@@ -1105,7 +1107,7 @@ const {
         const fresh = savedMap.get(t.id);
         if (fresh) {
           savedMap.delete(t.id);
-          return { ...t, ...fresh, portfolio_id: fresh.portfolio_id || targetPid };
+          return { ...t, ...fresh, portfolio_id: fresh.portfolio_id || t.portfolio_id || targetPid };
         }
         return t;
       });
@@ -1961,6 +1963,7 @@ const onDirectLogout = async () => {
           liveBalanceSource={balanceSource}
           isLiveBalance={isLiveBalance}
           ctraderAccountId={ctraderAccountId}
+          ctraderImporting={ctraderImporting}
           settingsInitialTab={settingsTab}
           maxTradesPerMonth={currentPlanFeatures.maxTradesPerMonth}
           tradesThisMonth={tradesThisMonth}

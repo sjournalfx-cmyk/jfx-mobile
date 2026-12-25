@@ -145,7 +145,7 @@ export const NoConnectionState: React.FC<NoConnectionStateProps> = ({ onConnect,
       data-testid="no-connection-state"
       className="h-full min-h-0 w-full overflow-y-auto bg-black text-white"
     >
-      <div className="flex min-h-full w-full flex-col items-center justify-center px-4 pt-[max(1.75rem,env(safe-area-inset-top))] pb-[max(2rem,env(safe-area-inset-bottom))] sm:px-6">
+      <div className="flex min-h-full w-full flex-col items-center justify-center px-4 pt-[max(2.25rem,calc(env(safe-area-inset-top)+0.75rem))] pb-[max(2.5rem,calc(env(safe-area-inset-bottom)+1rem))] sm:px-6">
         <div className="w-full max-w-[560px]">
           <h1 className="text-center text-3xl font-black tracking-tight text-white sm:text-4xl">
             Ready for the next step?
