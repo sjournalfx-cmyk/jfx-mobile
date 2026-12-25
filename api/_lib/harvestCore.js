@@ -21,11 +21,12 @@ export function decodeTrendbars(bars, digits = 5) {
   for (const bar of bars) {
     if (!bar || typeof bar !== 'object') continue;
     const low = Number(bar.low);
-    const dOpen = Number(bar.deltaOpen);
-    const dHigh = Number(bar.deltaHigh);
-    const dClose = Number(bar.deltaClose);
+    // Proto3 omits zero scalar fields, so missing deltas on flat bars/dojis mean 0.
+    const dOpen = bar.deltaOpen === undefined || bar.deltaOpen === null ? 0 : Number(bar.deltaOpen);
+    const dHigh = bar.deltaHigh === undefined || bar.deltaHigh === null ? 0 : Number(bar.deltaHigh);
+    const dClose = bar.deltaClose === undefined || bar.deltaClose === null ? 0 : Number(bar.deltaClose);
     const tsMin = Number(bar.utcTimestampInMinutes);
-    if (![low, dOpen, dHigh, dClose, tsMin].every(Number.isFinite)) continue;
+    if (![low, dOpen, dHigh, dClose].every(Number.isFinite)) continue;
 
     let timeInSeconds;
     if (Number.isFinite(tsMin) && tsMin > 0) {

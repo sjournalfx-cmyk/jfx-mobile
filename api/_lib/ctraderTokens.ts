@@ -63,9 +63,9 @@ export async function persistRotatedCtraderToken(args: {
   if (upsertFailed) {
     // 2. PATCH as well for existing rows on strict configs.
     try {
-      const patchResponse = await fetch(`${base}/rest/v1/user_ctrader_tokens?user_id=eq.${userId}`, {
+      const patchResponse = await fetch(`${base}/rest/v1/user_ctrader_tokens?user_id=eq.${encodeURIComponent(userId)}`, {
         method: 'PATCH',
-        headers,
+        headers: { ...headers, Prefer: 'return=representation' },
         body: JSON.stringify({
           refresh_token: newRefreshToken,
           ...(newAccessToken ? { access_token: newAccessToken } : {}),
@@ -78,6 +78,12 @@ export async function persistRotatedCtraderToken(args: {
         try { patchDetail = (await patchResponse.text()).slice(0, 300); } catch { /* ignore */ }
         throw new Error(
           `Failed to persist rotated cTrader token (upsert HTTP ${upsertStatus}${upsertDetail ? `: ${upsertDetail}` : ''}; patch HTTP ${patchResponse.status}${patchDetail ? `: ${patchDetail}` : ''}).`,
+        );
+      }
+      const updatedRows = await patchResponse.json().catch(() => []);
+      if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
+        throw new Error(
+          `Failed to persist rotated cTrader token (upsert HTTP ${upsertStatus}${upsertDetail ? `: ${upsertDetail}` : ''}; patch HTTP ${patchResponse.status} matched 0 rows).`,
         );
       }
     } catch (err) {

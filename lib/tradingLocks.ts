@@ -100,6 +100,68 @@ const storage = {
       /* storage blocked */
     }
   },
+  remove(key: string) {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.removeItem(key);
+    } catch {
+      /* storage blocked */
+    }
+  },
+  keys(): string[] {
+    try {
+      if (typeof localStorage === 'undefined') return [];
+      const out: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k) out.push(k);
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  },
+};
+
+/**
+ * Prune per-day lock-stat keys and lock-change notified keys so they do not
+ * accumulate in localStorage forever (one entry per portfolio per day).
+ * Stats older than 7 days and notifications older than 14 days are removed.
+ */
+export const pruneLockLocalStorage = (now = Date.now()): void => {
+  const statsCutoff = dayKeyInTz(now - 7 * 24 * 60 * 60 * 1000);
+  const notifiedCutoffMs = now - 14 * 24 * 60 * 60 * 1000;
+  for (const key of storage.keys()) {
+    if (key.startsWith(STATS_PREFIX)) {
+      const day = key.slice(-10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(day) && day < statsCutoff) storage.remove(key);
+    } else if (key.startsWith(LOCK_CHANGE_NOTICE_PREFIX)) {
+      // Key shape: <prefix>:<portfolioId>:<rule>:<requestedAt ISO> — the ISO
+      // timestamp itself contains colons, so split off the first two segments.
+      const rest = key.slice(LOCK_CHANGE_NOTICE_PREFIX.length + 1);
+      const i1 = rest.indexOf(':');
+      const i2 = i1 >= 0 ? rest.indexOf(':', i1 + 1) : -1;
+      const requestedAt = i2 >= 0 ? rest.slice(i2 + 1) : '';
+      const t = Date.parse(requestedAt);
+      if (Number.isFinite(t) && t < notifiedCutoffMs) storage.remove(key);
+    }
+  }
+};
+
+/**
+ * Clear all discipline local caches (locks, checklist templates, stats,
+ * notification dedupe keys). Call on sign-out / account switch: these keys
+ * are not user-scoped, so without this the next account on the same browser
+ * inherits — and can push to its own cloud row — the previous user's rules.
+ */
+export const clearDisciplineLocalData = (): void => {
+  storage.remove(LOCKS_KEY);
+  storage.remove('jfx_checklist_templates');
+  storage.remove('jfx_active_checklist_template');
+  for (const key of storage.keys()) {
+    if (key.startsWith(STATS_PREFIX) || key.startsWith(LOCK_CHANGE_NOTICE_PREFIX)) {
+      storage.remove(key);
+    }
+  }
 };
 
 export const readLocks = (): TradingLocksStore => safeParse(storage.get(LOCKS_KEY)) ?? {};
@@ -123,10 +185,14 @@ export const readPortfolioLocks = (portfolioId: string | null | undefined): Port
   return normalizePortfolioLocks(found);
 };
 
-export const writePortfolioLocks = (portfolioId: string, locks: PortfolioLocks): void => {
+export const writePortfolioLocks = (
+  portfolioId: string,
+  locks: PortfolioLocks,
+  updatedAtOverride?: string
+): void => {
   if (!portfolioId) return;
   const store = readLocks();
-  store[portfolioId] = { ...locks, updatedAt: new Date().toISOString() };
+  store[portfolioId] = { ...locks, updatedAt: updatedAtOverride || new Date().toISOString() };
   storage.set(LOCKS_KEY, JSON.stringify(store));
 };
 
@@ -203,6 +269,7 @@ export const lockChangeDedupeKey = (portfolioId: string, rule: LockRuleKey, requ
 export const hasNotifiedLockChange = (key: string): boolean => storage.get(key) !== null;
 
 export const markLockChangeNotified = (key: string): void => {
+  pruneLockLocalStorage();
   storage.set(key, new Date().toISOString());
 };
 
@@ -576,6 +643,12 @@ export type LockVerdict =
 /**
  * Pure gate evaluated before any new-risk order is sent. Closes, SL/TP
  * modifies and cancels must NEVER pass through here.
+ *
+ * Known limitation: pending (limit/stop) orders are gated at placement and
+ * at volume-amend time, but a pending order that fills later is executed by
+ * the broker without re-checking locks tightened after placement. There is
+ * no server-side fill-time hook in ProtoOA; cancelling stale pendings on
+ * tighten is a client concern, not something this gate can enforce.
  */
 export const evaluateLocks = (locks: PortfolioLocks, input: LockCheckInput): LockVerdict => {
   const now = input.now ?? Date.now();
@@ -642,6 +715,7 @@ export const readLockStats = (portfolioId: string | null | undefined, dayKey: st
 };
 
 export const bumpLockStat = (portfolioId: string | null | undefined, dayKey: string, field: 'blocks' | 'fills'): LockStats => {
+  pruneLockLocalStorage();
   const current = readLockStats(portfolioId, dayKey);
   const next = { ...current, [field]: current[field] + 1 };
   if (portfolioId) storage.set(statsKey(portfolioId, dayKey), JSON.stringify(next));
@@ -679,16 +753,30 @@ export const countOpensToday = async (
   };
   try {
     const svc = await import('../services/ctraderService');
+    const bounds = dayBoundsInTz(now, tz);
     const [positionsResult, dealsResult] = await Promise.allSettled([
       svc.getPositions(n, isDemo),
-      svc.getClosedDeals(n, undefined, undefined, isDemo),
+      svc.getClosedDeals(n, bounds.start, bounds.end + 60_000, isDemo),
     ]);
     if (positionsResult.status !== 'fulfilled' || dealsResult.status !== 'fulfilled') return null;
     const positions = positionsResult.value || [];
     const deals = dealsResult.value || [];
-    const openNow = positions.filter((p: any) => isToday(p?.openTimestamp)).length;
-    const opened = deals.filter((d: any) => isToday(d?.openTimestamp)).length;
-    return openNow + opened;
+    // Deduplicate by positionId so open+close pairs and partial closes count once.
+    const seenPositions = new Set<string>();
+    let anonymousCount = 0;
+    for (const p of positions as any[]) {
+      if (!isToday(p?.openTimestamp)) continue;
+      const pid = p?.positionId;
+      if (pid !== undefined && pid !== null && String(pid) !== '') seenPositions.add(String(pid));
+      else anonymousCount += 1;
+    }
+    for (const d of deals as any[]) {
+      if (!isToday(d?.openTimestamp)) continue;
+      const pid = d?.positionId;
+      if (pid !== undefined && pid !== null && String(pid) !== '') seenPositions.add(String(pid));
+      else anonymousCount += 1;
+    }
+    return seenPositions.size + anonymousCount;
   } catch {
     return null;
   }

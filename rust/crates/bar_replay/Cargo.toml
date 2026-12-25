@@ -1,0 +1,36 @@
+# Vendored copy of the root jfx8 repo's rust/crates/bar_replay (Phase 1 of
+# the Rust migration), made standalone (no workspace inheritance) with a
+# WASM scenario runner added (src/wasm.rs). Build the WASM package with:
+#   wasm-pack build --target web rust/crates/bar_replay
+# Output lands in rust/crates/bar_replay/pkg (committed). Keep in sync with
+# the root crate; re-apply the wasm additions after re-vendoring.
+[workspace]
+
+[package]
+name = "bar_replay"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.74"
+description = "Safe Rust port of the JournalFX deterministic bar-replay engine."
+
+[lib]
+name = "bar_replay"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "bar_replay"
+path = "src/bin/bar_replay.rs"
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+csv = "1"
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+wasm-bindgen = "0.2"
+
+[dev-dependencies]
+proptest = "1"

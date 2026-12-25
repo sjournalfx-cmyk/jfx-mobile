@@ -11,7 +11,9 @@ import {
   isCompliantTrade,
   overallComplianceRate,
   ruleLeakage,
+  sanitizeTemplates,
   snapshotTrades,
+  stampChangedTemplates,
   topViolation,
   winRateByGrade,
 } from './disciplineChecklist';
@@ -169,5 +171,72 @@ describe('ruleLeakage', () => {
     expect(leakage).toHaveLength(2);
     expect(leakage[0]).toMatchObject({ itemId: 'b', failCount: 2, tradeCount: 2, failRate: 100 });
     expect(leakage[1]).toMatchObject({ itemId: 'a', failCount: 1, tradeCount: 2, failRate: 50 });
+  });
+});
+
+describe('sanitizeTemplates', () => {
+  it('drops malformed templates/items instead of crashing consumers', () => {
+    const raw = [
+      null,
+      'junk',
+      { name: 'no-id', items: [] },
+      {
+        id: 'tpl1',
+        name: 'Real',
+        isActive: true,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-02T00:00:00.000Z',
+        items: [
+          { id: 'r1', text: 'Check trend', phase: 'pre-entry' },
+          { id: 'r2', text: '', phase: 'pre-entry' },
+          { id: 'r3', text: 'Bad phase', phase: 'whenever' },
+          { text: 'No id', phase: 'in-trade' },
+          null,
+        ],
+      },
+      { id: 'tpl2', items: 'not-an-array' },
+    ];
+    const out = sanitizeTemplates(raw);
+    expect(out).toHaveLength(2);
+    expect(out[0]).toMatchObject({ id: 'tpl1', name: 'Real', isActive: true });
+    expect(out[0].items).toEqual([{ id: 'r1', text: 'Check trend', phase: 'pre-entry' }]);
+    expect(out[1]).toMatchObject({ id: 'tpl2', name: 'My Checklist', items: [] });
+    expect(sanitizeTemplates(null)).toEqual([]);
+    expect(sanitizeTemplates({})).toEqual([]);
+  });
+});
+
+describe('stampChangedTemplates', () => {
+  const base: ChecklistTemplate[] = [
+    { id: 'a', name: 'A', isActive: true, createdAt: '', updatedAt: '2026-01-01T00:00:00.000Z', items: [] },
+    {
+      id: 'b',
+      name: 'B',
+      isActive: false,
+      createdAt: '',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      items: [{ id: 'r1', text: 'X', phase: 'pre-entry' }],
+    },
+  ];
+
+  it('stamps only changed templates, preserving untouched updatedAt for LWW merge', () => {
+    const next = base.map((t) => (t.id === 'a' ? { ...t, items: [{ id: 'r9', text: 'New', phase: 'in-trade' as const }] } : t));
+    const stamped = stampChangedTemplates(base, next, '2026-02-01T00:00:00.000Z');
+    expect(stamped[0].updatedAt).toBe('2026-02-01T00:00:00.000Z');
+    expect(stamped[1].updatedAt).toBe('2026-01-01T00:00:00.000Z');
+  });
+
+  it('stamps brand-new templates and isActive flips', () => {
+    const next: ChecklistTemplate[] = [
+      { ...base[0], isActive: false },
+      { ...base[1], isActive: true },
+      { id: 'c', name: 'C', isActive: false, createdAt: '', updatedAt: '', items: [] },
+    ];
+    const stamped = stampChangedTemplates(base, next, '2026-02-01T00:00:00.000Z');
+    expect(stamped.map((t) => t.updatedAt)).toEqual([
+      '2026-02-01T00:00:00.000Z',
+      '2026-02-01T00:00:00.000Z',
+      '2026-02-01T00:00:00.000Z',
+    ]);
   });
 });

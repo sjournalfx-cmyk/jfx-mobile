@@ -20,7 +20,8 @@ import { useCtraderSymbols } from '../../hooks/useCtraderSymbols';
 import EASetup from '../EASetup';
 import AIChat from '../AIChat';
 import Settings from '../Settings';
-import { ChevronLeft } from 'lucide-react';
+import { ChevronLeft, ListChecks, Lock } from 'lucide-react';
+import { haptic } from '../../lib/haptics';
 import QuickLogModal from '../QuickLogModal';
 import { ChecklistBuilder } from '../discipline/ChecklistBuilder';
 import { TradingLocks } from '../discipline/TradingLocks';
@@ -48,7 +49,7 @@ interface MobileLayoutProps {
   onLogout?: () => void;
   onAddTrade: (trade: Trade) => void | Promise<void> | Promise<import('../../lib/saveReceipt').AddTradeOutcome>;
   onBrokerTradeAdded?: (trade: Trade) => void;
-  onUpdateTrade: (trade: Trade) => void | Promise<void>;
+  onUpdateTrade: (trade: Trade) => void | Promise<void> | Promise<boolean>;
   onBatchUpdateTrades: (trades: Trade[]) => Promise<boolean>;
   onTradesAddedBatch?: (trades: Trade[]) => void;
   onTradesDeletedBatch?: (tradeIds: string[]) => void;
@@ -169,6 +170,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   const { addToast } = useToast();
   // Sub-tabs
   const [homeSubTab, setHomeSubTab] = useState<HomeSubTab>('dashboard');
+  const [disciplineTab, setDisciplineTab] = useState<'rules' | 'locks'>('rules');
 
   // Apply/announce elapsed 24h loosening for every portfolio app-wide.
   const lockPortfolioIds = useMemo(() => (portfolios || []).map((p) => p.id), [portfolios]);
@@ -181,7 +183,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   const mainRef = useRef<HTMLElement>(null);
   useEffect(() => {
     mainRef.current?.scrollTo({ top: 0, behavior: 'auto' });
-  }, [homeSubTab, currentView]);
+  }, [homeSubTab, currentView, disciplineTab]);
 
   // UI state
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
@@ -462,7 +464,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               />
             )}
             {/* 9 analytics tabs surfaced at Home top bar — direct render without duplicating inner sticky nav */}
-            {(['overview','trades','psychology','compliance','session','comparison','reports','cash'] as const).includes(homeSubTab as any) && (
+            {(['overview','trades','discipline','reports'] as const).includes(homeSubTab as any) && (
               <MobileAnalyticsView
                 trades={filteredTrades}
                 userProfile={userProfile}
@@ -565,9 +567,10 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
                   onConnect={() => onViewChange('ea-setup')}
                   onManualLog={() => {
                     if (defaultPortfolioId && defaultPortfolioId !== activePortfolioId) {
-                      onSelectPortfolioId(defaultPortfolioId);
+                      onSelectPortfolioId?.(defaultPortfolioId);
                     }
                   }}
+                  onImportFile={handleGateImportCsvFile}
                 />
               )
             ) : logTradeEntry === 'gate' && !editingTrade ? (
@@ -583,7 +586,8 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
                 isDarkMode={true}
                 onSave={async (t) => {
                   if (editingTrade?.id) {
-                    await onUpdateTrade(t);
+                    const ok = await onUpdateTrade(t);
+                    if (ok === false) return;
                     onClearEditingTrade?.();
                     onViewChange('history');
                   } else {
@@ -596,6 +600,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
                     onViewChange('history');
                   }
                 }}
+                onBatchSave={onBatchAddTrades}
                 currencySymbol={userProfile?.currencySymbol || '$'}
                 trades={trades}
                 userProfile={userProfile}
@@ -740,16 +745,47 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               </div>
             </div>
             <div className="px-4 pt-4 pb-8">
-              <ChecklistBuilder isDarkMode={true} />
-              <TradingLocks
-                portfolios={portfolios || []}
-                activePortfolioId={activePortfolioId}
-                resolveCtraderAccountId={(pid) =>
-                  portfolios?.find((p) => p.id === pid)?.accounts?.find((a) => a.provider === 'ctrader')?.externalAccountId ?? null
-                }
-                timezone={userProfile?.timezone}
-                onGoConnect={() => onViewChange('ea-setup')}
-              />
+              <div className="grid grid-cols-2 gap-1.5 mb-4" role="tablist" aria-label="Rules and trading locks">
+                {([
+                  { id: 'rules', label: 'Rules', Icon: ListChecks },
+                  { id: 'locks', label: 'Trading Locks', Icon: Lock },
+                ] as const).map(({ id, label, Icon }) => {
+                  const active = disciplineTab === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      role="tab"
+                      id={`discipline-tab-${id}`}
+                      aria-selected={active}
+                      aria-controls={`discipline-panel-${id}`}
+                      onClick={() => { try { haptic.selection(); } catch {} setDisciplineTab(id); }}
+                      className={`py-2.5 rounded-lg flex items-center justify-center gap-1.5 text-[11px] font-black uppercase tracking-widest touch-manipulation transition-colors ${
+                        active ? 'bg-[#FF4F01] text-white' : 'bg-white/[0.04] text-zinc-500'
+                      }`}
+                    >
+                      <Icon size={13} strokeWidth={2.5} /> {label}
+                    </button>
+                  );
+                })}
+              </div>
+              {disciplineTab === 'rules' ? (
+                <div role="tabpanel" id="discipline-panel-rules" aria-labelledby="discipline-tab-rules">
+                  <ChecklistBuilder isDarkMode={true} />
+                </div>
+              ) : (
+                <div role="tabpanel" id="discipline-panel-locks" aria-labelledby="discipline-tab-locks">
+                  <TradingLocks
+                    portfolios={portfolios || []}
+                    activePortfolioId={activePortfolioId}
+                    resolveCtraderAccountId={(pid) =>
+                      portfolios?.find((p) => p.id === pid)?.accounts?.find((a) => a.provider === 'ctrader')?.externalAccountId ?? null
+                    }
+                    timezone={userProfile?.timezone}
+                    onGoConnect={() => onViewChange('ea-setup')}
+                  />
+                </div>
+              )}
             </div>
           </div>
         )}

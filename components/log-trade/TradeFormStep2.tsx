@@ -87,8 +87,10 @@ export const TradeFormStep2: React.FC<TradeFormStep2Props> = ({
                         label="Position Size (Lots)"
                         leftIcon={<Hash size={16} />}
                         type="number"
+                        inputMode="decimal"
+                        min="0"
                         placeholder="1.00"
-                        step="0.01"
+                        step="any"
                         value={formData.lots}
                         onChange={(e) => handleInputChange('lots', e.target.value)}
                         isDarkMode={isDarkMode}
@@ -100,6 +102,9 @@ export const TradeFormStep2: React.FC<TradeFormStep2Props> = ({
                 <Input
                     label="Entry Price"
                     type="number"
+                    inputMode="decimal"
+                    min="0"
+                    step="any"
                     placeholder="0.00000"
                     className="font-mono tracking-wide"
                     value={formData.entryPrice}
@@ -110,6 +115,9 @@ export const TradeFormStep2: React.FC<TradeFormStep2Props> = ({
                 <Input
                     label="Exit Price"
                     type="number"
+                    inputMode="decimal"
+                    min="0"
+                    step="any"
                     placeholder="0.00000"
                     className="font-mono tracking-wide"
                     value={formData.exitPrice}
@@ -128,6 +136,9 @@ export const TradeFormStep2: React.FC<TradeFormStep2Props> = ({
                 <Input
                     label="Stop Loss"
                     type="number"
+                    inputMode="decimal"
+                    min="0"
+                    step="any"
                     placeholder="0.00000"
                     className="font-mono tracking-wide text-rose-500"
                     value={formData.stopLoss}
@@ -137,6 +148,9 @@ export const TradeFormStep2: React.FC<TradeFormStep2Props> = ({
                 <Input
                     label="Take Profit"
                     type="number"
+                    inputMode="decimal"
+                    min="0"
+                    step="any"
                     placeholder="0.00000"
                     className="font-mono tracking-wide text-teal-500"
                     value={formData.takeProfit}

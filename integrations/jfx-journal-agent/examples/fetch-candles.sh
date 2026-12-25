@@ -2,7 +2,7 @@
 set -euo pipefail
 
 : "${JFX_KEY:?Set JFX_KEY before running this script}"
-JFX_CTRADER_CANDLES_URL="${JFX_CTRADER_CANDLES_URL:-https://jfxjournal.site/api/ctrader/candles}"
+JFX_CTRADER_CANDLES_URL="${JFX_CTRADER_CANDLES_URL:-https://jfx8.vercel.app/api/ctrader/candles}"
 
 SYMBOL="${1:-EURUSD}"
 TIMEFRAME="${2:-H1}"

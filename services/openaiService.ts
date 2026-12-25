@@ -1,3 +1,5 @@
+import { apiUrl } from '../lib/capacitor';
+
 export const openaiService = {
   isConfigured(): boolean {
     return true; // Routed through server proxy
@@ -21,7 +23,7 @@ export const openaiService = {
 
       const { getSessionToken } = await import('../lib/supabase');
       const token = await getSessionToken();
-      const res = await fetch('/api/transcribe', {
+      const res = await fetch(apiUrl('/api/transcribe'), {
         method: 'POST',
         headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         body: formData,

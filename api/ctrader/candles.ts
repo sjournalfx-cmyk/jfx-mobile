@@ -45,9 +45,10 @@ function mapTimeframeToPeriod(tf: string): number {
     case 'M30': case '30M': return 8;
     case 'H1': case '1H': return 9;
     case 'H4': case '4H': return 10;
-    case 'D1': case '1D': return 11;
-    case 'W1': case '1W': return 12;
-    case 'MN1': case '1MN': case 'MN': return 13;
+    case 'H12': case '12H': return 11;
+    case 'D1': case '1D': return 12;
+    case 'W1': case '1W': return 13;
+    case 'MN1': case '1MN': case 'MN': return 14;
     default: return 9;
   }
 }
@@ -238,33 +239,30 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (from) payload.fromTimestamp = from;
     if (to) payload.toTimestamp = to;
     const barsRes = await session.send(PT.GET_TRENDBARS_REQ, payload);
-    session.close();
-    session = null;
 
-    // cTrader trendbar prices are integers scaled by the symbol's digits —
-    // use 10^digits (NOT a hardcoded 100000) so JPY pairs and synthetic
-    // indices decode correctly. Bars are emitted in real price units.
+    // cTrader trendbar wire prices are always scaled by 10^5 (100000);
+    // `digits` only controls rounding for display.
+    const CTRADER_PRICE_SCALE = 100000;
     const digits = resolved.digits;
-    const divisor = Math.pow(10, digits);
     const decodeBars = (barsRes: any) =>
       ((barsRes.trendbar || []) as any[]).map((bar: any) => {
-        const low = Number(bar.low || 0) / divisor;
+        const low = Number(bar.low || 0) / CTRADER_PRICE_SCALE;
         let time = 0;
         if (bar.utcTimestampInMinutes) time = Number(bar.utcTimestampInMinutes) * 60;
         else if (bar.utcTimestamp) time = Math.floor(Number(bar.utcTimestamp) / 1000);
         else if (bar.timestamp) time = Math.floor(Number(bar.timestamp) / 1000);
         return {
           time,
-          open: Number((low + Number(bar.deltaOpen || 0) / divisor).toFixed(digits)),
-          high: Number((low + Number(bar.deltaHigh || 0) / divisor).toFixed(digits)),
+          open: Number((low + Number(bar.deltaOpen || 0) / CTRADER_PRICE_SCALE).toFixed(digits)),
+          high: Number((low + Number(bar.deltaHigh || 0) / CTRADER_PRICE_SCALE).toFixed(digits)),
           low: Number(low.toFixed(digits)),
-          close: Number((low + Number(bar.deltaClose || 0) / divisor).toFixed(digits)),
+          close: Number((low + Number(bar.deltaClose || 0) / CTRADER_PRICE_SCALE).toFixed(digits)),
         };
       }).sort((a: any, b: any) => a.time - b.time);
 
     let bars = decodeBars(barsRes);
     // The feed intermittently answers "ok but empty" right after a period
-    // boundary or while its cache warms — one bounded retry fixes it.
+    // boundary or while its cache warms — one bounded retry BEFORE closing session.
     let retriedEmpty = false;
     if (bars.length === 0 && !from && !to) {
       await new Promise((r) => setTimeout(r, 400));
@@ -272,6 +270,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       bars = decodeBars(retryRes);
       retriedEmpty = true;
     }
+    session.close();
+    session = null;
 
     // Portfolio attribution so agents can tell which rule set (if any)
     // governs the account they just read candles from.

@@ -1,0 +1,28 @@
+# Vendored copy of the root jfx8 repo's rust/crates/jfx_stats (Phase 4 of the
+# Rust migration), made standalone (no workspace inheritance) so jfx-mobile
+# builds it independently in CI / locally:
+#   wasm-pack build --target web rust/crates/jfx_stats
+# Output lands in rust/crates/jfx_stats/pkg (committed; consumed via
+# rust/wasm/jfxStats.ts). Keep in sync with the root crate when stats maths
+# changes there.
+[workspace]
+
+[package]
+name = "jfx_stats"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.74"
+description = "Pure trade-statistics core for JournalFX (WASM analytics), ported from lib/statsUtils.ts and lib/trade-calculations.ts. No I/O, no env config."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+wasm-bindgen = "0.2"
+
+[dev-dependencies]
+proptest = "1"
+serde_json = "1"

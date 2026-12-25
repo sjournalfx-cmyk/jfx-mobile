@@ -9,15 +9,15 @@ The API key is stored in the `JFX_KEY` environment variable. Never reveal the ke
 
 Base URLs:
 - Journal & Analytics API: https://lwlikhjgwazyrahucatl.supabase.co/functions/v1/jfx-api
-- cTrader Execution API: /api/ctrader/trade (or https://jfxjournal.site/api/ctrader/trade)
-- cTrader Candles API: /api/ctrader/candles (or https://jfxjournal.site/api/ctrader/candles) — GET only
+- cTrader Execution API: /api/ctrader/trade (or https://jfx8.vercel.app/api/ctrader/trade)
+- cTrader Candles API: /api/ctrader/candles (or https://jfx8.vercel.app/api/ctrader/candles) — GET only
 
 Environment (.env downloaded from Settings → Developer Tools):
 ```
 JFX_KEY=jfx_pat_...
 JFX_BASE=https://lwlikhjgwazyrahucatl.supabase.co/functions/v1/jfx-api
-JFX_CTRADER_TRADE_URL=https://jfxjournal.site/api/ctrader/trade
-JFX_CTRADER_CANDLES_URL=https://jfxjournal.site/api/ctrader/candles
+JFX_CTRADER_TRADE_URL=https://jfx8.vercel.app/api/ctrader/trade
+JFX_CTRADER_CANDLES_URL=https://jfx8.vercel.app/api/ctrader/candles
 ```
 
 Auth headers (either works — do not mix a truncated key):
@@ -171,7 +171,7 @@ curl -sS -X PUT -H "X-API-Key: $JFX_KEY" -H "Content-Type: application/json" \
 
 ## 2. cTrader Live Trading (Open, Close, Modify)
 
-Endpoint: `POST /api/ctrader/trade` (or `POST https://jfxjournal.site/api/ctrader/trade`)
+Endpoint: `POST /api/ctrader/trade` (or `POST https://jfx8.vercel.app/api/ctrader/trade`)
 Auth: `X-API-Key: $JFX_KEY` (or `Authorization: Bearer $JFX_KEY`). No broker access tokens needed — the server mints cTrader tokens from the stored OAuth grant.
 Always include header: `Content-Type: application/json`.
 
@@ -193,7 +193,7 @@ Always verify the key and inspect the active account before placing trades:
 curl -sS -H "X-API-Key: $JFX_KEY" \
   -H "Content-Type: application/json" \
   -d '{"action":"check_auth"}' \
-  "${JFX_CTRADER_TRADE_URL:-https://jfxjournal.site/api/ctrader/trade}"
+  "${JFX_CTRADER_TRADE_URL:-https://jfx8.vercel.app/api/ctrader/trade}"
 ```
 Response quality: `symbol` is the resolved broker name (raw symbolIds are translated via `SYMBOLS_LIST`; the full `symbolNames` map is echoed in the response). `currentPrice` is a live mid from the broker quote feed. `profit` is the broker-deposited value; when the feed hasn't supplied one yet it is a labelled estimate — `profitEstimated: true` + `profitCurrency` (quote currency), so convert or mark it as approximate.
 
@@ -203,7 +203,7 @@ If the user specifies a specific broker or account, query all linked accounts fi
 curl -sS -H "X-API-Key: $JFX_KEY" \
   -H "Content-Type: application/json" \
   -d '{"action":"get_accounts"}' \
-  "${JFX_CTRADER_TRADE_URL:-https://jfxjournal.site/api/ctrader/trade}"
+  "${JFX_CTRADER_TRADE_URL:-https://jfx8.vercel.app/api/ctrader/trade}"
 ```
 Returns:
 ```json
@@ -222,7 +222,7 @@ Returns:
 curl -sS -H "X-API-Key: $JFX_KEY" \
   -H "Content-Type: application/json" \
   -d '{"action":"get_positions","isDemo":true}' \
-  "${JFX_CTRADER_TRADE_URL:-https://jfxjournal.site/api/ctrader/trade}"
+  "${JFX_CTRADER_TRADE_URL:-https://jfx8.vercel.app/api/ctrader/trade}"
 ```
 Response quality: `symbol` is the resolved broker name (raw symbolIds are translated via `SYMBOLS_LIST`; the full `symbolNames` map is echoed in the response). `currentPrice` is a live mid from the broker quote feed. `profit` is the broker-deposited value; when the feed hasn't supplied one yet it is a labelled estimate — `profitEstimated: true` + `profitCurrency` (quote currency), so convert or mark it as approximate.
 
@@ -231,6 +231,7 @@ Response quality: `symbol` is the resolved broker name (raw symbolIds are transl
 - `volume` / `volumeLots`: standard lots (e.g. `0.01` = 1 micro lot = 1,000 units).
 - `side`: `"buy"` or `"sell"`.
 - `orderType`: `"market"` (default), `"limit"`, `"stop"`.
+- **Idempotency-Key (required for API-key opens)**: send a fresh UUID v4 in the `Idempotency-Key` header (or `"idempotencyKey"` body field) with every `open`. Reusing the same key with identical parameters replays the stored result (`deduplicated: true`); reusing it with different parameters returns `409`. Missing key → `400 idempotency_key_required`.
 
 ```json
 {
@@ -250,8 +251,9 @@ Response quality: `symbol` is the resolved broker name (raw symbolIds are transl
 ```bash
 curl -sS -H "X-API-Key: $JFX_KEY" \
   -H "Content-Type: application/json" \
+  -H "Idempotency-Key: $(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen)" \
   -d '{"action":"open","symbol":"EURUSD","side":"buy","volumeLots":0.01,"orderType":"market","isDemo":true}' \
-  "${JFX_CTRADER_TRADE_URL:-https://jfxjournal.site/api/ctrader/trade}"
+  "${JFX_CTRADER_TRADE_URL:-https://jfx8.vercel.app/api/ctrader/trade}"
 ```
 
 #### Step 5: Close Position (Full or Partial)
@@ -301,12 +303,12 @@ Only execute trading actions when explicitly requested or confirmed by the user.
 ```bash
 curl -sS -H "X-API-Key: $JFX_KEY" -H "Content-Type: application/json" \
   -d '{"action":"account_summary"}' \
-  "${JFX_CTRADER_TRADE_URL:-https://jfxjournal.site/api/ctrader/trade}"
+  "${JFX_CTRADER_TRADE_URL:-https://jfx8.vercel.app/api/ctrader/trade}"
 ```
 
 Reads the connected cTrader account: `{ balance, equity, margin, depositAssetId, swapFree, traderLogin, broker }` (amounts in the deposit currency). Pass `ctidTraderAccountId`/`isDemo` to target a specific account; otherwise the user's default account is used.
 
-Endpoint: `GET /api/ctrader/candles?symbol=EURUSD&timeframe=H1&count=500` (or `GET https://jfxjournal.site/api/ctrader/candles?...`) — **GET only**; a `POST` returns `405 { error: "Method not allowed" }` by design.
+Endpoint: `GET /api/ctrader/candles?symbol=EURUSD&timeframe=H1&count=500` (or `GET https://jfx8.vercel.app/api/ctrader/candles?...`) — **GET only**; a `POST` returns `405 { error: "Method not allowed" }` by design.
 Header: `X-API-Key: $JFX_KEY` — requires `trades:read` (or `trades:write`).
 Reads live trendbars from the user's own broker account (their cTrader must be connected), unlike the shared backtest store.
 

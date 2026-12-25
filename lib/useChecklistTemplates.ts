@@ -1,7 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChecklistTemplate, ChecklistTemplateItem, ChecklistPhase } from '../types';
 import { useLocalStorage } from '../hooks/useLocalStorage';
-import { DEFAULT_TEMPLATE_SEED, newItemId, newTemplateId } from './disciplineChecklist';
+import {
+  DEFAULT_TEMPLATE_SEED,
+  newItemId,
+  newTemplateId,
+  sanitizeTemplates,
+  stampChangedTemplates,
+} from './disciplineChecklist';
 
 const TEMPLATES_KEY = 'jfx_checklist_templates';
 const ACTIVE_KEY = 'jfx_active_checklist_template';
@@ -69,9 +75,19 @@ const mergeTemplates = (local: ChecklistTemplate[], remote: ChecklistTemplate[])
 const resolveActiveId = (
   merged: ChecklistTemplate[],
   localActiveId: string,
-  remoteActiveId: string
+  remoteActiveId: string,
+  remoteTemplates: ChecklistTemplate[] = []
 ): string => {
-  const local = merged.find((t) => t.id === localActiveId);
+  // localActiveId is '' until the user explicitly picks a template; fall back
+  // to the locally-active template carrying rules that the cloud does not
+  // know yet (e.g. the seed template edited before the cloud load resolved)
+  // so that edit stays visible instead of switching away to the cloud copy.
+  const local =
+    merged.find((t) => t.id === localActiveId) ??
+    merged.find(
+      (t) => t.isActive && t.items.length > 0 && !remoteTemplates.some((r) => r.id === t.id)
+    ) ??
+    merged.find((t) => t.isActive && t.items.length > 0);
   const remote = merged.find((t) => t.id === remoteActiveId);
   if (!remote) return localActiveId || merged.find((t) => t.isActive)?.id || merged[0]?.id || '';
   if (!local) return remote.id;
@@ -88,9 +104,17 @@ export const useChecklistTemplates = () => {
   const [activeId, setActiveId] = useLocalStorage<string>(ACTIVE_KEY, '');
 
   const templates = useMemo(
-    () => stripLegacySeedRules(ensureSeeded(stored)),
+    () => stripLegacySeedRules(ensureSeeded(sanitizeTemplates(stored))),
     [stored],
   );
+
+  // Latest stored value for async merge paths: the cloud-load effect must
+  // merge against the CURRENT local doc, not the mount-time snapshot, or a
+  // rule edited before the cloud reply lands gets clobbered by the merge.
+  const storedRef = useRef(stored);
+  useEffect(() => {
+    storedRef.current = stored;
+  }, [stored]);
 
   // One-time cleanup: persist the stripped list so legacy seed rules vanish
   // from storage too (not just from view). Runs only when stripping changed
@@ -98,14 +122,14 @@ export const useChecklistTemplates = () => {
   const cleanedRef = useRef(false);
   useEffect(() => {
     if (cleanedRef.current) return;
-    const before = ensureSeeded(stored);
+    const before = sanitizeTemplates(ensureSeeded(stored));
     const after = stripLegacySeedRules(before);
     const changed =
-      before.length !== after.length ||
-      before.some((t, i) => t.items.length !== after[i].items.length);
+      JSON.stringify(before) !== JSON.stringify(after) ||
+      JSON.stringify(before) !== JSON.stringify(ensureSeeded(stored));
     if (!changed) return;
     cleanedRef.current = true;
-    setStored(after.map((t) => ({ ...t, updatedAt: new Date().toISOString() })));
+    setStored(stampChangedTemplates(before, after, new Date().toISOString()));
   }, [stored, setStored]);
 
   const activeTemplate: ChecklistTemplate = useMemo(() => {
@@ -120,20 +144,35 @@ export const useChecklistTemplates = () => {
     activeIdRef.current = activeId;
   }, [activeId]);
 
-  const pushToCloud = useCallback(async (next: ChecklistTemplate[], nextActiveId: string) => {
-    // Nothing meaningful to publish yet (a blank seed is not a checklist).
-    const meaningful = next.some((t) => t.items.length > 0 || !isBlankSeed(t));
-    if (!meaningful) return;
-    try {
-      const m = await import('../services/dataService');
-      await m.dataService.saveDisciplineSettings({
-        checklistTemplates: next,
-        activeChecklistTemplateId: nextActiveId,
-      });
-    } catch {
-      // Offline or table missing — the local cache stays authoritative.
-    }
-  }, []);
+  const [syncFailed, setSyncFailed] = useState(false);
+
+  const pushToCloud = useCallback(
+    async (next: ChecklistTemplate[], nextActiveId: string, opts?: { force?: boolean }) => {
+      // Nothing meaningful to publish yet (a blank seed is not a checklist).
+      // User-initiated edits pass force: deleting the last rule must publish
+      // the empty doc, otherwise the cloud keeps the old rules forever and
+      // the merge resurrects them on this/other devices.
+      const meaningful = next.some((t) => t.items.length > 0 || !isBlankSeed(t));
+      if (!meaningful && !opts?.force) return;
+      try {
+        const m = await import('../services/dataService');
+        await m.dataService.saveDisciplineSettings({
+          checklistTemplates: next,
+          activeChecklistTemplateId: nextActiveId,
+        });
+        setSyncFailed(false);
+      } catch {
+        // Offline or table missing — local cache stays authoritative, but
+        // surface it so the user knows rules are not backed up yet.
+        setSyncFailed(true);
+      }
+    },
+    []
+  );
+
+  const retrySync = useCallback(() => {
+    void pushToCloud(templates, activeTemplate.id, { force: true });
+  }, [pushToCloud, templates, activeTemplate.id]);
 
   // Pull the cloud copy once and merge it into the local cache.
   const cloudLoadedRef = useRef(false);
@@ -145,20 +184,28 @@ export const useChecklistTemplates = () => {
         const remote = await m.dataService.getDisciplineSettings();
         if (!alive || !remote) return;
         cloudLoadedRef.current = true;
-        const remoteTemplates = Array.isArray(remote.checklistTemplates) ? remote.checklistTemplates : [];
-        const localTemplates = ensureSeeded(stored);
+        const remoteTemplates = sanitizeTemplates(
+          Array.isArray(remote.checklistTemplates) ? remote.checklistTemplates : []
+        );
+        // Merge against the CURRENT local doc (storedRef), not the mount-time
+        // snapshot — edits made while the cloud load was in flight survive.
+        const localTemplates = sanitizeTemplates(ensureSeeded(storedRef.current));
         const merged = stripLegacySeedRules(mergeTemplates(localTemplates, remoteTemplates));
         if (merged.length === 0) return;
-        const mergedActiveId = resolveActiveId(merged, activeIdRef.current, remote.activeChecklistTemplateId || '');
+        const mergedActiveId = resolveActiveId(
+          merged,
+          activeIdRef.current,
+          remote.activeChecklistTemplateId || '',
+          remoteTemplates
+        );
         setStored(merged);
+        storedRef.current = merged;
         setActiveId(mergedActiveId);
-        // The local copy may be newer than the cloud one (e.g. edited while
-        // offline) — publish the merged state so both sides agree.
-        const localNewest = localTemplates.some((t) => {
-          const counterpart = remoteTemplates.find((r) => r.id === t.id);
-          return !counterpart || timestampOf(t) > timestampOf(counterpart);
-        });
-        if (localNewest) await pushToCloud(merged, mergedActiveId);
+        // Publish whenever the merge differs from the cloud doc (local edits
+        // made offline / during load, or sanitization healing a corrupt doc).
+        if (JSON.stringify(merged) !== JSON.stringify(remoteTemplates)) {
+          await pushToCloud(merged, mergedActiveId);
+        }
       } catch {
         // Cloud unreachable — keep the local cache.
       }
@@ -172,9 +219,12 @@ export const useChecklistTemplates = () => {
 
   const persist = useCallback(
     (next: ChecklistTemplate[]) => {
-      const stamped = next.map((t) => ({ ...t, updatedAt: new Date().toISOString() }));
+      // Stamp only templates that actually changed — blanket stamping makes
+      // untouched templates win the cross-device merge over newer edits.
+      const stamped = stampChangedTemplates(storedRef.current, next, new Date().toISOString());
+      storedRef.current = stamped;
       setStored(stamped);
-      void pushToCloud(stamped, activeIdRef.current);
+      void pushToCloud(stamped, activeIdRef.current, { force: true });
     },
     [pushToCloud, setStored],
   );
@@ -183,9 +233,14 @@ export const useChecklistTemplates = () => {
     (id: string) => {
       setActiveId(id);
       activeIdRef.current = id;
-      const stamped = templates.map((t) => ({ ...t, isActive: t.id === id, updatedAt: new Date().toISOString() }));
+      const stamped = stampChangedTemplates(
+        storedRef.current,
+        templates.map((t) => ({ ...t, isActive: t.id === id })),
+        new Date().toISOString()
+      );
+      storedRef.current = stamped;
       setStored(stamped);
-      void pushToCloud(stamped, id);
+      void pushToCloud(stamped, id, { force: true });
     },
     [pushToCloud, setActiveId, setStored, templates],
   );
@@ -250,6 +305,38 @@ export const useChecklistTemplates = () => {
     [persist, templates, activeTemplate.id],
   );
 
+  const createTemplate = useCallback(
+    (name = 'New Checklist') => {
+      const now = new Date().toISOString();
+      const template: ChecklistTemplate = {
+        id: newTemplateId(),
+        name: name.trim() || 'New Checklist',
+        isActive: false,
+        createdAt: now,
+        updatedAt: now,
+        items: [],
+      };
+      persist([...templates, template]);
+      return template;
+    },
+    [persist, templates]
+  );
+
+  const deleteTemplate = useCallback(
+    (id: string) => {
+      let remaining = templates.filter((t) => t.id !== id);
+      if (remaining.length === 0) remaining = [blankTemplate()];
+      const wasActive = activeTemplate.id === id;
+      const nextActiveId = wasActive ? remaining[0].id : activeIdRef.current;
+      if (wasActive) {
+        setActiveId(nextActiveId);
+        activeIdRef.current = nextActiveId;
+      }
+      persist(remaining.map((t) => ({ ...t, isActive: t.id === nextActiveId })));
+    },
+    [persist, templates, activeTemplate.id, setActiveId]
+  );
+
   return {
     templates,
     activeTemplate,
@@ -259,5 +346,9 @@ export const useChecklistTemplates = () => {
     removeItem,
     moveItem,
     renameTemplate,
+    createTemplate,
+    deleteTemplate,
+    syncFailed,
+    retrySync,
   };
 };

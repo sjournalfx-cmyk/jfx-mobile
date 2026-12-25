@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../lib/capacitor', () => ({
-  apiBaseUrl: 'https://api.jfxjournal.site',
-  apiUrl: (path: string) => `https://api.jfxjournal.site${path}`,
+  apiBaseUrl: 'https://api.jfx8.vercel.app',
+  apiUrl: (path: string) => `https://api.jfx8.vercel.app${path}`,
   isNative: true,
 }));
 
@@ -26,17 +26,18 @@ describe('mobile cTrader OAuth state', () => {
     const url = new URL(service.getAuthorizeUrl());
     const state = url.searchParams.get('state');
 
-    expect(state).toBe('jfx-native');
-    expect(localStorage.getItem('jfx_ctrader_oauth_state')).toBe('jfx-native');
+    expect(state).toMatch(/^jfx-native:.+/);
+    expect(localStorage.getItem('jfx_ctrader_oauth_state')).toBe(state);
   });
 
   it('rejects a native callback with missing or mismatched state', async () => {
     const service = await import('../services/ctraderService');
-    localStorage.setItem('jfx_ctrader_oauth_state', 'jfx-native');
+    localStorage.setItem('jfx_ctrader_oauth_state', 'jfx-native:expected-nonce');
 
     await expect(service.exchangeCode('code', null)).resolves.toMatchObject({ ok: false });
     await expect(service.exchangeCode('code', 'invalid-state')).resolves.toMatchObject({ ok: false });
-    expect(localStorage.getItem('jfx_ctrader_oauth_state')).toBe('jfx-native');
+    await expect(service.exchangeCode('code', 'jfx-native:wrong-nonce')).resolves.toMatchObject({ ok: false });
+    expect(localStorage.getItem('jfx_ctrader_oauth_state')).toBe('jfx-native:expected-nonce');
   });
 });
 

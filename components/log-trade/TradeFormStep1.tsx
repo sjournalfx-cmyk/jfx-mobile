@@ -1,10 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, lazy, Suspense } from 'react';
 import { Layout, Target, Clock, Calendar, Mic, Trash2, Square } from 'lucide-react';
 import { AssetType } from '../../types';
 import { Select } from '../Select';
 import { Input } from '../ui/Input';
 import { StarRating } from '../ui/StarRating';
-import RichTextEditor from '../RichTextEditor';
+const RichTextEditor = lazy(() => import('../RichTextEditor'));
 import { FeatureGate } from '../ui/FeatureGate';
 import { AudioNote, isAudioSource } from '../ui/AudioNote';
 import { cn } from '../../lib/utils';
@@ -19,6 +19,7 @@ interface TradeFormStep1Props {
 }
 
 const MAX_VOICE_NOTE_SECONDS = 180;
+const MAX_VOICE_NOTE_BYTES = 2 * 1024 * 1024; // 2 MB raw audio cap for DB data URL storage
 
 const formatDuration = (totalSeconds: number) => {
     const minutes = Math.floor(totalSeconds / 60);
@@ -107,11 +108,15 @@ export const TradeFormStep1: React.FC<TradeFormStep1Props> = ({
         mediaStreamRef.current = stream;
         mediaChunksRef.current = [];
 
-        const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-            ? 'audio/webm;codecs=opus'
-            : MediaRecorder.isTypeSupported('audio/webm')
-                ? 'audio/webm'
-                : '';
+        const mimeType = typeof MediaRecorder.isTypeSupported === 'function'
+            ? (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+                ? 'audio/webm;codecs=opus'
+                : MediaRecorder.isTypeSupported('audio/webm')
+                    ? 'audio/webm'
+                    : MediaRecorder.isTypeSupported('audio/mp4')
+                        ? 'audio/mp4'
+                        : '')
+            : '';
         let recorder: MediaRecorder;
         try {
             recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
@@ -129,8 +134,10 @@ export const TradeFormStep1: React.FC<TradeFormStep1Props> = ({
 
         recorder.onstop = () => {
             try {
-                const blob = new Blob(mediaChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
-                if (blob.size > 0) {
+                const blob = new Blob(mediaChunksRef.current, { type: recorder.mimeType || mimeType || 'audio/webm' });
+                if (blob.size > MAX_VOICE_NOTE_BYTES) {
+                    setVoiceNoteError('Recording is too large (max 2 MB). Record a shorter voice note.');
+                } else if (blob.size > 0) {
                     const reader = new FileReader();
                     reader.onloadend = () => {
                         if (typeof reader.result === 'string') {
@@ -199,7 +206,6 @@ export const TradeFormStep1: React.FC<TradeFormStep1Props> = ({
                     onChange={(e) => handleInputChange('pair', e.target.value.toUpperCase())}
                     error={pairError || undefined}
                     isDarkMode={isDarkMode}
-                    autoFocus
                     disabled={isDesktopBridgeTrade}
                     className={cn("uppercase placeholder:normal-case", isDesktopBridgeTrade && "cursor-not-allowed opacity-60")}
                 />
@@ -229,8 +235,10 @@ export const TradeFormStep1: React.FC<TradeFormStep1Props> = ({
                     value={formData.session}
                     onChange={(val) => handleInputChange('session', val)}
                     options={[
-                        { value: 'New York Session', label: 'New York Session' },
+                        { value: 'Asian Session', label: 'Asian Session' },
                         { value: 'London Session', label: 'London Session' },
+                        { value: 'London/NY Overlap', label: 'London/NY Overlap' },
+                        { value: 'New York Session', label: 'New York Session' },
                         { value: 'Tokyo Session', label: 'Tokyo Session' },
                         { value: 'Sydney Session', label: 'Sydney Session' },
                     ]}
@@ -414,13 +422,15 @@ export const TradeFormStep1: React.FC<TradeFormStep1Props> = ({
                     Entry Comment
                 </label>
                 <div className="relative">
-                    <RichTextEditor
-                        isDarkMode={isDarkMode}
-                        placeholder="Describe your rationale for entering the trade..."
-                        content={formData.notes}
-                        onChange={(val) => handleInputChange('notes', val)}
-                        minHeight="70px"
-                    />
+                    <Suspense fallback={<div className="rounded-lg border p-3 text-sm opacity-60">Loading editor…</div>}>
+                        <RichTextEditor
+                            isDarkMode={isDarkMode}
+                            placeholder="Describe your rationale for entering the trade..."
+                            content={formData.notes}
+                            onChange={(val) => handleInputChange('notes', val)}
+                            minHeight="70px"
+                        />
+                    </Suspense>
                 </div>
             </div>
         </div>

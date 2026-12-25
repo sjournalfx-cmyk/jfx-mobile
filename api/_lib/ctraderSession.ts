@@ -44,21 +44,50 @@ export function openCtraderSession(
       return reject(e);
     }
 
+    let settled = false;
     const timer = setTimeout(() => {
-      try { ws.close(); } catch {}
-      reject(new Error(`Connection timeout to ${host}`));
+      if (!settled) {
+        settled = true;
+        try { ws.close(); } catch {}
+        reject(new Error(`Connection timeout to ${host}`));
+      }
     }, timeoutMs);
 
     let msgId = 0;
-    const pending = new Map<string, { resolve: (v: any) => void; reject: (err: any) => void }>();
+    const pending = new Map<
+      string,
+      { resolve: (v: any) => void; reject: (err: any) => void; timer: ReturnType<typeof setTimeout> }
+    >();
     const eventListeners = new Set<(payloadType: number, payload: Record<string, any>) => void>();
 
-    const send = (payloadType: number, payload: Record<string, any>): Promise<any> =>
+    const failAllPending = (err: Error) => {
+      for (const [, p] of pending) {
+        clearTimeout(p.timer);
+        p.reject(err);
+      }
+      pending.clear();
+    };
+
+    const send = (payloadType: number, payload: Record<string, any>, reqTimeoutMs = 30000): Promise<any> =>
       new Promise((res, rej) => {
+        if (ws.readyState !== WebSocket.OPEN) {
+          rej(new Error('cTrader session closed'));
+          return;
+        }
         const clientMsgId = `api_${++msgId}_${Date.now()}`;
-        pending.set(clientMsgId, { resolve: res, reject: rej });
-      ws.send(JSON.stringify({ clientMsgId, payloadType, payload }));
-    });
+        const reqTimer = setTimeout(() => {
+          pending.delete(clientMsgId);
+          rej(new Error(`Request timed out (payloadType ${payloadType})`));
+        }, reqTimeoutMs);
+        pending.set(clientMsgId, { resolve: res, reject: rej, timer: reqTimer });
+        ws.send(JSON.stringify({ clientMsgId, payloadType, payload }), (err) => {
+          if (err) {
+            clearTimeout(reqTimer);
+            pending.delete(clientMsgId);
+            rej(err);
+          }
+        });
+      });
 
     const onEvent = (listener: (payloadType: number, payload: Record<string, any>) => void) => {
       eventListeners.add(listener);
@@ -71,7 +100,8 @@ export function openCtraderSession(
         if (msg.clientMsgId && pending.has(msg.clientMsgId)) {
           const p = pending.get(msg.clientMsgId)!;
           pending.delete(msg.clientMsgId);
-          if (msg.payloadType === 2142) {
+          clearTimeout(p.timer);
+          if (msg.payloadType === 2142 || msg.payloadType === 2132) {
             const desc = msg.payload?.description || msg.payload?.errorCode || 'cTrader Error';
             p.reject(new Error(desc));
           } else {
@@ -79,19 +109,33 @@ export function openCtraderSession(
           }
           return;
         }
-        // Server-push events (no clientMsgId): fan out to onEvent listeners.
-        for (const listener of eventListeners) {
-          try { listener(msg.payloadType, msg.payload); } catch {}
-        }
-        for (const listener of eventListeners) {
-          try { listener(Number(msg.payloadType), msg.payload || {}); } catch { /* listener isolation */ }
+        // Server-push events (or unmatched execution/error events): fan out once.
+        const ptNum = Number(msg.payloadType);
+        if (!msg.clientMsgId || ptNum === 2131 || ptNum === 2126 || ptNum === 2132 || ptNum === 2123) {
+          for (const listener of eventListeners) {
+            try { listener(ptNum, msg.payload || {}); } catch { /* listener isolation */ }
+          }
         }
       } catch {}
     });
 
     ws.on('error', (err) => {
       clearTimeout(timer);
-      reject(err);
+      failAllPending(err instanceof Error ? err : new Error(String(err)));
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+
+    ws.on('close', () => {
+      clearTimeout(timer);
+      const err = new Error('cTrader session closed');
+      failAllPending(err);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
     });
 
     ws.on('open', async () => {
@@ -102,17 +146,23 @@ export function openCtraderSession(
         }
 
         clearTimeout(timer);
-        resolve({
-          send,
-          onEvent,
-          close: () => {
-            try { ws.close(); } catch {}
-          },
-        });
+        if (!settled) {
+          settled = true;
+          resolve({
+            send,
+            onEvent,
+            close: () => {
+              try { ws.close(); } catch {}
+            },
+          });
+        }
       } catch (err) {
         clearTimeout(timer);
         try { ws.close(); } catch {}
-        reject(err);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
       }
     });
   });
@@ -129,30 +179,39 @@ export async function mintAccessToken(
   clientSecret: string,
   refreshToken: string,
 ): Promise<{ accessToken: string; refreshToken: string | null; expiresInSeconds: number }> {
-  const tokenUrl = new URL(CTRADER_TOKEN_URL);
-  tokenUrl.searchParams.set('grant_type', 'refresh_token');
-  tokenUrl.searchParams.set('refresh_token', refreshToken);
-  tokenUrl.searchParams.set('client_id', clientId);
-  tokenUrl.searchParams.set('client_secret', clientSecret);
+  const form = new URLSearchParams({
+    grant_type: 'refresh_token',
+    refresh_token: refreshToken,
+    client_id: clientId,
+    client_secret: clientSecret,
+  });
 
   // Bound the mint (see refresh.ts): an unbounded fetch that hangs until the
   // invocation is killed orphans the refresh lease with no clean failure.
-  const res = await fetch(tokenUrl.toString(), {
-    headers: { Accept: 'application/json' },
+  // Use POST form body so client_secret/refresh_token never sit in query logs.
+  const res = await fetch(CTRADER_TOKEN_URL, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: form.toString(),
     signal: AbortSignal.timeout(25000),
   });
 
   const body = await res.json().catch(() => ({}));
-  if (!res.ok || body.errorCode || !body.accessToken) {
-    const msg = body.description || body.errorCode || `cTrader refresh failed (HTTP ${res.status})`;
+  const accessToken = body.accessToken || body.access_token;
+  const newRefreshToken = body.refreshToken || body.refresh_token;
+  if (!res.ok || body.errorCode || body.error || !accessToken) {
+    const msg = body.description || body.error_description || body.errorCode || body.error || `cTrader refresh failed (HTTP ${res.status})`;
     throw new Error(msg);
   }
 
   return {
-    accessToken: String(body.accessToken),
-    refreshToken: body.refreshToken ? String(body.refreshToken) : null,
-    expiresInSeconds: Number.isFinite(Number(body.expiresIn || body.expires_in))
-      ? Math.max(60, Number(body.expiresIn || body.expires_in))
+    accessToken: String(accessToken),
+    refreshToken: newRefreshToken ? String(newRefreshToken) : null,
+    expiresInSeconds: Number.isFinite(Number(body.expiresIn ?? body.expires_in))
+      ? Math.max(60, Number(body.expiresIn ?? body.expires_in))
       : 300,
   };
 }

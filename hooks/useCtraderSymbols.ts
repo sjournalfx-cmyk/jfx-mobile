@@ -5,6 +5,10 @@ export interface CtraderQuoteSymbol {
   symbolName: string;
   digits?: number;
   description?: string;
+  /** Raw cTrader volume constraints in volume cents (10^7 = 1.0 lot). */
+  minVolume?: number;
+  maxVolume?: number;
+  stepVolume?: number;
 }
 
 interface UseCtraderSymbolsResult {
@@ -25,6 +29,17 @@ const SYMBOLS_FRESH_MS = 2 * 60 * 1000;
 const symbolsCache = new Map<number, SymbolsCacheEntry>();
 const pendingLoads = new Map<number, Promise<SymbolsCacheEntry>>();
 
+export function clearSymbolsCache(): void {
+  symbolsCache.clear();
+  pendingLoads.clear();
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('ctrader_auth_logout', () => {
+    clearSymbolsCache();
+  });
+}
+
 const loadSymbols = (accountId: number, forceAccounts: boolean = false): Promise<SymbolsCacheEntry> => {
   const pending = pendingLoads.get(accountId);
   if (pending) return pending;
@@ -41,12 +56,19 @@ const loadSymbols = (accountId: number, forceAccounts: boolean = false): Promise
     }
 
     const list = await svc.getCachedSymbolsList(accountId, demo);
+    const finitePos = (v: unknown): number | undefined => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : undefined;
+    };
     const symbols: CtraderQuoteSymbol[] = (list || [])
       .map((s: any) => ({
         symbolId: Number(s.symbolId ?? s.id),
         symbolName: String(s.symbolName ?? s.name ?? `ID ${s.symbolId ?? s.id}`),
-        digits: s.digits !== undefined ? Number(s.digits) : undefined,
+        digits: s.digits !== undefined && s.digits !== null && s.digits !== '' ? Number(s.digits) : undefined,
         description: s.description ? String(s.description) : undefined,
+        minVolume: finitePos(s.minVolume),
+        maxVolume: finitePos(s.maxVolume),
+        stepVolume: finitePos(s.stepVolume),
       }))
       .filter((s: CtraderQuoteSymbol) => Number.isFinite(s.symbolId) && s.symbolName)
       .sort((a: CtraderQuoteSymbol, b: CtraderQuoteSymbol) => a.symbolName.localeCompare(b.symbolName));

@@ -138,6 +138,16 @@ export const usePortfolios = (userId: string | null) => {
   const [isLoading, setIsLoading] = useState(false);
   const userRef = useRef<string | null>(userId);
   const syncedOnce = useRef(false);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Persist cache + active selection per user safely.
   // CRITICAL: Only write if userRef.current === userId.
@@ -221,10 +231,11 @@ export const usePortfolios = (userId: string | null) => {
           }
         }
         const merged = [...server, ...flushed];
-        // Collapse duplicate defaults: if the seed survived and server has a
-        // real default, drop the seed.
-        const realDefault = merged.find(p => p.id !== 'default' && p.isDefault) || merged.find(p => p.id !== 'default');
+        // Collapse duplicate defaults: only drop the local seed when the server
+        // has a real flagged Default portfolio (never promote a custom one).
+        const realDefault = merged.find(p => p.id !== 'default' && p.isDefault);
         const finalList = realDefault ? merged.filter(p => p.id !== 'default') : merged;
+        if (userRef.current !== uid) return;
         setPortfolios(finalList);
         try { storeSet(cacheKey(uid), JSON.stringify(finalList)); } catch {}
         const defId = resolveDefaultId(finalList);
@@ -239,10 +250,14 @@ export const usePortfolios = (userId: string | null) => {
       // Transient failure (network, auth timing, table missing): retry once
       // after a short delay so portfolios aren't permanently lost after reinstall.
       console.warn('[usePortfolios] syncWithServer failed (attempt', attempt, '):', syncErr);
-      if (attempt < 2) {
+      if (attempt < 2 && userRef.current === uid) {
         const delay = (attempt + 1) * 3000; // 3s, 6s
-        setTimeout(() => void syncWithServer(uid, attempt + 1), delay);
-      } else {
+        if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = setTimeout(() => {
+          retryTimerRef.current = null;
+          if (userRef.current === uid) void syncWithServer(uid, attempt + 1);
+        }, delay);
+      } else if (attempt >= 2) {
         console.error('[usePortfolios] syncWithServer gave up after', attempt + 1, 'attempts');
       }
     } finally {
@@ -253,6 +268,10 @@ export const usePortfolios = (userId: string | null) => {
   // Reload when the account changes (login / logout / switch).
   useEffect(() => {
     if (userRef.current === userId && syncedOnce.current) return;
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
     userRef.current = userId;
     syncedOnce.current = false;
     const cached = readCache(userId);

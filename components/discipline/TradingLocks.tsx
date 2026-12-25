@@ -16,7 +16,6 @@ import {
   editPairWhitelist,
   formatUnlockCountdown,
   isRuleActive,
-  normalizePortfolioLocks,
   pairCountLabel,
   readLockStats,
   readPortfolioLocks,
@@ -49,18 +48,6 @@ const RULE_NAMES: Record<RuleKey, string> = {
 
 const ctraderPortfolios = (portfolios: Portfolio[]): Portfolio[] =>
   (portfolios || []).filter((p) => (p.source || 'manual') === 'ctrader' && !p.isArchived);
-
-const hasConfiguredLocks = (locks: PortfolioLocks): boolean =>
-  locks.pairWhitelist.enabled ||
-  locks.maxTrades.enabled ||
-  locks.lotGuard.enabled ||
-  !!locks.pairWhitelist.pendingChange ||
-  !!locks.maxTrades.pendingChange ||
-  !!locks.lotGuard.pendingChange ||
-  locks.pairWhitelist.symbolIds.length > 0 ||
-  locks.lotGuard.minLots !== undefined ||
-  locks.lotGuard.maxLots !== undefined ||
-  locks.maxTrades.maxPerDay !== 2;
 
 const cleanDecimal = (text: string): string => {
   const parts = text.replace(/[^0-9.]/g, '').split('.');
@@ -204,8 +191,13 @@ export const TradingLocks: React.FC<TradingLocksProps> = ({
     const seq = ++syncSeq.current;
     try {
       const m = await import('../../services/dataService');
-      await m.dataService.savePortfolioLocks(pid, next);
-      if (seq === syncSeq.current) setSyncFailed(false);
+      const serverTs = await m.dataService.savePortfolioLocks(pid, next);
+      if (seq === syncSeq.current) {
+        setSyncFailed(false);
+        // Adopt server time so a skewed device clock cannot shadow newer
+        // cloud locks in future merges.
+        if (serverTs) writePortfolioLocks(pid, next, serverTs);
+      }
     } catch {
       if (seq === syncSeq.current) setSyncFailed(true);
     }
@@ -249,29 +241,13 @@ export const TradingLocks: React.FC<TradingLocksProps> = ({
     setLocks(local);
     const loadSeq = persistSeq.current;
     void (async () => {
-      try {
-        const m = await import('../../services/dataService');
-        const remote = await m.dataService.loadPortfolioLocks(selectedPid);
-        if (!alive || persistSeq.current !== loadSeq) return;
-        if (!remote) {
-          if (hasConfiguredLocks(local)) void saveToCloud(selectedPid, local);
-          return;
-        }
-        const currentLocal = readPortfolioLocks(selectedPid);
-        const remoteAt = Date.parse(remote.updatedAt || '') || 0;
-        const localAt = Date.parse(currentLocal.updatedAt || '') || 0;
-        if (remoteAt > localAt) {
-          const normalized = normalizePortfolioLocks(remote);
-          writePortfolioLocks(selectedPid, normalized);
-          syncNativeLockChangeNotifications(selectedPid, normalized);
-          setLocks(normalized);
-        } else if (localAt > remoteAt) {
-          syncNativeLockChangeNotifications(selectedPid, currentLocal);
-          void saveToCloud(selectedPid, currentLocal);
-        }
-      } catch {
-        // Cloud unreachable: keep using the local cache.
-      }
+      const { loadAndSyncPortfolioLocks } = await import('../../lib/portfolioLocksSync');
+      const effective = await loadAndSyncPortfolioLocks(selectedPid, {
+        isStale: () => !alive || persistSeq.current !== loadSeq,
+      });
+      if (!alive || persistSeq.current !== loadSeq) return;
+      syncNativeLockChangeNotifications(selectedPid, effective);
+      setLocks(effective);
     })();
     return () => {
       alive = false;
@@ -428,7 +404,10 @@ export const TradingLocks: React.FC<TradingLocksProps> = ({
   }, [symbols, query]);
 
   const stats = selectedPid ? readLockStats(selectedPid, dayKeyInTz(Date.now(), timezone)) : { blocks: 0, fills: 0 };
-  const blocksToday = serverBlocks ?? stats.blocks;
+  // Server rows (agent/proxy enforcement) and this device's client-gated
+  // blocks are disjoint events — sum them instead of masking local blocks
+  // whenever the server query succeeds with 0.
+  const blocksToday = (serverBlocks ?? 0) + stats.blocks;
 
   const selectedPortfolio = options.find((p) => p.id === selectedPid) ?? null;
 

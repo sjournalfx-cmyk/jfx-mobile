@@ -8,6 +8,8 @@ import {
   applyElapsedLockChanges,
   hasNotifiedLockChange,
   markLockChangeNotified,
+  readPortfolioLocks,
+  writePortfolioLocks,
   pendingChangeDescription,
   pendingChangeElapsed,
   type LockRuleKey,
@@ -444,12 +446,16 @@ export function initTradingNotificationsListener(): () => void {
           const deal = payload.deal;
           const symbolName = payload.symbolName || order?.symbolName || position?.symbolName || 'Position';
 
-          // ORDER_ACCEPTED (1)
-          if (execType === 1 && order) {
+          const moneyDigits = Number(deal?.moneyDigits ?? deal?.closePositionDetail?.moneyDigits ?? position?.moneyDigits ?? 2);
+          const moneyDivisor = Number.isFinite(moneyDigits) && moneyDigits >= 0 && moneyDigits <= 12 ? Math.pow(10, moneyDigits) : 100;
+          const VOLUME_CENTS_PER_LOT = 10_000_000;
+
+          // ORDER_ACCEPTED (2)
+          if (execType === 2 && order) {
             // Pending order placed (orderType: 2=LIMIT, 3=STOP, 4=STOP_LIMIT)
             if (order.orderType && order.orderType > 1) {
               const typeMap: Record<number, string> = { 2: 'Limit', 3: 'Stop', 4: 'Stop Limit' };
-              const volLots = order.volume ? Number(order.volume) / 100000 : 0.01;
+              const volLots = order.volume ? Number(order.volume) / VOLUME_CENTS_PER_LOT : 0.01;
               notifyOrderPlaced({
                 symbol: symbolName,
                 side: order.tradeSide === 2 ? 'sell' : 'buy',
@@ -460,14 +466,15 @@ export function initTradingNotificationsListener(): () => void {
             }
           }
 
-          // ORDER_FILLED (2)
-          else if (execType === 2) {
+          // ORDER_FILLED (3)
+          else if (execType === 3) {
             // If deal indicates close or position is closed
             if (deal?.closePositionDetail || position?.positionStatus === 2) {
-              const pnl = deal?.closePositionDetail?.grossProfit
-                ? Number(deal.closePositionDetail.grossProfit) / 100
+              const rawGross = deal?.closePositionDetail?.grossProfit;
+              const pnl = rawGross !== undefined && rawGross !== null && Number.isFinite(Number(rawGross))
+                ? Number(rawGross) / moneyDivisor
                 : undefined;
-              const vol = deal?.volume ? Number(deal.volume) / 100000 : undefined;
+              const vol = deal?.volume ? Number(deal.volume) / VOLUME_CENTS_PER_LOT : undefined;
               notifyPositionClosed({
                 symbol: symbolName,
                 volume: vol,
@@ -477,9 +484,9 @@ export function initTradingNotificationsListener(): () => void {
             } else if (order || position) {
               // Position opened / Market order filled
               const volLots = order?.volume
-                ? Number(order.volume) / 100000
+                ? Number(order.volume) / VOLUME_CENTS_PER_LOT
                 : position?.volume
-                  ? Number(position.volume) / 100000
+                  ? Number(position.volume) / VOLUME_CENTS_PER_LOT
                   : 0.01;
               const side = (order?.tradeSide ?? position?.tradeData?.tradeSide) === 2 ? 'sell' : 'buy';
               const price = deal?.executionPrice ?? order?.executionPrice ?? position?.price;
@@ -492,8 +499,8 @@ export function initTradingNotificationsListener(): () => void {
             }
           }
 
-          // ORDER_AMENDED (5)
-          else if (execType === 5) {
+          // ORDER_REPLACED (4)
+          else if (execType === 4) {
             notifyPositionModified({
               symbol: symbolName,
               positionId: position?.positionId ?? order?.positionId,
@@ -502,8 +509,8 @@ export function initTradingNotificationsListener(): () => void {
             });
           }
 
-          // ORDER_REJECTED (6) or order execution failure
-          else if (execType === 6 || payload.errorCode) {
+          // ORDER_REJECTED (7), ORDER_CANCEL_REJECTED (8), or execution error
+          else if (execType === 7 || execType === 8 || payload.errorCode) {
             handleExecutionFailure(payload, { symbol: symbolName });
           }
         }
@@ -531,8 +538,10 @@ export function initTradingNotificationsListener(): () => void {
         // 5. TRADER_UPDATE_EVENT (ProtoOATraderUpdatedEvent = 2123)
         else if (payloadType === svc.PT.TRADER_UPDATE_EVENT && payload.trader) {
           const t = payload.trader;
-          const margin = Number(t.margin ?? 0);
-          const equity = Number(t.equity ?? 0);
+          const moneyDigits = Number(t.moneyDigits ?? 2);
+          const divisor = Number.isFinite(moneyDigits) && moneyDigits >= 0 && moneyDigits <= 12 ? Math.pow(10, moneyDigits) : 100;
+          const margin = Number(t.margin ?? 0) / divisor;
+          const equity = Number(t.equity ?? 0) / divisor;
           if (margin > 0 && equity > 0) {
             const lvl = (equity / margin) * 100;
             if (lvl <= 100) {
@@ -811,6 +820,21 @@ export const notifyElapsedLockChanges = (
   options: Pick<TradingNotifyOptions, 'browserNotifications' | 'enabled'> = {}
 ): TradingNotificationContent[] => {
   const changes = applyElapsedLockChanges(portfolioId);
+  if (changes.length > 0 && portfolioId && portfolioId !== 'default') {
+    // Persist the applied loosening to the cloud row too, not just the local
+    // cache — otherwise other devices keep seeing the stale pendingChange
+    // (server enforcement normalizes at gate time, but displays diverge).
+    void (async () => {
+      try {
+        const m = await import('../services/dataService');
+        const current = readPortfolioLocks(portfolioId);
+        const ts = await m.dataService.savePortfolioLocks(portfolioId, current);
+        if (ts) writePortfolioLocks(portfolioId, readPortfolioLocks(portfolioId), ts);
+      } catch {
+        /* offline: local normalization still applies */
+      }
+    })();
+  }
   const delivered: TradingNotificationContent[] = [];
   for (const change of changes) {
     if (hasNotifiedLockChange(change.dedupeKey)) continue;

@@ -64,7 +64,7 @@ describe('computePositionStatusBySymbol', () => {
 
   it('infers digits from the symbol name when the map has no entry', () => {
     const gold = { symbolId: 77, symbol: 'XAUUSD', tradeSide: 'buy', volume: 0.05, openPrice: 2650 };
-    const statuses = computePositionStatusBySymbol([gold], { '77': { bid: 265250, ask: 265280 } });
+    const statuses = computePositionStatusBySymbol([gold], { '77': { bid: 265250000, ask: 265280000 } });
     expect(statuses[77]).toBe('profit');
   });
 });

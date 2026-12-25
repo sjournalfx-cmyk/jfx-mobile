@@ -23,8 +23,8 @@ import {
   getUserTimezone,
   isRuleActive,
   listPortfolioDetails,
+  normalizeLockDoc,
   resolvePortfolioContext,
-  toLots,
   unlockMsRemaining,
   type PortfolioContext,
 } from '../_lib/tradingLocks.js';
@@ -48,25 +48,98 @@ const PT = {
   AMEND_ORDER_REQ: 2109,
   AMEND_POSITION_SLTP_REQ: 2110,
   CLOSE_POSITION_REQ: 2111,
+  ASSET_LIST_REQ: 2112,
   SYMBOLS_LIST_REQ: 2114,
+  SYMBOL_BY_ID_REQ: 2116,
+  SYMBOLS_FOR_CONVERSION_REQ: 2118,
   TRADER_REQ: 2121,
+  TRADER_UPDATE_EVENT: 2123,
   RECONCILE_REQ: 2124,
+  EXECUTION_EVENT: 2126,
   SUBSCRIBE_SPOTS_REQ: 2127,
   UNSUBSCRIBE_SPOTS_REQ: 2129,
-  GET_ACCOUNTS_BY_TOKEN_REQ: 2149,
+  SPOT_EVENT: 2131,
+  ORDER_ERROR_EVENT: 2132,
+  DEAL_LIST_REQ: 2133,
+  GET_TRENDBARS_REQ: 2137,
+  EXPECTED_MARGIN_REQ: 2139,
   ERROR_RES: 2142,
+  CASH_FLOW_HISTORY_LIST_REQ: 2143,
+  GET_TICKDATA_REQ: 2145,
+  GET_ACCOUNTS_BY_TOKEN_REQ: 2149,
+  GET_CTID_PROFILE_BY_TOKEN_REQ: 2151,
+  GET_POSITION_UNREALIZED_PNL_REQ: 2187,
+  ASSET_CLASS_LIST_REQ: 2153,
+  SYMBOL_CATEGORY_REQ: 2160,
+  ORDER_LIST_REQ: 2175,
+  DEAL_LIST_BY_POSITION_ID_REQ: 2179,
+  ORDER_LIST_BY_POSITION_ID_REQ: 2181,
+  ORDER_DETAILS_REQ: 2183,
+  DEAL_OFFSET_LIST_REQ: 2185,
+  MARGIN_CALL_LIST_REQ: 2169,
+  GET_DYNAMIC_LEVERAGE_REQ: 2177,
 };
 
+// Read-only queries allowed through action='proxy'. Write payloads
+// (2106, 2108, 2109, 2110, 2111) must use dedicated actions so server-side
+// trading locks, validation, and idempotency cannot be bypassed.
+const BROWSER_PROXY_PAYLOAD_TYPES = new Set<number>([
+  PT.SYMBOLS_LIST_REQ,
+  PT.SYMBOL_BY_ID_REQ,
+  PT.SYMBOLS_FOR_CONVERSION_REQ,
+  PT.ASSET_LIST_REQ,
+  PT.ASSET_CLASS_LIST_REQ,
+  PT.SYMBOL_CATEGORY_REQ,
+  PT.TRADER_REQ,
+  PT.RECONCILE_REQ,
+  PT.DEAL_LIST_REQ,
+  PT.ORDER_LIST_REQ,
+  PT.DEAL_LIST_BY_POSITION_ID_REQ,
+  PT.ORDER_LIST_BY_POSITION_ID_REQ,
+  PT.ORDER_DETAILS_REQ,
+  PT.DEAL_OFFSET_LIST_REQ,
+  PT.MARGIN_CALL_LIST_REQ,
+  PT.GET_DYNAMIC_LEVERAGE_REQ,
+  PT.GET_POSITION_UNREALIZED_PNL_REQ,
+  PT.GET_TRENDBARS_REQ,
+  PT.GET_TICKDATA_REQ,
+  PT.EXPECTED_MARGIN_REQ,
+  PT.CASH_FLOW_HISTORY_LIST_REQ,
+  PT.GET_CTID_PROFILE_BY_TOKEN_REQ,
+]);
+
+const CTRADER_PRICE_SCALE = 100000;
 const CTRADER_VOLUME_CENTS_PER_LOT = 10000000;
 const CTRADER_VOLUME_CENTS_PER_UNIT = 100;
 
-function toVolumeCents(volume: number): number {
+function toVolumeCents(volume: number, unit?: unknown): number {
   const v = Number(volume);
   if (!Number.isFinite(v) || v <= 0) throw new Error('Invalid volume');
+  const norm = typeof unit === 'string' ? unit.trim().toLowerCase() : '';
+  if (norm === 'lots' || norm === 'lot') {
+    return Math.round(v * CTRADER_VOLUME_CENTS_PER_LOT);
+  }
+  if (norm === 'units' || norm === 'unit') {
+    return Math.round(v * CTRADER_VOLUME_CENTS_PER_UNIT);
+  }
   if (v >= 500) {
     return Math.round(v * CTRADER_VOLUME_CENTS_PER_UNIT);
   }
   return Math.round(v * CTRADER_VOLUME_CENTS_PER_LOT);
+}
+
+function parseOptionalPrice(raw: unknown, field: string): { present: boolean; value?: number; error?: string } {
+  if (raw === undefined || raw === null || raw === '') return { present: false };
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    return { present: true, error: `Invalid ${field}: must be a non-negative finite number` };
+  }
+  return { present: true, value: n };
+}
+
+function moneyDivisorFor(value: unknown): number {
+  const d = Number(value);
+  return Number.isFinite(d) && d >= 0 && d <= 12 ? Math.pow(10, d) : 100;
 }
 
 /* parseIsDemo, hashing, broker-session and token-loader helpers live in
@@ -102,15 +175,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     'account_summary', 'get_trader',
   ]);
   const isReadAction = READ_ACTIONS.has(action) || req.method === 'GET';
+  const isBrowserProxy = action === 'proxy' || action === 'stream_spots';
   // Balance/equity is broker-account data — gated behind its own scope so a
   // journal-reading key never sees account levels by accident.
-  const requiredScope = !isReadAction
+  const requiredScope = (!isReadAction && !isBrowserProxy)
     ? 'trades:write'
     : (action === 'account_summary' || action === 'get_trader') ? 'account:read' : 'trades:read';
 
   let accessToken = '';
   let authenticatedUserId: string | null = null;
   let keyId: string | null = null;
+  let isBrowserSession = false;
   let defaultAccountId: number | null = null;
   let defaultIsDemo = true;
 
@@ -162,6 +237,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     defaultAccountId = connected.defaultAccountId;
     defaultIsDemo = connected.defaultIsDemo;
     authenticatedUserId = sessionAuth.userId;
+    isBrowserSession = true;
   } else if (TOKEN_PATTERN.test(rawKey)) {
     // JFX Personal API Key — shared verifier (expiry + revocation + scope
     // + rate limit + last_used touch). See api/_lib/apiKeys.ts.
@@ -205,7 +281,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     defaultAccountId = connected.defaultAccountId;
     defaultIsDemo = connected.defaultIsDemo;
   } else if (rawKey) {
-    // Direct cTrader access token
+    if (!isReadAction) {
+      res.status(401).json({
+        error: 'user_session_required',
+        message: 'A signed-in user session or JFX API key is required for trading and proxy actions.',
+      });
+      return;
+    }
+    // Direct cTrader access token (read-only backward compatibility)
     accessToken = rawKey;
   } else {
     res.status(401).json({ error: 'Missing X-API-Key or Authorization header' });
@@ -257,7 +340,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     symbol?: string | null;
     volumeCents?: number | null;
   }) => {
-    if (!authenticatedUserId || !supabaseUrl || !serviceKey) return;
+    // Only stamp agent provenance for API-key calls (manual app/web trades must not get the robot badge).
+    if (!keyId || !authenticatedUserId || !supabaseUrl || !serviceKey) return;
     void fetch(`${supabaseUrl}/rest/v1/agent_trade_marks`, {
       method: 'POST',
       headers: {
@@ -333,13 +417,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
    * Broker account ids visible to this credential on one host. Opens a bare
    * (account-less) session, lists, closes. Throws on broker failure.
    */
-  const listBrokerAccounts = async (listHost: string): Promise<number[]> => {
+  const listBrokerAccounts = async (listHost: string): Promise<Array<Record<string, any>>> => {
     const bare = await openCtraderSession(listHost, clientId, clientSecret, 0, accessToken);
     try {
       const accListRes = await bare.send(PT.GET_ACCOUNTS_BY_TOKEN_REQ, { accessToken });
-      return ((accListRes.ctidTraderAccount || []) as any[])
-        .map((a: any) => Number(a?.ctidTraderAccountId))
-        .filter((n: number) => Number.isFinite(n) && n > 0);
+      return ((accListRes.ctidTraderAccount || []) as Array<Record<string, any>>)
+        .filter((a) => Number.isFinite(Number(a?.ctidTraderAccountId)) && Number(a?.ctidTraderAccountId) > 0);
     } finally {
       bare.close();
     }
@@ -445,8 +528,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const hostErrors: string[] = [];
       for (const env of envs) {
         try {
-          const ids = await listBrokerAccounts(env.envHost);
-          for (const id of ids) {
+          const rows = await listBrokerAccounts(env.envHost);
+          for (const row of rows) {
+            const id = Number(row.ctidTraderAccountId);
             let portfolioId: string | null = null;
             let portfolioName: string | null = null;
             let portfolioIds: string[] = [];
@@ -460,6 +544,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               ctidTraderAccountId: id,
               isDemo: env.envIsDemo,
               isDefault: id === defaultAccountId && env.envIsDemo === defaultIsDemo,
+              ...(row.depositAssetId !== undefined && row.depositAssetId !== null ? { depositAssetId: Number(row.depositAssetId) } : {}),
+              ...(row.currency ? { currency: String(row.currency) } : {}),
+              ...(row.brokerTitleShort || row.brokerName ? { broker: String(row.brokerTitleShort || row.brokerName) } : {}),
+              ...(row.traderLogin !== undefined && row.traderLogin !== null ? { traderLogin: Number(row.traderLogin) } : {}),
               portfolioId,
               portfolioName,
               ...(portfolioIds.length > 1 ? { portfolioIds } : {}),
@@ -501,10 +589,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       // broker 500 so agents can self-correct (or flip isDemo).
       if (explicitAccountId) {
         try {
-          const [demoIds, liveIds] = await Promise.all([
-            listBrokerAccounts('demo.ctraderapi.com').catch((): number[] => []),
-            listBrokerAccounts('live.ctraderapi.com').catch((): number[] => []),
+          const [demoRows, liveRows] = await Promise.all([
+            listBrokerAccounts('demo.ctraderapi.com').catch((): Array<Record<string, any>> => []),
+            listBrokerAccounts('live.ctraderapi.com').catch((): Array<Record<string, any>> => []),
           ]);
+          const demoIds = demoRows.map((a) => Number(a.ctidTraderAccountId));
+          const liveIds = liveRows.map((a) => Number(a.ctidTraderAccountId));
           const known = [...demoIds, ...liveIds];
           if (!known.includes(accountId!)) {
             const onOtherHost = (isDemo ? liveIds : demoIds).includes(accountId!);
@@ -531,11 +621,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (action === 'account_summary' || action === 'get_trader') {
       const traderRes = await session.send(PT.TRADER_REQ, { ctidTraderAccountId: accountId });
       const trader = traderRes?.trader || traderRes || {};
-      // ProtoOA monetary fields arrive in cents (deposit asset) — normalize
-      // once here so agents see account-currency units.
+      const moneyDigits = Number.isFinite(Number(trader.moneyDigits)) ? Number(trader.moneyDigits) : 2;
+      const moneyDivisor = moneyDivisorFor(moneyDigits);
       const toUnits = (v: unknown): number | null => {
+        if (v === undefined || v === null || v === '') return null;
         const n = Number(v);
-        return v === undefined || v === null || !Number.isFinite(n) ? null : n / 100;
+        return !Number.isFinite(n) ? null : n / moneyDivisor;
       };
       session.close();
       await auditLog(200);
@@ -546,11 +637,120 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         balance: toUnits(trader.balance),
         equity: toUnits(trader.equity),
         margin: toUnits(trader.margin),
+        moneyDigits,
+        leverageInCents: trader.leverageInCents !== undefined && trader.leverageInCents !== null ? Number(trader.leverageInCents) : null,
         depositAssetId: trader.depositAssetId !== undefined && trader.depositAssetId !== null ? Number(trader.depositAssetId) : null,
         swapFree: trader.swapFree === true,
         traderLogin: trader.traderLogin !== undefined && trader.traderLogin !== null ? Number(trader.traderLogin) : null,
         broker: trader.brokerName || trader.brokerTitleShort || null,
       });
+      return;
+    }
+
+    // -------------------------------------------------------------------------
+    // READ-ONLY PROXY — browser/mobile queries (writes blocked here).
+    // -------------------------------------------------------------------------
+    if (action === 'proxy') {
+      if (!isBrowserSession) {
+        session.close();
+        await auditLog(403);
+        res.status(403).json({ error: 'A signed-in web session is required for proxy requests.' });
+        return;
+      }
+      const payloadType = Number(body.payloadType);
+      if (!Number.isSafeInteger(payloadType) || !BROWSER_PROXY_PAYLOAD_TYPES.has(payloadType)) {
+        session.close();
+        await auditLog(403);
+        res.status(403).json({ error: `Payload type ${body.payloadType} is not allowed via proxy. Use dedicated trading actions for mutations.` });
+        return;
+      }
+      const reqPayload = (body.payload && typeof body.payload === 'object') ? { ...body.payload } : {};
+      if (payloadType !== PT.GET_CTID_PROFILE_BY_TOKEN_REQ) {
+        reqPayload.ctidTraderAccountId = accountId;
+      }
+      const result = await session.send(payloadType, reqPayload);
+      session.close();
+      await auditLog(200);
+      res.status(200).json({ ok: true, accountId, isDemo, result });
+      return;
+    }
+
+    // -------------------------------------------------------------------------
+    // STREAM SPOTS — SSE bridge for browser/mobile live ticks & events.
+    // -------------------------------------------------------------------------
+    if (action === 'stream_spots') {
+      if (!isBrowserSession) {
+        session.close();
+        await auditLog(403);
+        res.status(403).json({ error: 'A signed-in web session is required for spot streaming.' });
+        return;
+      }
+      const rawIds = Array.isArray(body.payload?.symbolIds) ? body.payload.symbolIds : [];
+      const symbolIds: number[] = [];
+      for (const item of rawIds) {
+        const n = Number(item);
+        if (Number.isSafeInteger(n) && n > 0 && !symbolIds.includes(n)) {
+          symbolIds.push(n);
+        }
+        if (symbolIds.length >= 50) break;
+      }
+      if (symbolIds.length === 0) {
+        session.close();
+        await auditLog(400);
+        res.status(400).json({ error: 'At least one valid symbol id is required.' });
+        return;
+      }
+
+      await session.send(PT.SUBSCRIBE_SPOTS_REQ, {
+        ctidTraderAccountId: accountId,
+        symbolId: symbolIds,
+      });
+
+      res.status(200);
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      if (typeof (res as any).flushHeaders === 'function') (res as any).flushHeaders();
+
+      const writeEvent = (event: string, data: unknown) => {
+        if ((res as any).writableEnded) return;
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+
+      writeEvent('ready', { accountId, isDemo, symbolIds });
+
+      const activeSession = session;
+      session = null; // Ownership transferred to SSE close handler.
+      const detach = activeSession.onEvent((payloadType: number, payload: Record<string, any>) => {
+        if (payloadType === PT.SPOT_EVENT) {
+          const sid = Number(payload?.symbolId);
+          if (symbolIds.includes(sid)) writeEvent('spot', payload);
+        } else if (payloadType === PT.EXECUTION_EVENT) {
+          writeEvent('execution', payload);
+        } else if (payloadType === PT.ORDER_ERROR_EVENT) {
+          writeEvent('order_error', payload);
+        } else if (payloadType === PT.TRADER_UPDATE_EVENT) {
+          writeEvent('trader_update', payload);
+        } else if (payloadType === PT.ERROR_RES) {
+          writeEvent('error', payload);
+        }
+      });
+
+      const keepalive = setInterval(() => {
+        writeEvent('keepalive', {});
+      }, 10_000);
+
+      await new Promise<void>((resolve) => {
+        const cleanup = () => {
+          clearInterval(keepalive);
+          detach();
+          activeSession.close();
+          resolve();
+        };
+        req.on('close', cleanup);
+        req.on('error', cleanup);
+      });
+      await auditLog(200);
       return;
     }
 
@@ -604,7 +804,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       if (symbolIds.size > 0) {
         try {
           const spotListener = session.onEvent((payloadType: number, payload: Record<string, any>) => {
-            if (payloadType !== 2131) return;
+            if (payloadType !== PT.SPOT_EVENT) return;
             const sid = Number(payload.symbolId);
             const bid = Number(payload.bid);
             const ask = Number(payload.ask);
@@ -612,9 +812,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             const bidVal = Number.isFinite(bid) && bid > 0 ? bid : null;
             const askVal = Number.isFinite(ask) && ask > 0 ? ask : null;
             if (bidVal === null && askVal === null) return;
-            const digits = digitsFor(sid);
             const mid = (bidVal !== null && askVal !== null) ? (bidVal + askVal) / 2 : (bidVal ?? askVal);
-            mids[String(sid)] = mid / Math.pow(10, digits);
+            mids[String(sid)] = mid! / CTRADER_PRICE_SCALE;
           });
           await session.send(PT.SUBSCRIBE_SPOTS_REQ, {
             ctidTraderAccountId: accountId,
@@ -638,12 +837,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         const name = symbolNames[String(symbolId)] || tradeData.symbolName || tradeData.symbol || String(symbolId || '');
         const openPrice = Number(pos.price ?? tradeData.openPrice ?? 0);
         const liveMid = mids[String(symbolId)];
-        // Broker profit arrives in deposit-asset cents; when RECONCILE omits
-        // it, fall back to a clearly-labelled quote-currency estimate.
-        let profit: number | null = Number.isFinite(Number(pos.profit)) ? Number(pos.profit) / 100 : null;
+        // Broker profit arrives in deposit-asset units scaled by moneyDigits;
+        // when RECONCILE omits it, fall back to a clearly-labelled estimate.
+        const posMoneyDivisor = moneyDivisorFor(pos.moneyDigits);
+        const hasBrokerProfit = pos.profit !== undefined && pos.profit !== null && pos.profit !== '' && Number.isFinite(Number(pos.profit));
+        let profit: number | null = hasBrokerProfit ? Number(pos.profit) / posMoneyDivisor : null;
         let profitEstimated = false;
         let profitCurrency: string | null = null;
-        if (!profit && liveMid !== undefined && openPrice > 0) {
+        if (profit === null && liveMid !== undefined && openPrice > 0) {
           const volumeLots = Number(tradeData.volume ?? 0) / 10000000;
           const quoteCcy = profitCurrencyFor(name);
           if (volumeLots > 0 && quoteCcy) {
@@ -700,7 +901,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         symbolNames,
         positions,
         orders,
-        ...(Object.keys(symbolNames).length > 0 ? { symbolNames } : {}),
       });
       return;
     }
@@ -716,6 +916,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       // Alias common field names agents use
       const rawSymbol = body.symbol || body.pair || body.instrument || body.ticker;
       let symbolId = Number(body.symbolId);
+
+      if (body.symbolId !== undefined && body.symbolId !== null && body.symbolId !== '') {
+        if (!Number.isSafeInteger(symbolId) || symbolId <= 0) {
+          session.close();
+          await auditLog(400);
+          res.status(400).json({ error: 'Invalid symbolId: must be a positive integer' });
+          return;
+        }
+      }
 
       if (!symbolId && rawSymbol) {
         const symbolsRes = await session.send(PT.SYMBOLS_LIST_REQ, { ctidTraderAccountId: accountId });
@@ -736,11 +945,101 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         }
       }
 
-      if (!symbolId) {
+      if (!Number.isSafeInteger(symbolId) || symbolId <= 0) {
         session.close();
         await auditLog(400);
         res.status(400).json({ error: 'Missing symbol or symbolId' });
         return;
+      }
+
+      const rawVolume = body.volume !== undefined ? body.volume : body.volumeLots;
+      if (rawVolume === undefined || rawVolume === null || rawVolume === '') {
+        session.close();
+        await auditLog(400);
+        res.status(400).json({ error: 'Missing volume' });
+        return;
+      }
+      let volumeCents: number;
+      try {
+        volumeCents = toVolumeCents(Number(rawVolume), body.volumeUnit);
+      } catch {
+        session.close();
+        await auditLog(400);
+        res.status(400).json({ error: 'Invalid volume' });
+        return;
+      }
+      const volumeLotsForLocks = volumeCents / CTRADER_VOLUME_CENTS_PER_LOT;
+
+      const rawSide = String(body.side || body.tradeSide || 'buy').toLowerCase();
+      const tradeSide = rawSide === 'sell' ? 2 : 1;
+      const rawType = String(body.orderType || 'market').toLowerCase();
+      let orderType = 1;
+      if (rawType === 'limit') orderType = 2;
+      else if (rawType === 'stop') orderType = 3;
+      else if (rawType === 'stop_limit') orderType = 4;
+
+      const limitParsed = parseOptionalPrice(body.limitPrice, 'limitPrice');
+      const stopParsed = parseOptionalPrice(body.stopPrice, 'stopPrice');
+      const slParsed = parseOptionalPrice(body.stopLoss, 'stopLoss');
+      const tpParsed = parseOptionalPrice(body.takeProfit, 'takeProfit');
+      const priceError = limitParsed.error || stopParsed.error || slParsed.error || tpParsed.error;
+      if (priceError) {
+        session.close();
+        await auditLog(400);
+        res.status(400).json({ error: priceError });
+        return;
+      }
+
+      // Idempotency: retries with the same key + identical params replay the
+      // stored result instead of opening a second position. API-key callers
+      // MUST send Idempotency-Key (header or body); app sessions may omit it.
+      const paramsHash = hashOrderParams({
+        accountId: accountId!,
+        symbolId,
+        side: rawSide,
+        orderType,
+        volumeCents,
+        limitPrice: limitParsed.present ? limitParsed.value! : null,
+        stopPrice: stopParsed.present ? stopParsed.value! : null,
+        stopLoss: slParsed.present ? slParsed.value! : null,
+        takeProfit: tpParsed.present ? tpParsed.value! : null,
+      });
+      const idemKey = readIdempotencyKey();
+      if (keyId) {
+        if (!idemKey) {
+          session.close();
+          await auditLog(400);
+          res.status(400).json({
+            error: 'idempotency_key_required',
+            message: 'Send a unique Idempotency-Key header (or idempotencyKey body field) with every open order so network retries cannot double-open positions. Reuse the same key only when retrying the identical order.',
+          });
+          return;
+        }
+        const prior = authenticatedUserId ? await lookupIdempotency(idemKey) : null;
+        if (prior) {
+          if (String(prior.user_id) !== String(authenticatedUserId)) {
+            session.close();
+            await auditLog(409);
+            res.status(409).json({
+              error: 'idempotency_conflict',
+              message: 'This Idempotency-Key is already in use. Generate a fresh key for new orders.',
+            });
+            return;
+          }
+          if (prior.params_hash === paramsHash && prior.status === 'completed') {
+            session.close();
+            await auditLog(200);
+            res.status(200).json({ ...(prior.result as object), deduplicated: true });
+            return;
+          }
+          session.close();
+          await auditLog(409);
+          res.status(409).json({
+            error: 'idempotency_conflict',
+            message: 'This Idempotency-Key was already used for a different order. Generate a fresh key for new orders.',
+          });
+          return;
+        }
       }
 
       // Trading locks: portfolio hard limits bind every new-risk order path
@@ -775,12 +1074,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           }
           const locks = portfolioCtx.locks;
           if (locks) {
-            const volumeLots = toLots(body.volume ?? body.volumeLots ?? 0.01);
-            let fillsToday = 0;
+            const volumeLots = volumeLotsForLocks;
+            let fillsToday: number | null = 0;
             if (isRuleActive(locks.maxTrades)) {
               const tz = await getUserTimezone(deps, authenticatedUserId);
-              const counted = await countOpensToday(session, accountId!, tz);
-              fillsToday = counted ?? 0;
+              // Fail closed (count_unavailable) when the count cannot be
+              // confirmed — mirrors Rust prod + client gate. Never guess 0.
+              fillsToday = await countOpensToday(session, accountId!, tz);
             }
             const verdict = evaluateLocks(locks, { symbolId, volumeLots, fillsToday });
             if (verdict.allowed === false) {
@@ -788,9 +1088,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               if (verdict.rule === 'pairWhitelist') {
                 context.allowedSymbolIds = (locks.pairWhitelist?.symbolIds || []).map(Number);
               } else if (verdict.rule === 'maxTrades') {
-                const max = Math.max(1, Math.floor(Number(locks.maxTrades?.maxPerDay) || 1));
-                context.maxPerDay = max;
-                context.fillsToday = fillsToday;
+                if (fillsToday === null) {
+                  context.reason = 'count_unavailable';
+                } else {
+                  const max = Math.max(1, Math.floor(Number(locks.maxTrades?.maxPerDay) || 1));
+                  context.maxPerDay = max;
+                  context.fillsToday = fillsToday;
+                }
               } else {
                 if (locks.lotGuard?.minLots !== undefined) context.minLots = Number(locks.lotGuard.minLots);
                 if (locks.lotGuard?.maxLots !== undefined) context.maxLots = Number(locks.lotGuard.maxLots);
@@ -802,6 +1106,24 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                   locks[verdict.rule]?.unlockRequestedAt ?? null
                 )
               );
+              // Server-side block record (parity with Rust prod): best-effort,
+              // never blocks the 403 response.
+              if (supabaseUrl && serviceKey && portfolioCtx.portfolioId) {
+                void fetch(`${supabaseUrl}/rest/v1/lock_blocks`, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    apikey: serviceKey,
+                    Authorization: `Bearer ${serviceKey}`,
+                  },
+                  body: JSON.stringify({
+                    user_id: authenticatedUserId,
+                    portfolio_id: portfolioCtx.portfolioId,
+                    rule: verdict.rule,
+                  }),
+                  signal: AbortSignal.timeout(2500),
+                }).catch(() => {});
+              }
               session.close();
               await auditLog(403);
               res.status(403).json({
@@ -831,60 +1153,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           };
         }
       }
-
-      const rawSide = String(body.side || body.tradeSide || 'buy').toLowerCase();
-      const tradeSide = rawSide === 'sell' ? 2 : 1;
-      const rawType = String(body.orderType || 'market').toLowerCase();
-      let orderType = 1;
-      if (rawType === 'limit') orderType = 2;
-      else if (rawType === 'stop') orderType = 3;
-      else if (rawType === 'stop_limit') orderType = 4;
-
-      const volumeLots = Number(body.volume || body.volumeLots || 0.01);
-      const volumeCents = toVolumeCents(volumeLots);
-
-      // Idempotency: retries with the same key + identical params replay the
-      // stored result instead of opening a second position. API-key callers
-      // MUST send Idempotency-Key (header or body); app sessions may omit it.
-      const paramsHash = hashOrderParams({
-        accountId: accountId!,
-        symbolId,
-        side: rawSide,
-        orderType,
-        volumeCents,
-        limitPrice: body.limitPrice !== undefined ? Number(body.limitPrice) : null,
-        stopPrice: body.stopPrice !== undefined ? Number(body.stopPrice) : null,
-        stopLoss: body.stopLoss !== undefined ? Number(body.stopLoss) : null,
-        takeProfit: body.takeProfit !== undefined ? Number(body.takeProfit) : null,
-      });
-      const idemKey = readIdempotencyKey();
-      if (keyId) {
-        if (!idemKey) {
-          session.close();
-          await auditLog(400);
-          res.status(400).json({
-            error: 'idempotency_key_required',
-            message: 'Send a unique Idempotency-Key header (or idempotencyKey body field) with every open order so network retries cannot double-open positions. Reuse the same key only when retrying the identical order.',
-          });
-          return;
-        }
-        const prior = authenticatedUserId ? await lookupIdempotency(idemKey) : null;
-        if (prior && String(prior.user_id) === String(authenticatedUserId)) {
-          if (prior.params_hash === paramsHash && prior.status === 'completed') {
-            session.close();
-            await auditLog(200);
-            res.status(200).json({ ...(prior.result as object), deduplicated: true });
-            return;
-          }
-          session.close();
-          await auditLog(409);
-          res.status(409).json({
-            error: 'idempotency_conflict',
-            message: 'This Idempotency-Key was already used for a different order. Generate a fresh key for new orders.',
-          });
-          return;
-        }
-      }
+      // Trading-lock gate runs AFTER idempotency replay: a retry of an
+      // already-placed order must replay its stored result even if the
+      // daily limit filled in the meantime.
 
       const payload: Record<string, any> = {
         ctidTraderAccountId: accountId,
@@ -894,10 +1165,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         volume: volumeCents,
       };
 
-      if (body.limitPrice) payload.limitPrice = Number(body.limitPrice);
-      if (body.stopPrice) payload.stopPrice = Number(body.stopPrice);
-      if (body.stopLoss) payload.stopLoss = Number(body.stopLoss);
-      if (body.takeProfit) payload.takeProfit = Number(body.takeProfit);
+      if (limitParsed.present && limitParsed.value! > 0) payload.limitPrice = limitParsed.value;
+      if (stopParsed.present && stopParsed.value! > 0) payload.stopPrice = stopParsed.value;
+      if (slParsed.present && slParsed.value! > 0) payload.stopLoss = slParsed.value;
+      if (tpParsed.present && tpParsed.value! > 0) payload.takeProfit = tpParsed.value;
       if (body.comment) payload.comment = String(body.comment);
 
       const result = await session.send(PT.NEW_ORDER_REQ, payload);
@@ -946,20 +1217,42 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // -------------------------------------------------------------------------
     if (action === 'close' || action === 'close_position') {
       const positionId = Number(body.positionId);
-      if (!positionId) {
+      if (!Number.isSafeInteger(positionId) || positionId <= 0) {
         session.close();
         await auditLog(400);
-        res.status(400).json({ error: 'Missing positionId' });
+        res.status(400).json({ error: 'Missing or invalid positionId' });
         return;
       }
 
       let volumeCents: number;
-      if (body.volume || body.volumeLots) {
-        volumeCents = toVolumeCents(Number(body.volume || body.volumeLots));
+      const hasVolume = body.volume !== undefined && body.volume !== null && body.volume !== '';
+      const hasVolumeLots = body.volumeLots !== undefined && body.volumeLots !== null && body.volumeLots !== '';
+      if (hasVolume || hasVolumeLots) {
+        try {
+          volumeCents = toVolumeCents(Number(hasVolume ? body.volume : body.volumeLots), body.volumeUnit);
+        } catch {
+          session.close();
+          await auditLog(400);
+          res.status(400).json({ error: 'Invalid volume' });
+          return;
+        }
       } else {
         const rec = await session.send(PT.RECONCILE_REQ, { ctidTraderAccountId: accountId });
         const pos = (rec.position || []).find((p: any) => Number(p.positionId) === positionId);
-        volumeCents = Number(pos?.tradeData?.volume || pos?.volume || 10000000);
+        if (!pos) {
+          session.close();
+          await auditLog(404);
+          res.status(404).json({ error: `Position ${positionId} not found on account ${accountId}` });
+          return;
+        }
+        const posVolume = Math.round(Number(pos?.tradeData?.volume ?? pos?.volume ?? 0));
+        if (!Number.isFinite(posVolume) || posVolume <= 0) {
+          session.close();
+          await auditLog(400);
+          res.status(400).json({ error: `Position ${positionId} has invalid volume` });
+          return;
+        }
+        volumeCents = posVolume;
       }
 
       const result = await session.send(PT.CLOSE_POSITION_REQ, {
@@ -976,25 +1269,73 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     // -------------------------------------------------------------------------
+    // 3b. CLOSE ALL POSITIONS
+    // -------------------------------------------------------------------------
+    if (action === 'close_all') {
+      const rec = await session.send(PT.RECONCILE_REQ, { ctidTraderAccountId: accountId });
+      const rawPositions = rec.position || [];
+      const closed: Array<{ positionId: number; volume: number; result: unknown }> = [];
+      const failed: Array<{ positionId: number | null; error: string }> = [];
+
+      for (const pos of rawPositions) {
+        const positionId = Math.round(Number(pos?.positionId));
+        const volumeCents = Math.round(Number(pos?.tradeData?.volume ?? pos?.volume ?? 0));
+        if (!Number.isSafeInteger(positionId) || positionId <= 0 || !Number.isFinite(volumeCents) || volumeCents <= 0) {
+          failed.push({
+            positionId: Number.isSafeInteger(positionId) && positionId > 0 ? positionId : null,
+            error: 'Invalid positionId or volume in reconcile payload',
+          });
+          continue;
+        }
+        try {
+          const result = await session.send(PT.CLOSE_POSITION_REQ, {
+            ctidTraderAccountId: accountId,
+            positionId,
+            volume: volumeCents,
+          });
+          recordAgentMark({ action: 'close_all', positionId, volumeCents });
+          closed.push({ positionId, volume: volumeCents, result });
+        } catch (err: any) {
+          failed.push({ positionId, error: err?.message || 'Failed to close position' });
+        }
+      }
+
+      session.close();
+      await auditLog(200);
+      res.status(200).json({ ok: failed.length === 0, accountId, isDemo, closed, failed });
+      return;
+    }
+
+    // -------------------------------------------------------------------------
     // 4. MODIFY POSITION SL / TP
     // -------------------------------------------------------------------------
     if (action === 'modify_position' || action === 'modify_sltp') {
       const positionId = Number(body.positionId);
-      if (!positionId) {
+      if (!Number.isSafeInteger(positionId) || positionId <= 0) {
         session.close();
         await auditLog(400);
-        res.status(400).json({ error: 'Missing positionId' });
+        res.status(400).json({ error: 'Missing or invalid positionId' });
+        return;
+      }
+
+      const slParsed = parseOptionalPrice(body.stopLoss, 'stopLoss');
+      const tpParsed = parseOptionalPrice(body.takeProfit, 'takeProfit');
+      const priceError = slParsed.error || tpParsed.error;
+      if (priceError) {
+        session.close();
+        await auditLog(400);
+        res.status(400).json({ error: priceError });
         return;
       }
 
       const payload: Record<string, any> = {
         ctidTraderAccountId: accountId,
         positionId,
-        guaranteedStopLoss: false,
+        guaranteedStopLoss: Boolean(body.guaranteedStopLoss),
       };
 
-      if (body.stopLoss !== undefined) payload.stopLoss = Number(body.stopLoss);
-      if (body.takeProfit !== undefined) payload.takeProfit = Number(body.takeProfit);
+      if (slParsed.present) payload.stopLoss = slParsed.value;
+      if (tpParsed.present) payload.takeProfit = tpParsed.value;
 
       const result = await session.send(PT.AMEND_POSITION_SLTP_REQ, payload);
       session.close();
@@ -1008,10 +1349,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // -------------------------------------------------------------------------
     if (action === 'modify_order' || action === 'amend_order') {
       const orderId = Number(body.orderId);
-      if (!orderId) {
+      if (!Number.isSafeInteger(orderId) || orderId <= 0) {
         session.close();
         await auditLog(400);
-        res.status(400).json({ error: 'Missing orderId' });
+        res.status(400).json({ error: 'Missing or invalid orderId' });
+        return;
+      }
+
+      const limitParsed = parseOptionalPrice(body.limitPrice, 'limitPrice');
+      const stopParsed = parseOptionalPrice(body.stopPrice, 'stopPrice');
+      const slParsed = parseOptionalPrice(body.stopLoss, 'stopLoss');
+      const tpParsed = parseOptionalPrice(body.takeProfit, 'takeProfit');
+      const priceError = limitParsed.error || stopParsed.error || slParsed.error || tpParsed.error;
+      if (priceError) {
+        session.close();
+        await auditLog(400);
+        res.status(400).json({ error: priceError });
         return;
       }
 
@@ -1020,11 +1373,75 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         orderId,
       };
 
-      if (body.volume || body.volumeLots) payload.volume = toVolumeCents(Number(body.volume || body.volumeLots));
-      if (body.limitPrice) payload.limitPrice = Number(body.limitPrice);
-      if (body.stopPrice) payload.stopPrice = Number(body.stopPrice);
-      if (body.stopLoss !== undefined) payload.stopLoss = Number(body.stopLoss);
-      if (body.takeProfit !== undefined) payload.takeProfit = Number(body.takeProfit);
+      const hasVolume = body.volume !== undefined && body.volume !== null && body.volume !== '';
+      const hasVolumeLots = body.volumeLots !== undefined && body.volumeLots !== null && body.volumeLots !== '';
+      if (hasVolume || hasVolumeLots) {
+        try {
+          payload.volume = toVolumeCents(Number(hasVolume ? body.volume : body.volumeLots), body.volumeUnit);
+        } catch {
+          session.close();
+          await auditLog(400);
+          res.status(400).json({ error: 'Invalid volume' });
+          return;
+        }
+        // Amending volume creates risk at the new size: bind an active
+        // lotGuard (price-only amends never reach here). Fail-open on infra.
+        if (authenticatedUserId && supabaseUrl && serviceKey) {
+          try {
+            const deps = { supabaseUrl, serviceKey };
+            const pctx = await resolvePortfolioContext(deps, authenticatedUserId, accountId!);
+            const guard = pctx.locks ? normalizeLockDoc(pctx.locks).lotGuard : undefined;
+            if (pctx.portfolioId && guard && isRuleActive(guard)) {
+              const amendedLots = Number(payload.volume) / CTRADER_VOLUME_CENTS_PER_LOT;
+              const min = guard.minLots !== undefined ? Number(guard.minLots) : undefined;
+              const max = guard.maxLots !== undefined ? Number(guard.maxLots) : undefined;
+              const invalid = min !== undefined && max !== undefined && min > max;
+              if (invalid || (min !== undefined && amendedLots < min) || (max !== undefined && amendedLots > max)) {
+                void fetch(`${supabaseUrl}/rest/v1/lock_blocks`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', apikey: serviceKey, Authorization: `Bearer ${serviceKey}` },
+                  body: JSON.stringify({ user_id: authenticatedUserId, portfolio_id: pctx.portfolioId, rule: 'lotGuard' }),
+                  signal: AbortSignal.timeout(2500),
+                }).catch(() => {});
+                session.close();
+                await auditLog(403);
+                res.status(403).json({
+                  ok: false,
+                  error: 'locked_by_rule',
+                  rule: 'lotGuard',
+                  message: invalid ? 'Lot limits are invalid (min above max). Fix them in Trading Locks.' : `Lot size ${amendedLots} is outside the allowed range.`,
+                  portfolioId: pctx.portfolioId,
+                  portfolioName: pctx.portfolioName,
+                  accountId,
+                  isDemo,
+                  context: {
+                    ...(min !== undefined ? { minLots: min } : {}),
+                    ...(max !== undefined ? { maxLots: max } : {}),
+                    volumeLots: amendedLots,
+                  },
+                });
+                return;
+              }
+            }
+          } catch (e: any) {
+            console.warn('[trade] lot guard check failed (fail-open):', e?.message);
+          }
+        }
+      }
+      if (limitParsed.present && limitParsed.value! > 0) payload.limitPrice = limitParsed.value;
+      if (stopParsed.present && stopParsed.value! > 0) payload.stopPrice = stopParsed.value;
+      if (slParsed.present) payload.stopLoss = slParsed.value;
+      if (tpParsed.present) payload.takeProfit = tpParsed.value;
+      if (body.expirationTimestamp !== undefined && body.expirationTimestamp !== null && body.expirationTimestamp !== '') {
+        const exp = Number(body.expirationTimestamp);
+        if (!Number.isSafeInteger(exp) || exp <= 0) {
+          session.close();
+          await auditLog(400);
+          res.status(400).json({ error: 'Invalid expirationTimestamp' });
+          return;
+        }
+        payload.expirationTimestamp = exp;
+      }
 
       const result = await session.send(PT.AMEND_ORDER_REQ, payload);
       session.close();

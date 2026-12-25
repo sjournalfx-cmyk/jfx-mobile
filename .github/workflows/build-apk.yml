@@ -42,6 +42,22 @@ jobs:
       - name: Install deps
         run: npm ci
 
+      - name: Setup Rust (vendored jfx_stats WASM checks)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@wasm-pack
+
+      - name: Test vendored jfx_stats crate
+        run: cargo test --manifest-path rust/crates/jfx_stats/Cargo.toml --lib
+
+      - name: Verify committed WASM pkg is in sync with crate sources
+        run: |
+          wasm-pack build --target web rust/crates/jfx_stats --out-dir /tmp/jfx_stats_pkg_check
+          diff -r --exclude=.gitignore rust/crates/jfx_stats/pkg /tmp/jfx_stats_pkg_check
+
       - name: Build web (Vite)
         run: npx vite build
         env:
@@ -49,8 +65,10 @@ jobs:
           VITE_SUPABASE_URL: https://lwlikhjgwazyrahucatl.supabase.co
           VITE_SUPABASE_ANON_KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imx3bGlraGpnd2F6eXJhaHVjYXRsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Njc0MTM5OTgsImV4cCI6MjA4Mjk4OTk5OH0.E-Gb2DIkSOrNNK4gfQRkAcDRRaMOcMM0fh0XFRRUx3Q
           VITE_CTRADER_CLIENT_ID: 35508_t8qthF8Rdq0DzmNlxm4WwT0ZlQUggiQaX8uRm6hmQ9xWFz6vmO
-          VITE_CTRADER_CLIENT_SECRET: ${{ secrets.VITE_CTRADER_CLIENT_SECRET }}
           VITE_MOBILE_ENABLED: 'true'
+
+      - name: Check bundle size budget
+        run: npm run check:bundle
 
       - name: Copy to Android
         run: npx cap sync android

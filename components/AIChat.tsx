@@ -1,14 +1,14 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Trade, UserProfile, DailyBias, EASession, Note, Goal, Portfolio } from '../types';
-import { modalResearchService, ModalModelType, getAssistantMode, AssistantContextSummary, describeAiError } from '../services/nvidiaAiService';
+import { modalResearchService, ModalModelType, NVIDIA_CHAT_MODEL_ID, CHAT_MODELS, getAssistantMode, AssistantContextSummary, describeAiError } from '../services/nvidiaAiService';
 import { browserSpeechService } from '../services/voiceInputService';
 import { calculateStats } from '../lib/statsUtils';
 import { buildAnalyticsAiSnapshot } from '../lib/analyticsAiSnapshot';
 import { normalizeAssistantMarkdown, stripAssistantWidgetMarkup } from '../lib/aiChatFormatting';
 import { useLocalStorage } from '../hooks/useLocalStorage';
 import { cleanAssistantResponse, cleanThinkingTags } from '../lib/thinkingCleaner';
-import { TrendingUp, TrendingDown, Brain, Clock, Coins, ChevronDown, X, Plus, Workflow, StickyNote, Activity, Sparkles, Target, Mic, RotateCcw, LayoutGrid, Copy, ThumbsUp, ThumbsDown, CornerDownLeft, Zap, AlertCircle, Check, Loader2, StopCircle, ArrowLeft, ArrowRight, ListChecks, BarChart3, Clock3, BrainCircuit, Timer, CircleDot, Goal as GoalIcon, Pause, Play, Settings, Telescope } from 'lucide-react';
+import { TrendingUp, TrendingDown, Brain, Clock, Coins, ChevronDown, X, Plus, Workflow, StickyNote, Activity, Sparkles, Target, Mic, RotateCcw, LayoutGrid, Copy, ThumbsUp, ThumbsDown, CornerDownLeft, Zap, AlertCircle, Check, Loader2, StopCircle, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Square, ListChecks, BarChart3, Clock3, BrainCircuit, Timer, CircleDot, Goal as GoalIcon, Pause, Play, Settings, Telescope } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useToast } from './ui/Toast';
@@ -29,134 +29,15 @@ const authedFetch = async (url: string): Promise<Response> => {
   }
 };
 
-// --- Utilities ---
-const DAILY_CREDIT_MAX = 10;
-// Longest single message accepted. Keeps payloads far below the proxy's
-// 512KB cap and bounds model latency for everyone sharing the quota.
-const MAX_INPUT_CHARS = 6000;
-// Cap persisted history so power users can never blow the localStorage quota.
-const MAX_STORED_MESSAGES = 150;
+import {
+  DAILY_CREDIT_MAX, MAX_INPUT_CHARS, MAX_STORED_MESSAGES,
+  getLocalDateKey, createDailyCreditState, formatSignedCurrency,
+  parseStructuredBlocks, stripStructuredBlocks, isPairPerformanceQuestion,
+  type DailyCreditState, type StructuredBlock,
+} from '../lib/aiChatUtils';
 
-type DailyCreditState = {
-  date: string;
-  researchRemaining: number;
-  mentorRemaining: number;
-};
+export { parseStructuredBlocks, stripStructuredBlocks } from '../lib/aiChatUtils';
 
-const getLocalDateKey = (date = new Date()) => (
-  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
-);
-
-const createDailyCreditState = (date = getLocalDateKey()): DailyCreditState => ({
-  date,
-  researchRemaining: DAILY_CREDIT_MAX,
-  mentorRemaining: DAILY_CREDIT_MAX,
-});
-
-const formatSignedCurrency = (value: number, symbol: string) => (
-  `${value < 0 ? '-' : ''}${symbol}${Math.abs(value).toFixed(2)}`
-);
-
-type StructuredWidget =
-  | {
-      kind: 'mermaid';
-      title: string;
-      type: string;
-      raw: string;
-      body: string;
-    };
-
-type StructuredBlock =
-  | { type: 'text'; content: string }
-  | { type: 'widget'; widget: StructuredWidget };
-
-const WIDGET_OPEN_REGEX = /\[WIDGET:(MERMAID)(?::([^\]]+))?\]/g;
-const WIDGET_CLOSE_REGEX = /\[\/WIDGET:(MERMAID)\]|\[\/WIDGET\]/g;
-
-const findWidgetCloseIndex = (text: string, kind: string, fromIndex: number) => {
-  WIDGET_CLOSE_REGEX.lastIndex = fromIndex;
-  let match: RegExpExecArray | null;
-
-  while ((match = WIDGET_CLOSE_REGEX.exec(text)) !== null) {
-    const matchedKind = match[1];
-    if (!matchedKind || matchedKind === kind) {
-      return {
-        closeStart: match.index,
-        closeEnd: WIDGET_CLOSE_REGEX.lastIndex,
-      };
-    }
-  }
-
-  return null;
-};
-
-export const parseStructuredBlocks = (text: string): StructuredBlock[] => {
-  const blocks: StructuredBlock[] = [];
-  WIDGET_OPEN_REGEX.lastIndex = 0;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = WIDGET_OPEN_REGEX.exec(text)) !== null) {
-    const before = text.slice(lastIndex, match.index);
-    if (before) {
-      blocks.push({ type: 'text', content: before });
-    }
-
-    const kind = match[1];
-    const meta = (match[2] || '').trim();
-    const bodyStart = WIDGET_OPEN_REGEX.lastIndex;
-    const closeMatch = findWidgetCloseIndex(text, kind, bodyStart);
-    const closeStart = closeMatch?.closeStart ?? text.length;
-    const closeEnd = closeMatch?.closeEnd ?? text.length;
-    const body = text
-      .slice(bodyStart, closeStart)
-      .replace(/\[\/WIDGET(?::(?:CHECKLIST|MERMAID))?\]\s*$/i, '')
-      .trim();
-
-    blocks.push({
-      type: 'widget',
-      widget: {
-        kind: 'mermaid',
-        title: meta || 'Flowchart',
-        type: meta || 'FLOWCHART',
-        body,
-        raw: text.slice(match.index, closeEnd),
-      },
-    });
-
-    lastIndex = closeEnd;
-    WIDGET_OPEN_REGEX.lastIndex = closeEnd;
-  }
-
-  const after = text.slice(lastIndex);
-  if (after) {
-    blocks.push({ type: 'text', content: after });
-  }
-
-  return blocks.length > 0 ? blocks : [{ type: 'text', content: text }];
-};
-
-export const stripStructuredBlocks = (text: string) => parseStructuredBlocks(text)
-  .filter((block): block is Extract<StructuredBlock, { type: 'text' }> => block.type === 'text')
-  .map((block) => block.content)
-  .join('')
-  .replace(/\[SECTION:[A-Z_]+\]/g, '')
-  .replace(/\n{3,}/g, '\n\n')
-  .trim();
-
-const isPairPerformanceQuestion = (input: string) => {
-  const normalized = input.toLowerCase();
-  return (
-    normalized.includes('biggest losing pair') ||
-    normalized.includes('biggest lossing pair') ||
-    normalized.includes('worst pair') ||
-    normalized.includes('losing pair') ||
-    normalized.includes('best pair') ||
-    normalized.includes('winning pair') ||
-    normalized.includes('most profitable pair') ||
-    normalized.includes('least profitable pair')
-  );
-};
 
 const buildPairPerformanceAnswer = (input: string, trades: Trade[], userProfile: UserProfile | null) => {
   const stats = calculateStats(trades);
@@ -1066,8 +947,15 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
   const [wizardData, setWizardData] = useState<WizardData>(() => createInitialWizardData());
   
   const [selectedModel, setSelectedModel] = useLocalStorage<ModalModelType>('jfx_ai_selected_model', 'deepseek');
-  const [selectedChatModelId, setSelectedChatModelId] = useLocalStorage<string>('jfx_ai_chat_model_id', 'muse-spark-1.2-contributor-free');
+  const [selectedChatModelId, setSelectedChatModelId] = useLocalStorage<string>('jfx_ai_chat_model_id', NVIDIA_CHAT_MODEL_ID);
   const [showModelDrawer, setShowModelDrawer] = useState(false);
+
+  // Reset stale/removed model ids persisted in localStorage to the working default.
+  useEffect(() => {
+    if (!CHAT_MODELS.some((m) => m.id === selectedChatModelId)) {
+      setSelectedChatModelId(NVIDIA_CHAT_MODEL_ID);
+    }
+  }, [selectedChatModelId, setSelectedChatModelId]);
   const [recallMemory, setRecallMemory] = useLocalStorage<boolean>('jfx_ai_recall_memory', true);
   const [dailyCredits, setDailyCredits] = useLocalStorage<DailyCreditState>('jfx_ai_daily_credits', createDailyCreditState());
   const assistantMode = useMemo(() => getAssistantMode(selectedModel), [selectedModel]);
@@ -1107,7 +995,15 @@ const AIChat: React.FC<AIChatProps> = ({ isDarkMode, trades: rawTrades = [], use
   // text, so abort/stop can finalize (or discard) exactly the right bubble.
   const streamIdRef = useRef<string | null>(null);
   const streamedTextRef = useRef('');
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  // Auto-grow the chat textarea as the user types multi-line text.
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+  }, [input]);
   const isProcessingRef = useRef(false);
   useEffect(() => {
     const syncDailyCredits = () => {
@@ -3135,29 +3031,6 @@ ${strategyProfile.whyITrade}`;
         </AnimatePresence>
         <div ref={messagesEndRef} />
 
-        {/* Floating Controls Container */}
-        <div className="fixed top-24 left-1/2 -translate-x-1/2 z-[70]">
-          {/* Scroll to Bottom Button */}
-          <AnimatePresence>
-            {showScrollToBottom && (
-              <motion.button
-                initial={{ opacity: 0, scale: 0.9, y: 12 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 0.9, y: 12 }}
-                onClick={() => messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })}
-                className={`flex items-center justify-center w-9 h-9 rounded-full shadow-lg transition-all active:scale-95 border backdrop-blur-sm opacity-50 hover:opacity-90 ${
-                  isDarkMode
-                    ? 'bg-black/45 text-zinc-300 hover:bg-black/70 border-zinc-700/60'
-                    : 'bg-white/45 text-slate-600 hover:bg-white/80 border-slate-200/60'
-                }`}
-                title="Scroll to bottom"
-                aria-label="Scroll to latest message"
-              >
-                <ChevronDown size={18} />
-              </motion.button>
-            )}
-          </AnimatePresence>
-        </div>
         </div>
       </main>
       )}
@@ -3165,6 +3038,26 @@ ${strategyProfile.whyITrade}`;
       {/* Chat Input Area — minimal ChatGPT / Claude style */}
       {!showWizard && (
       <div className={`sticky bottom-0 z-40 safe-area-inset-bottom ${isDarkMode ? 'bg-[#000000]' : 'bg-white'}`}>
+        {/* Floating Scroll to Bottom Button — right above the input bar on the right */}
+        <AnimatePresence>
+          {showScrollToBottom && (
+            <motion.button
+              initial={{ opacity: 0, scale: 0.9, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.9, y: 8 }}
+              onClick={() => messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })}
+              className={`absolute -top-14 right-4 z-50 flex items-center justify-center w-10 h-10 rounded-full shadow-lg transition-all active:scale-95 border ${
+                isDarkMode
+                  ? 'bg-[#27272a] text-white hover:bg-[#323236] border-white/10'
+                  : 'bg-white text-slate-800 hover:bg-slate-50 border-slate-200'
+              }`}
+              title="Scroll to bottom"
+              aria-label="Scroll to latest message"
+            >
+              <ArrowDown size={19} strokeWidth={2.2} />
+            </motion.button>
+          )}
+        </AnimatePresence>
         <div className="max-w-[760px] mx-auto px-3 sm:px-4 py-3">
           
           {/* Features Menu */}
@@ -3346,9 +3239,10 @@ ${strategyProfile.whyITrade}`;
               )}
 
 
-              <div className="relative flex w-full items-center gap-2 p-2">
-                <input
+              <div className="relative flex w-full items-end gap-2 p-2">
+                <textarea
                   ref={inputRef}
+                  rows={1}
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={(e) => {
@@ -3360,7 +3254,7 @@ ${strategyProfile.whyITrade}`;
                     }
                   }}
                   placeholder={inputPlaceholder}
-                  className={`min-w-0 flex-1 bg-transparent px-2 py-3 focus:outline-none text-sm ${
+                  className={`min-w-0 flex-1 resize-none overflow-y-auto bg-transparent px-2 py-2.5 leading-5 max-h-[140px] focus:outline-none text-sm ${
                     isDarkMode ? 'text-white placeholder-zinc-500' : 'text-slate-900 placeholder-slate-400'
                   }`}
                   aria-label="Chat input"
@@ -3370,19 +3264,18 @@ ${strategyProfile.whyITrade}`;
                   onClick={toggleRecording}
                   disabled={isTranscribing}
                   animate={(isRecording || isTranscribing) ? { 
-                    scale: [1, 1.03, 1],
-                    backgroundColor: isDarkMode ? ['rgba(16, 185, 129, 0.12)', 'rgba(16, 185, 129, 0.22)', 'rgba(16, 185, 129, 0.12)'] : ['rgba(16, 185, 129, 0.08)', 'rgba(16, 185, 129, 0.16)', 'rgba(16, 185, 129, 0.08)']
+                    scale: [1, 1.06, 1],
                   } : {}}
                   transition={{ repeat: Infinity, duration: 1.4 }}
-                  className={`shrink-0 flex items-center gap-2 px-3 py-2.5 rounded-2xl border min-h-[44px] transition-colors ${
+                  className={`shrink-0 flex items-center justify-center w-10 h-10 rounded-full transition-colors ${
                     isRecording || isTranscribing
-                      ? (isDarkMode ? 'border-emerald-500/40 text-emerald-400 bg-emerald-500/10' : 'border-emerald-200 text-emerald-700 bg-emerald-50')
-                      : (isDarkMode ? 'border-zinc-700 text-zinc-300 hover:bg-black' : 'border-slate-200 text-slate-700 hover:bg-slate-50')
+                      ? (isDarkMode ? 'text-[#FF4F01] bg-[#FF4F01]/15' : 'text-[#FF4F01] bg-orange-50')
+                      : (isDarkMode ? 'text-zinc-400 hover:text-zinc-200' : 'text-slate-500 hover:text-slate-800')
                   } disabled:opacity-50`}
                   title={isTranscribing ? "Processing voice note..." : (isRecording ? "Stop voice note recording" : "Record a voice note")}
                   aria-label={isTranscribing ? "Processing voice note" : (isRecording ? "Stop voice note recording" : "Record a voice note")}
                 >
-                  {isTranscribing ? <Loader2 size={16} className="animate-spin" /> : <Mic size={16} />}
+                  {isTranscribing ? <Loader2 size={20} className="animate-spin" /> : <Mic size={20} strokeWidth={1.9} />}
                 </motion.button>
 
                 {isRecording && (
@@ -3421,19 +3314,20 @@ ${strategyProfile.whyITrade}`;
                     voiceClip: pendingVoiceClip,
                   } : {})} 
                   disabled={(!isGenerating && !canSendMessage) || isRecording || isTranscribing} 
-                  className={`shrink-0 p-2.5 rounded-2xl min-h-[44px] min-w-[44px] flex items-center justify-center transition-all active:scale-95 ${
+                  className={`shrink-0 w-11 h-11 rounded-full flex items-center justify-center transition-all active:scale-95 ${
                     isGenerating
-                      ? (isDarkMode ? 'bg-emerald-600 text-white hover:bg-emerald-500' : 'bg-slate-900 text-white hover:bg-slate-800')
+                      ? 'bg-[#e55d5d] text-white hover:bg-[#ef6b6b]'
                       : (canSendMessage
-                        ? (isDarkMode ? 'bg-emerald-600 text-white hover:bg-emerald-500' : 'bg-slate-900 text-white hover:bg-slate-800')
-                        : (isDarkMode ? 'bg-black text-zinc-600' : 'bg-slate-100 text-slate-400'))
+                        ? 'bg-[#FF4F01] text-white hover:bg-[#e64601]'
+                        : (isDarkMode ? 'bg-[#FF4F01]/40 text-white/70' : 'bg-[#FF4F01]/35 text-white'))
                   } disabled:cursor-not-allowed disabled:active:scale-100`}
                   title={isGenerating ? "Stop Generating" : "Send Message"}
+                  aria-label={isGenerating ? "Stop Generating" : "Send Message"}
                 >
                   {isGenerating ? (
-                    <StopCircle size={16} />
+                    <Square size={14} className="fill-white text-white rounded-[2px]" />
                   ) : (
-                    <CornerDownLeft size={16} />
+                    <ArrowUp size={20} strokeWidth={2.5} />
                   )}
                 </button>
               </div>
@@ -3461,20 +3355,7 @@ ${strategyProfile.whyITrade}`;
               </div>
               <p className={`px-5 pb-3 text-xs ${isDarkMode ? 'text-zinc-500' : 'text-slate-500'}`}>Switch any time. Applies to next message.</p>
               <div className="px-3 pb-6 overflow-y-auto space-y-2">
-                {[
-                  { id: 'nvidia/nemotron-3-super-120b-a12b', label: 'Nemotron 3.5 Super', desc: 'Balanced reasoning & speed', badge: 'FAST', provider: 'NVIDIA' },
-                  { id: 'nvidia/nemotron-3-ultra-550b-a55b', label: 'Nemotron 3.5 Ultra', desc: 'Strongest reasoning', badge: 'POWERFUL', provider: 'NVIDIA' },
-                  { id: 'z-ai/glm-5.3-flash', label: 'GLM 5.3 Flash', desc: 'Ultra-fast responses', badge: 'FLASH', provider: 'Z-AI' },
-                  { id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', label: 'Nemotron 3 Nano 30B', desc: 'Fastest reasoning 30B', badge: 'FAST', provider: 'NVIDIA' },
-                  { id: 'meta/llama-3.2-11b-vision-instruct', label: 'Llama 3.2 11B Vision', desc: 'Vision + fast text', badge: 'LIGHTNING', provider: 'Meta' },
-                  { id: 'muse-spark-1.2-contributor-free', label: 'Muse Spark 1.2 Free', desc: 'Free - Meta • default', badge: 'FREE', provider: 'Zen / Meta' },
-                  { id: 'big-pickle', label: 'Big Pickle', desc: 'Free - stealth model', badge: 'FREE', provider: 'Zen' },
-                  { id: 'mimo-v2.5-free', label: 'MiMo V2.5 Free', desc: 'Free - Xiaomi', badge: 'FREE', provider: 'Zen / Xiaomi' },
-                  { id: 'ling-3.0-flash-fin-free', label: 'Ling 3.0 Flash Fin Free', desc: 'Free - finance', badge: 'FREE', provider: 'Zen' },
-                  { id: 'nemotron-3-ultra-free', label: 'Nemotron 3 Ultra Free', desc: 'Free - NVIDIA', badge: 'FREE', provider: 'Zen / NVIDIA' },
-                  { id: 'nemotron-3.5-lightning-free', label: 'Nemotron 3.5 Lightning Free', desc: 'Free - NVIDIA', badge: 'FREE', provider: 'Zen / NVIDIA' },
-                  { id: 'muse-spark-1.3-contributor-free', label: 'Muse Spark 1.3 Free', desc: 'Free - Meta', badge: 'FREE', provider: 'Zen / Meta' },
-                ].map(m => {
+                {CHAT_MODELS.map(m => {
                   const active = selectedChatModelId === m.id;
                   return (
                     <button key={m.id} onClick={() => { setSelectedChatModelId(m.id); setShowModelDrawer(false); addToast({ type: 'info', title: 'Model Changed', message: `Model: ${m.label}` }); }} className={`w-full text-left px-4 py-3.5 rounded-2xl border flex items-center justify-between transition-all ${active ? (isDarkMode ? 'bg-white text-black border-white' : 'bg-slate-900 text-white border-slate-900') : (isDarkMode ? 'bg-zinc-800 border-zinc-700 text-white' : 'bg-slate-50 border-slate-200 text-slate-900')}`}>

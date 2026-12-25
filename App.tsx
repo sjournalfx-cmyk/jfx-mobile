@@ -9,7 +9,7 @@ import BetaSplash from './components/BetaSplash';
 
 import { Trade, Note, DailyBias, UserProfile, Goal } from './types';
 import Onboarding from './components/Onboarding';
-import Settings from './components/Settings';
+
 import EASetup from './components/EASetup';
 import ConfirmationModal from './components/ConfirmationModal';
 import QuickLogModal from './components/QuickLogModal';
@@ -19,7 +19,7 @@ import { useLocalStorage } from './hooks/useLocalStorage';
 import { getSASTDateTime } from './lib/timeUtils';
 import { buildAnalyticsAiSnapshot } from './lib/analyticsAiSnapshot';
 import { buildPsychologyInsightsPrompt, extractSectionBody, getPsychologyInsightsDayKey, getPsychologyInsightsScopeKey, PSYCHOLOGY_INSIGHTS_STORAGE_KEY, type PsychologyInsightsCache } from './lib/psychologyInsights';
-import { dataService, removeTradePortfolioOverlays, isTradeInPortfolio, writeTradePortfolioOverlays, writeTradePortfolioOverlay } from './services/dataService';
+import { dataService, readTradePortfolioOverlay, removeTradePortfolioOverlays, isTradeInPortfolio, writeTradePortfolioOverlays, writeTradePortfolioOverlay } from './services/dataService';
 import { modalResearchService } from './services/nvidiaAiService';
 import { ToastProvider, useToast } from './components/ui/Toast';
 import { initTradingNotificationsListener } from './lib/tradingNotifications';
@@ -36,21 +36,43 @@ import { useAuth } from './hooks/useAuth';
 import { useData } from './hooks/useData';
 import { usePortfolios } from './hooks/usePortfolios';
 import { authService } from './services/authService';
-// TODO: Re-enable PostHog in near future - disabled for now to avoid ERR_BLOCKED_BY_CLIENT noise
-// import posthog from 'posthog-js';
+// PostHog is loaded lazily (dynamic import) so it stays out of the main
+// bundle, and every call is guarded: when an ad-blocker kills the request
+// (ERR_BLOCKED_BY_CLIENT) or the chunk fails to load, analytics quietly
+// no-ops instead of surfacing console errors. Events fired before the
+// module finishes loading are dropped, which is fine for analytics.
+let posthogReal: any = null;
+let posthogInitPromise: Promise<void> | null = null;
 const posthog = {
-  init: (..._args: any[]) => {},
-  capture: (..._args: any[]) => {},
-  identify: (..._args: any[]) => {},
-  reset: (..._args: any[]) => {},
+  capture: (...args: any[]) => { try { posthogReal?.capture(...args); } catch { /* analytics optional */ } },
+  identify: (...args: any[]) => { try { posthogReal?.identify(...args); } catch { /* analytics optional */ } },
+  reset: (...args: any[]) => { try { posthogReal?.reset(...args); } catch { /* analytics optional */ } },
 };
+function initPostHog(): Promise<void> {
+  if (posthogReal) return Promise.resolve();
+  if (posthogInitPromise) return posthogInitPromise;
+  posthogInitPromise = (async () => {
+    try {
+      const mod = await import('posthog-js');
+      posthogReal = (mod as any).default ?? mod;
+      posthogReal.init('phc_afcj9r3oxhjFLVOZq2hUbcbkWBYM0mPxgNpiYYYjlSw', {
+        api_host: 'https://us.i.posthog.com',
+        autocapture: true,
+        capture_pageview: false,
+      });
+    } catch {
+      posthogReal = null;
+    }
+  })();
+  return posthogInitPromise;
+}
 import { getSafePnL } from './lib/trade-normalization';
 import { recordSaveReceipt, type AddTradeOutcome } from './lib/saveReceipt';
 import { normalizeThemePreference } from './lib/theme';
 import { demoDailyBias, demoEASession, demoNotes, demoTrades, getDemoProfile } from './lib/demoData';
 import { resolveBridgeBackedBalance } from './lib/bridgeBalance';
 import { DESKTOP_BRIDGE_ENABLED } from './config/features';
-import { viewAfterPortfolioCreate } from './lib/portfolioCreation';
+import { viewAfterPortfolioCreate, findReusableCtraderPortfolio, nextCtraderPortfolioName } from './lib/portfolioCreation';
 import { useCtraderLiveBalance, clearCachedCtraderBalances } from './hooks/useCtraderLiveBalance';
 import { useCtraderAutoSync, subscribeCtraderSyncStatus, requestCtraderAutoSync } from './hooks/useCtraderAutoSync';
 
@@ -61,6 +83,7 @@ const AIChat = safeLazy(() => import('./components/AIChat'));
 const BacktestLab = safeLazy(() => import('./components/BacktestLab'));
 const ChartGrid = safeLazy(() => import('./components/ChartGrid'));
 const Notes = safeLazy(() => import('./components/Notes'));
+const Settings = safeLazy(() => import('./components/Settings'));
 
 const AppContent: React.FC = () => {
   const [currentView, setCurrentView] = useState(() => {
@@ -96,6 +119,7 @@ const AppContent: React.FC = () => {
     userEmail,
     isAuthenticated,
     isInitialLoading,
+    isProfileLoading,
     handleLogout,
     handleOnboardingComplete,
     handleUpdateProfile,
@@ -106,14 +130,39 @@ const AppContent: React.FC = () => {
     setUserEmail
   } = useAuth();
 
-  // PostHog analytics initialization — DISABLED for now, will implement in near future
-  // useEffect(() => {
-  //   posthog.init('phc_afcj9r3oxhjFLVOZq2hUbcbkWBYM0mPxgNpiYYYjlSw', {
-  //     api_host: 'https://us.i.posthog.com',
-  //     autocapture: true,
-  //     capture_pageview: false,
-  //   });
-  // }, []);
+  // PostHog analytics initialization (lazy; no-ops if blocked/unavailable)
+  useEffect(() => {
+    void initPostHog();
+  }, []);
+
+  const [isPasswordRecovery, setIsPasswordRecovery] = React.useState(false);
+
+  // Reactively handle Supabase auth state transitions (password recovery &
+  // expired/revoked refresh tokens while the app is open).
+  useEffect(() => {
+    let unsubscribe: (() => void) | null = null;
+    let active = true;
+    void import('./lib/supabase').then(({ supabase }) => {
+      if (!active) return;
+      const { data } = supabase.auth.onAuthStateChange((event) => {
+        if (!active) return;
+        if (event === 'PASSWORD_RECOVERY') {
+          setShowBetaSplash(false);
+          setIsPasswordRecovery(true);
+        } else if (event === 'SIGNED_OUT') {
+          setIsPasswordRecovery(false);
+          setIsAuthenticated(false);
+          setUserId('');
+          setUserEmail('');
+        }
+      });
+      unsubscribe = () => data.subscription.unsubscribe();
+    }).catch(() => { /* supabase unavailable */ });
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, [setIsAuthenticated, setUserEmail, setUserId]);
 
   // Shared OAuth-code handler: used by the web ?code= return AND the native
   // deep-link return (jfxjournal://ctrader-callback?code= via appUrlOpen).
@@ -151,9 +200,6 @@ const AppContent: React.FC = () => {
         // Set flag BEFORE navigating so Bridge's useState initializer reads it on first mount
         try { localStorage.setItem('ctrader_just_authorized', 'true'); } catch { /* blocked */ }
         try { sessionStorage.setItem('ctrader_just_authorized', 'true'); } catch { /* blocked */ }
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('ctrader_auth_success', { detail: { ok: true } }));
-        }
         setCurrentView('ea-setup');
       } else {
         addToast({
@@ -168,9 +214,9 @@ const AppContent: React.FC = () => {
     }
   }, []);
 
-  // Google OAuth return (site.jfxjournal.app://auth-callback?code=...).
-  // Completes the PKCE code exchange, closes the Custom Tab and signs in.
-  const handleGoogleOAuthReturn = React.useCallback(async (code: string | null, oauthError: string | null) => {
+  // Google OAuth / Password Recovery return (site.jfxjournal.app://auth-callback?code=...).
+  // Completes the PKCE code exchange, closes the Custom Tab and signs in or opens reset form.
+  const handleGoogleOAuthReturn = React.useCallback(async (code: string | null, oauthError: string | null, flowType: string | null = null) => {
     // Close the Custom Tab opened for Google sign-in first.
     const closeBrowser = () => {
       void import('@capacitor/browser').then(({ Browser }) => Browser.close().catch(() => {})).catch(() => {});
@@ -178,7 +224,7 @@ const AppContent: React.FC = () => {
     if (oauthError) {
       addToast({
         type: 'error',
-        title: 'Google Sign-In Failed',
+        title: flowType === 'recovery' ? 'Password Reset Failed' : 'Google Sign-In Failed',
         message: oauthError,
         duration: 7000,
       });
@@ -191,6 +237,12 @@ const AppContent: React.FC = () => {
         const { supabase } = await import('./lib/supabase');
         const { data: { session } } = await supabase.auth.getSession();
         if (session?.user) {
+          if (flowType === 'recovery') {
+            setShowBetaSplash(false);
+            setIsPasswordRecovery(true);
+            closeBrowser();
+            return;
+          }
           setUserId(session.user.id);
           setUserEmail(session.user.email || '');
           await loadUserData(session.user.id);
@@ -203,8 +255,10 @@ const AppContent: React.FC = () => {
 
       addToast({
         type: 'info',
-        title: 'Sign-In Cancelled',
-        message: 'Google sign-in was cancelled. Try again when ready.',
+        title: flowType === 'recovery' ? 'Reset Link Invalid' : 'Sign-In Cancelled',
+        message: flowType === 'recovery'
+          ? 'The password reset link was incomplete or expired. Please request a new link.'
+          : 'Google sign-in was cancelled. Try again when ready.',
         duration: 5000,
       });
       closeBrowser();
@@ -214,13 +268,18 @@ const AppContent: React.FC = () => {
       const { supabase } = await import('./lib/supabase');
       // If a session already exists, proceed directly
       const { data: { session: existingSession } } = await supabase.auth.getSession();
-      if (!existingSession?.user) {
+      if (!existingSession?.user || flowType === 'recovery') {
         const { error } = await supabase.auth.exchangeCodeForSession(code);
         if (error) {
           // Check if session landed despite exchange error
           const { data: { session: retrySession } } = await supabase.auth.getSession();
           if (!retrySession?.user) throw error;
         }
+      }
+      if (flowType === 'recovery') {
+        setShowBetaSplash(false);
+        setIsPasswordRecovery(true);
+        return;
       }
       const { data: { user } } = await supabase.auth.getUser();
       if (user) {
@@ -233,7 +292,7 @@ const AppContent: React.FC = () => {
     } catch (e: any) {
       addToast({
         type: 'error',
-        title: 'Google Sign-In Failed',
+        title: flowType === 'recovery' ? 'Password Reset Failed' : 'Google Sign-In Failed',
         message: e?.message || 'Could not complete sign-in. Please try again.',
         duration: 7000,
       });
@@ -249,11 +308,12 @@ const AppContent: React.FC = () => {
       const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
       const code = searchParams.get('code') || hashParams.get('code');
       const err = searchParams.get('error_description') || searchParams.get('error') || hashParams.get('error_description') || hashParams.get('error');
+      const flowType = searchParams.get('type') || hashParams.get('type');
 
       // Clear URL synchronously
       window.history.replaceState({}, '', '/');
 
-      void handleGoogleOAuthReturn(code, err);
+      void handleGoogleOAuthReturn(code, err, flowType);
       return;
     }
 
@@ -304,13 +364,28 @@ const AppContent: React.FC = () => {
               const hashParams = new URLSearchParams(hashString);
               const code = searchParams.get('code') || hashParams.get('code');
               const err = searchParams.get('error_description') || searchParams.get('error') || hashParams.get('error_description') || hashParams.get('error');
-              void handleGoogleOAuthReturn(code, err);
+              const flowType = searchParams.get('type') || hashParams.get('type');
+              void handleGoogleOAuthReturn(code, err, flowType);
               return;
             }
             const query = url.includes('?') ? url.split('?').slice(1).join('?') : '';
-            const deepCode = new URLSearchParams(query).get('code');
-            const deepState = new URLSearchParams(query).get('state');
-            if (deepCode) void handleOAuthCode(deepCode, deepState);
+            const deepParams = new URLSearchParams(query);
+            const deepError = deepParams.get('error') || deepParams.get('errorCode');
+            const deepErrorDesc = deepParams.get('error_description') || deepParams.get('errorMessage');
+            if (deepError) {
+              setShowBetaSplash(false);
+              addToast({
+                type: 'error',
+                title: 'cTrader Connection Failed',
+                message: deepErrorDesc || 'Authorization was cancelled or denied on cTrader.',
+                duration: 7000,
+              });
+              setCurrentView('ea-setup');
+            } else {
+              const deepCode = deepParams.get('code');
+              const deepState = deepParams.get('state');
+              if (deepCode) void handleOAuthCode(deepCode, deepState);
+            }
           } catch { /* ignore malformed deep links */ }
           // Close the Custom Tab opened via Browser.open so the user returns to the app WebView
           void import('@capacitor/browser').then(({ Browser }) => Browser.close().catch(() => {})).catch(() => {});
@@ -333,12 +408,12 @@ const AppContent: React.FC = () => {
   }, [userId, isDemoMode]);
 
 
-  // Track view changes as pageviews — DISABLED with PostHog
-  // useEffect(() => {
-  //   if (isAuthenticated) {
-  //     posthog.capture('$pageview', { view: currentView });
-  //   }
-  // }, [currentView, isAuthenticated]);
+  // Track view changes as pageviews (dropped until PostHog has loaded)
+  useEffect(() => {
+    if (isAuthenticated) {
+      posthog.capture('$pageview', { view: currentView });
+    }
+  }, [currentView, isAuthenticated]);
 
 const {
     trades,
@@ -776,6 +851,30 @@ const {
     description: '',
     onConfirm: () => { }
   });
+
+  // Android hardware back button: close open modals first, then return to
+  // Dashboard from sub-views; only minimize when already at root.
+  useEffect(() => {
+    const onBack = (e: Event) => {
+      if (confirmModal.isOpen) {
+        e.preventDefault();
+        setConfirmModal(prev => ({ ...prev, isOpen: false }));
+        return;
+      }
+      if (isQuickLogOpen) {
+        e.preventDefault();
+        setIsQuickLogOpen(false);
+        return;
+      }
+      if (currentView && currentView !== 'dashboard' && currentView !== 'home') {
+        e.preventDefault();
+        setEditingTrade(null);
+        setCurrentView('dashboard');
+      }
+    };
+    window.addEventListener('jfx:back-button', onBack);
+    return () => window.removeEventListener('jfx:back-button', onBack);
+  }, [currentView, confirmModal.isOpen, isQuickLogOpen, setEditingTrade]);
   
   // Return value drives post-save navigation in MobileLayout: anything
   // other than 'saved'/'queued-offline'/'updated' keeps the user on the
@@ -793,12 +892,12 @@ const {
     // portfolio id and lost from the Default journal.
     const activeIsManual = !activePortfolio || (activePortfolio.source || 'manual') === 'manual';
     const manualTargetPid = (preferred?: string | null) => {
-      if (preferred) return preferred;
-      if (activeIsManual && activePortfolioId) return activePortfolioId;
-      return defaultPortfolioId || activePortfolioId || undefined;
+      if (preferred && preferred !== 'all') return preferred;
+      if (activeIsManual && activePortfolioId && activePortfolioId !== 'all') return activePortfolioId;
+      return defaultPortfolioId || (activePortfolioId && activePortfolioId !== 'all' ? activePortfolioId : undefined);
     };
     const wasRedirectedToDefault = (preferred?: string | null) =>
-      !preferred && !activeIsManual && !!defaultPortfolioId;
+      (!preferred || preferred === 'all') && !activeIsManual && activePortfolioId !== 'all' && !!defaultPortfolioId;
     try {
       if (editingTrade && editingTrade.id) {
         const targetPid = manualTargetPid(trade.portfolio_id || editingTrade.portfolio_id);
@@ -1107,10 +1206,10 @@ const {
     'checklistTemplateId', 'checklistChecks', 'adherenceRate', 'executionGrade', 'planAdherence', 'behaviorTags',
   ]));
 
-  const handleUpdateTrade = async (updatedTrade: Trade) => {
+  const handleUpdateTrade = async (updatedTrade: Trade): Promise<boolean> => {
     if (isDemoMode) {
       blockDemoAction('Cannot update trade');
-      return;
+      return false;
     }
     const previousTrade = trades.find(t => t.id === updatedTrade.id);
     const changedFields = previousTrade
@@ -1145,6 +1244,7 @@ const {
       const pid = (savedTrade as Trade).portfolio_id || updatedTrade.portfolio_id;
       const merged = pid ? { ...savedTrade, portfolio_id: pid } : savedTrade;
       setTrades(prev => prev.map(t => t.id === merged.id ? merged : t));
+      return true;
     } catch (error: any) {
       console.error("Error updating trade:", error);
       if (previousTrade) {
@@ -1169,6 +1269,7 @@ const {
           : 'Could not save your changes. Please try again.',
         duration: 6000,
       });
+      return false;
     }
   };
 
@@ -1209,6 +1310,20 @@ const {
       variant: 'danger',
       onConfirm: async () => {
         const removedTrades = trades.filter(t => tradeIds.includes(t.id));
+        // Snapshot local portfolio overlays so Undo and rollback preserve
+        // assignments for pre-migration rows without server portfolio_id.
+        const savedOverlayEntries: Record<string, string> = {};
+        if (userId) {
+          const currentOverlay = readTradePortfolioOverlay(userId);
+          for (const id of tradeIds) {
+            if (currentOverlay[id]) savedOverlayEntries[id] = currentOverlay[id];
+          }
+        }
+        const restoreOverlays = () => {
+          if (userId && Object.keys(savedOverlayEntries).length > 0) {
+            writeTradePortfolioOverlays(userId, savedOverlayEntries);
+          }
+        };
         // Optimistic: rows vanish instantly, modal closes immediately.
         // Server confirm follows; rollback + toast only on failure.
         setTrades(prev => prev.filter(t => !tradeIds.includes(t.id)));
@@ -1228,6 +1343,7 @@ const {
               onClick: async () => {
                 try {
                   await dataService.restoreTrades(tradeIds);
+                  restoreOverlays();
                   setTrades(prev => {
                     const existingIds = new Set(prev.map(t => t.id));
                     return [...removedTrades.filter(t => !existingIds.has(t.id)), ...prev]
@@ -1251,8 +1367,9 @@ const {
           });
         } catch (error) {
           console.error("Error deleting trades:", error);
-          // Rollback: put the rows back so a failed delete never looks
-          // like data loss.
+          // Rollback: put the rows and their portfolio overlays back so a
+          // failed delete never looks like data loss.
+          restoreOverlays();
           setTrades(prev => {
             const existingIds = new Set(prev.map(t => t.id));
             return [...removedTrades.filter(t => !existingIds.has(t.id)), ...prev]
@@ -1568,10 +1685,29 @@ const onDirectLogout = async () => {
     return <MobileBlocker isDarkMode={isDarkMode} />;
   }
 
-  if (!isAuthenticated) {
+  if (!isAuthenticated || isPasswordRecovery) {
     return (
       <Auth
         isDarkMode={isDarkMode}
+        isPasswordRecovery={isPasswordRecovery}
+        onPasswordRecoveryComplete={async () => {
+          setIsPasswordRecovery(false);
+          setIsInitialLoading(true);
+          try {
+            const user = await authService.getCurrentUser();
+            if (user) {
+              setUserId(user.id);
+              setUserEmail(user.email || '');
+              await loadUserData(user.id);
+              setIsAuthenticated(true);
+              posthog.identify(user.id, { email: user.email || '' });
+            }
+          } catch (error) {
+            console.error("Post-recovery data load failed:", error);
+          } finally {
+            setIsInitialLoading(false);
+          }
+        }}
         onLogin={async () => {
           setIsInitialLoading(true);
           try {
@@ -1610,35 +1746,57 @@ const onDirectLogout = async () => {
     );
   }
 
+  // Authenticated but profile still in flight (login transition: the auth
+  // listener flips isAuthenticated before loadUserData lands) — hold the
+  // loader instead of flashing onboarding step 1.
+  if (isAuthenticated && !userProfile?.onboarded && isProfileLoading) {
+    return <BrandedLoader />;
+  }
+
   if (!userProfile || !userProfile.onboarded) {
-    return <Onboarding isDarkMode={isDarkMode} onComplete={async (profile) => {
+    return <Onboarding isDarkMode={isDarkMode} onComplete={async (profile, nextAction) => {
+      setShowBetaSplash(false);
       await handleOnboardingComplete(profile);
-      setCurrentView(profile.syncMethod === 'EA_CONNECT' && DESKTOP_BRIDGE_ENABLED ? 'ea-setup' : 'dashboard');
       setTrades([]);
-    }} onExploreDemo={() => {
-      // Enter demo immediately; a real profile gets created when the user
-      // eventually finishes onboarding normally. Demo profile overlays this
-      // one via getDemoProfile until they exit demo.
-      localStorage.setItem('jfx_demo_mode', 'true');
-      setIsDemoMode(true);
-      void (async () => {
-        await handleOnboardingComplete({
-          name: 'Demo Trader',
-          country: '',
-          accountName: 'Sample Trading Account',
-          initialBalance: 12500,
-          currency: 'USD',
-          currencySymbol: '$',
-          syncMethod: 'Manual',
-          experienceLevel: 'Beginner',
-          tradingStyle: 'Day Trader',
-          onboarded: true,
-          plan: 'FREE TIER (JOURNALER)',
-          themePreference: 'obsidian',
-          eaConnected: false,
-        } as UserProfile);
-        setCurrentView('dashboard');
-      })();
+
+      if (nextAction?.type === 'connect-ctrader') {
+        const existing = findReusableCtraderPortfolio(portfolios || []);
+        if (existing) {
+          setActivePortfolioId(existing.id);
+        } else {
+          try {
+            const created = await addPortfolio({ name: nextCtraderPortfolioName(portfolios || []), source: 'ctrader', purpose: 'Journal' });
+            setActivePortfolioId(created.id);
+          } catch (e: any) {
+            console.error('Failed to create cTrader portfolio during onboarding:', e);
+          }
+        }
+        setCurrentView('ea-setup');
+        return;
+      }
+
+      if (nextAction?.type === 'manual-log') {
+        setCurrentView('log-trade');
+        return;
+      }
+
+      if (nextAction?.type === 'import-csv') {
+        setCurrentView('history');
+        try {
+          const { parseMTTradeCSV } = await import('./lib/trade-import');
+          const importedTrades = parseMTTradeCSV(nextAction.csvText);
+          if (importedTrades.length > 0) {
+            await handleBatchAddTrades(importedTrades);
+          } else {
+            addToast({ type: 'error', title: 'Import failed', message: 'No trades found in that file — make sure it is an MT4/MT5 export.', duration: 6000 });
+          }
+        } catch (e) {
+          console.error('Onboarding CSV import failed:', e);
+        }
+        return;
+      }
+
+      setCurrentView(profile.syncMethod === 'EA_CONNECT' && DESKTOP_BRIDGE_ENABLED ? 'ea-setup' : 'dashboard');
     }} />;
   }
 
@@ -1902,6 +2060,11 @@ const onDirectLogout = async () => {
                   userProfile={activeUserProfile}
                   isReadOnly={isDemoMode}
                   portfolioName={activePortfolio?.name}
+                  tradesUsedThisMonth={tradesThisMonth}
+                  maxTradesThisMonth={currentPlanFeatures.maxTradesPerMonth}
+                  portfolios={portfolios}
+                  ctraderAccountId={ctraderAccountId}
+                  onConnectBroker={() => setCurrentView('ea-setup')}
                 />
               )}
               {currentView === 'backtest-lab' && activeUserProfile && (

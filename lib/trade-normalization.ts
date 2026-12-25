@@ -120,10 +120,12 @@ export const normalizeTrade = (
   fallback: Partial<Trade> = {},
   options: NormalizeTradeOptions = {}
 ): Trade => {
-  let assetType = normalizeAssetType(trade.assetType, normalizeAssetType(fallback.assetType));
-  if (trade.pair) {
-    assetType = detectAssetType(trade.pair);
-  }
+  const isValidAssetType = (v: unknown): v is AssetType =>
+    v === 'Forex' || v === 'Indices' || v === 'Commodities' || v === 'Crypto' || v === 'Stocks';
+  const hasExplicitAssetType = isValidAssetType(trade.assetType) || isValidAssetType(fallback.assetType);
+  const assetType: AssetType = hasExplicitAssetType
+    ? normalizeAssetType(trade.assetType, normalizeAssetType(fallback.assetType))
+    : (trade.pair ? detectAssetType(trade.pair) : normalizeAssetType(undefined));
   const date = toSafeString(trade.date, toSafeString(fallback.date, DEFAULT_DATE));
   const time = toSafeString(trade.time, toSafeString(fallback.time, DEFAULT_TIME));
   const sessionCandidate = toSafeString(trade.session, toSafeString(fallback.session, ''));
@@ -157,12 +159,14 @@ export const normalizeTrade = (
     ? deriveResult(tradeForCalc, rawPnl)
     : explicitResult ?? deriveResult(tradeForCalc, rawPnl);
 
-  // Sync PNL sign with outcome result (WIN/LOSS)
+  // Sync PNL sign with outcome result (WIN/LOSS/BE)
   let pnl = rawPnl;
   if (result === 'Loss') {
     pnl = -Math.abs(rawPnl);
   } else if (result === 'Win') {
     pnl = Math.abs(rawPnl);
+  } else if (result === 'BE' && !shouldPreserveExplicitPnl) {
+    pnl = 0;
   }
 
   const rrMetrics = calculateRiskReward({

@@ -9,22 +9,40 @@ const CTRADER_ID_BASE = 'https://id.ctrader.com';
  * Wrapper around fetch/CapacitorHttp.request for calls to /api/ctrader/* endpoints.
  *
  * Inside the native WebView the origin is https://localhost which cannot pass
- * CORS preflight to https://www.jfxjournal.site. CapacitorHttp.request() routes
+ * CORS preflight to https://jfx8.vercel.app. CapacitorHttp.request() routes
  * the HTTP call through Android's native layer, bypassing the browser CORS engine.
  * On web, regular fetch is used (same-origin, no CORS issue).
  */
+const TRANSIENT_NATIVE_NET_RE =
+  /unable to resolve host|unknownhost|no address associated|failed to connect|sockettimeout|connection reset|network is unreachable|eofexception|timed out/i;
+
+const sleepMs = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 async function nativeFetch(
   url: string,
   options: { method?: string; headers?: Record<string, string>; body?: string } = {}
 ): Promise<{ ok: boolean; status: number; json: () => Promise<any> }> {
   if (isNative) {
     const method = (options.method || 'GET').toUpperCase();
-    const response = await CapacitorHttp.request({
+    const request = {
       method,
       url,
       headers: options.headers || {},
       data: options.body ? JSON.parse(options.body) : undefined,
-    });
+    };
+    let response;
+    try {
+      response = await CapacitorHttp.request(request);
+    } catch (err: any) {
+      // Retry once after a brief pause on transient Android DNS/socket blips
+      // (e.g. cellular tower switch or brief wake-up DNS delay).
+      if (TRANSIENT_NATIVE_NET_RE.test(String(err?.message || err))) {
+        await sleepMs(450);
+        response = await CapacitorHttp.request(request);
+      } else {
+        throw err;
+      }
+    }
     const status = response.status;
     const ok = status >= 200 && status < 300;
     return {
@@ -46,9 +64,23 @@ async function nativeFetch(
 // Application auth uses the server proxy, so the client secret never enters
 // the app bundle or the native WebView.
 const CLIENT_ID = import.meta.env.VITE_CTRADER_CLIENT_ID || '';
+const CTRADER_PRICE_SCALE = 100000;
 const CTRADER_VOLUME_CENTS_PER_UNIT = 100;
 const CTRADER_UNITS_PER_LOT = 100000;
 const CTRADER_VOLUME_CENTS_PER_LOT = CTRADER_VOLUME_CENTS_PER_UNIT * CTRADER_UNITS_PER_LOT;
+
+function moneyDivisorFor(moneyDigits: unknown): number {
+  const d = Number(moneyDigits);
+  return moneyDigits !== undefined && moneyDigits !== null && moneyDigits !== '' && Number.isFinite(d) && d >= 0 && d <= 12
+    ? Math.pow(10, d)
+    : 100;
+}
+
+function parseDigits(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 && n <= 8 ? n : undefined;
+}
 
 export interface CtraderTokens {
   accessToken: string;
@@ -81,14 +113,6 @@ function dedupeAccountsByTraderId(accounts: CtraderAccount[]): CtraderAccount[] 
   }
 
   return Array.from(seen.values());
-}
-
-function lotsToCtraderVolume(volumeLots: number): number {
-  return Math.round(volumeLots * CTRADER_VOLUME_CENTS_PER_LOT);
-}
-
-function unitsToCtraderVolume(volumeUnits: number): number {
-  return Math.round(volumeUnits * CTRADER_VOLUME_CENTS_PER_UNIT);
 }
 
 export interface CtraderDeal {
@@ -269,10 +293,20 @@ interface SpotStream {
   symbols: Set<number>;
   controller: AbortController;
   version: number;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  reconnectAttempt: number;
 }
 
 const spotStreams = new Map<string, SpotStream>();
 const spotStreamKey = (accountId: number, isDemo: boolean) => `${isDemo ? 'demo' : 'live'}:${accountId}`;
+
+const stopSpotStream = (stream: SpotStream) => {
+  if (stream.reconnectTimer !== null) {
+    clearTimeout(stream.reconnectTimer);
+    stream.reconnectTimer = null;
+  }
+  stream.controller.abort();
+};
 
 async function getSupabaseJwt(): Promise<string> {
   const sessionRes = await supabase.auth.getSession();
@@ -350,6 +384,44 @@ export function addCtraderListener(listener: CtraderEventListener) {
   };
 }
 
+function dispatchStreamEvent(event: string, rawData: string, isDemo: boolean): void {
+  let payloadType: number | null = null;
+  if (event === 'spot') payloadType = PT.SPOT_EVENT;
+  else if (event === 'execution') payloadType = PT.EXECUTION_EVENT;
+  else if (event === 'order_error') payloadType = PT.ORDER_ERROR_EVENT;
+  else if (event === 'trader_update') payloadType = PT.TRADER_UPDATE_EVENT;
+  else if (event === 'error') payloadType = PT.ERROR_RES;
+  if (payloadType === null || !rawData) return;
+  try {
+    const payload = JSON.parse(rawData);
+    for (const listener of eventListeners) {
+      try { listener(payloadType, payload, isDemo); } catch { /* listener isolation */ }
+    }
+  } catch { /* ignore malformed stream frame */ }
+}
+
+const SPOT_RECONNECT_MAX_ATTEMPTS = 6;
+const SPOT_RECONNECT_BASE_MS = 1000;
+const SPOT_RECONNECT_MAX_MS = 30000;
+
+function scheduleSpotReconnect(accountId: number, isDemo: boolean, version: number): void {
+  const key = spotStreamKey(accountId, isDemo);
+  const stream = spotStreams.get(key);
+  if (!stream || stream.version !== version || stream.symbols.size === 0) return;
+  if (stream.reconnectAttempt >= SPOT_RECONNECT_MAX_ATTEMPTS) return;
+  const delay = Math.min(SPOT_RECONNECT_MAX_MS, SPOT_RECONNECT_BASE_MS * Math.pow(2, stream.reconnectAttempt));
+  stream.reconnectAttempt += 1;
+  if (stream.reconnectTimer !== null) clearTimeout(stream.reconnectTimer);
+  stream.reconnectTimer = setTimeout(() => {
+    const cur = spotStreams.get(key);
+    if (!cur || cur.version !== version || cur.symbols.size === 0) return;
+    cur.reconnectTimer = null;
+    void startSpotStream(accountId, isDemo).catch(() => {
+      scheduleSpotReconnect(accountId, isDemo, version);
+    });
+  }, delay);
+}
+
 async function startSpotStream(accountId: number, isDemo: boolean): Promise<void> {
   const key = spotStreamKey(accountId, isDemo);
   const stream = spotStreams.get(key);
@@ -357,13 +429,15 @@ async function startSpotStream(accountId: number, isDemo: boolean): Promise<void
 
   const version = stream.version;
   const symbolIds = [...stream.symbols];
-  stream.controller.abort();
+  stopSpotStream(stream);
   const controller = new AbortController();
   stream.controller = controller;
 
   let jwt: string;
   try {
     jwt = await getSupabaseJwt();
+    // Native CapacitorHttp buffers full responses and cannot stream SSE chunks,
+    // so keep using fetch() for the event stream (backend allows CORS *).
     const response = await fetch(apiUrl('/api/ctrader/trade'), {
       method: 'POST',
       headers: {
@@ -387,32 +461,42 @@ async function startSpotStream(accountId: number, isDemo: boolean): Promise<void
       throw new Error(data?.message || data?.error || `Spot stream failed (HTTP ${response.status})`);
     }
     if (!response.body) throw new Error('Spot stream returned no response body.');
+    stream.reconnectAttempt = 0;
 
     void (async () => {
       const reader = response.body!.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      let shouldReconnect = false;
       try {
         while (true) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            shouldReconnect = !controller.signal.aborted;
+            break;
+          }
           buffer += decoder.decode(value, { stream: true });
           const frames = buffer.split('\n\n');
           buffer = frames.pop() || '';
           for (const frame of frames) {
-            const event = /^event:\s*([^\n]+)/m.exec(frame)?.[1];
-            const rawData = /^data:\s*(.+)$/m.exec(frame)?.[1];
-            if (event !== 'spot' || !rawData) continue;
-            try {
-              const payload = JSON.parse(rawData);
-              for (const listener of eventListeners) {
-                try { listener(PT.SPOT_EVENT, payload, isDemo); } catch { /* listener isolation */ }
-              }
-            } catch { /* ignore malformed stream frame */ }
+            const event = /^event:\s*([^\r\n]+)/m.exec(frame)?.[1]?.trim() || '';
+            const dataLines = frame
+              .split(/\r?\n/)
+              .filter((line) => line.startsWith('data:'))
+              .map((line) => line.slice(5).trimStart());
+            if (!event || dataLines.length === 0) continue;
+            dispatchStreamEvent(event, dataLines.join('\n'), isDemo);
           }
         }
       } catch (error) {
-        if (!controller.signal.aborted) console.warn('cTrader spot stream disconnected:', error);
+        if (!controller.signal.aborted) {
+          shouldReconnect = true;
+          console.warn('cTrader spot stream disconnected:', error);
+        }
+      } finally {
+        if (shouldReconnect && stream.version === version && stream.symbols.size > 0) {
+          scheduleSpotReconnect(accountId, isDemo, version);
+        }
       }
     })();
   } catch (error) {
@@ -438,7 +522,7 @@ export function getAuthorizeUrl(): string {
   const random = (typeof crypto !== 'undefined' && 'randomUUID' in crypto)
     ? crypto.randomUUID()
     : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const state = isNative ? 'jfx-native' : random;
+  const state = isNative ? `jfx-native:${random}` : random;
   try {
     localStorage.setItem(OAUTH_STATE_KEY, state);
   } catch {
@@ -449,16 +533,15 @@ export function getAuthorizeUrl(): string {
   url.searchParams.set('scope', SCOPE);
   url.searchParams.set('product', 'web');
   if (isNative) {
-    // The installed app uses its registered deep-link state. Store it so the
-    // callback host can route the return trip and the client can recognize
-    // the flow later.
-    url.searchParams.set('state', 'jfx-native');
-    try { localStorage.setItem(OAUTH_STATE_KEY, 'jfx-native'); } catch { /* blocked */ }
+    // Store a per-flow nonce with the native prefix so the callback routes
+    // back via deep link and exchangeCode enforces exact CSRF state match.
+    url.searchParams.set('state', state);
   } else {
     // One-time CSRF state for the web redirect flow, verified in exchangeCode.
-    const state = (typeof crypto !== 'undefined' && 'randomUUID' in crypto)
-      ? crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    // Reuse the `state` already stored in localStorage above — generating a
+    // second value here (kept only in sessionStorage) made the URL state
+    // never match the localStorage value exchangeCode checks, so every web
+    // connect failed with "Invalid or expired authorization state".
     try {
       sessionStorage.setItem(OAUTH_STATE_KEY, state);
     } catch {
@@ -476,11 +559,17 @@ export async function exchangeCode(code: string, state: string | null = null): P
     // callback must present the exact value, including in the native app.
     let expectedState: string | null = null;
     try { expectedState = localStorage.getItem(OAUTH_STATE_KEY); } catch { /* blocked */ }
-    const isStateValid = Boolean(state && (state === expectedState || (isNative && state.startsWith('jfx-native'))));
+    // Web flows started before the getAuthorizeUrl fix kept the URL state
+    // only in sessionStorage — accept it there too so in-flight logins land.
+    if (!expectedState) {
+      try { expectedState = sessionStorage.getItem(OAUTH_STATE_KEY); } catch { /* blocked */ }
+    }
+    const isStateValid = Boolean(state && expectedState && state === expectedState);
     if (!isStateValid) {
       return { ok: false, error: 'Invalid or expired cTrader authorization state. Please try connecting again.' };
     }
     try { localStorage.removeItem(OAUTH_STATE_KEY); } catch { /* blocked */ }
+    try { sessionStorage.removeItem(OAUTH_STATE_KEY); } catch { /* blocked */ }
     const sessionRes = await supabase.auth.getSession();
     const jwt = sessionRes?.data?.session?.access_token;
     if (!jwt) return { ok: false, error: 'Sign in again before connecting cTrader.' };
@@ -565,6 +654,7 @@ export async function logout(): Promise<void> {
   try { localStorage.removeItem(SESSION_FLAG_KEY); } catch { /* blocked */ }
   try { localStorage.removeItem(DEV_REFRESH_KEY); } catch { /* blocked */ }
   try { localStorage.removeItem(OAUTH_STATE_KEY); } catch { /* blocked */ }
+  try { sessionStorage.removeItem(OAUTH_STATE_KEY); } catch { /* blocked */ }
   try { localStorage.removeItem('ctrader_just_authorized'); } catch { /* blocked */ }
   try { sessionStorage.removeItem('ctrader_just_authorized'); } catch { /* blocked */ }
   // Clear any cached balance keys so balance doesn't persist after logout
@@ -593,7 +683,7 @@ export async function logout(): Promise<void> {
     if (supabaseJwt) headers['Authorization'] = `Bearer ${supabaseJwt}`;
     await nativeFetch(apiUrl('/api/ctrader/trade?action=logout'), { method: 'POST', headers });
   } catch { /* ignore */ }
-  for (const stream of spotStreams.values()) stream.controller.abort();
+  for (const stream of spotStreams.values()) stopSpotStream(stream);
   spotStreams.clear();
 }
 
@@ -710,6 +800,7 @@ export interface CtraderPositionUnrealizedPnL {
   positionId: number;
   grossUnrealizedPnL: number;
   netUnrealizedPnL: number;
+  moneyDigits?: number;
 }
 
 export async function getPositionUnrealizedPnL(
@@ -725,10 +816,16 @@ export async function getPositionUnrealizedPnL(
       { allowEnvironmentFallback: false }
     );
     const list = data?.positionUnrealizedPnL || [];
+    const topMoneyDigits = data?.moneyDigits !== undefined && Number.isFinite(Number(data.moneyDigits))
+      ? Number(data.moneyDigits)
+      : undefined;
     return list.map((item: any) => ({
       positionId: Number(item.positionId),
       grossUnrealizedPnL: Number(item.grossUnrealizedPnL ?? 0),
       netUnrealizedPnL: Number(item.netUnrealizedPnL ?? 0),
+      moneyDigits: item.moneyDigits !== undefined && Number.isFinite(Number(item.moneyDigits))
+        ? Number(item.moneyDigits)
+        : topMoneyDigits,
     }));
   } catch {
     return [];
@@ -796,9 +893,13 @@ async function getReconcileData(ctidTraderAccountId: number, isDemo: boolean): P
 }
 
 function mapReconcilePositions(data: any, pnlList: CtraderPositionUnrealizedPnL[]): CtraderPosition[] {
-  const pnlMap = new Map<number, { gross: number; net: number }>();
+  const pnlMap = new Map<number, { gross: number; net: number; moneyDigits?: number }>();
   for (const item of pnlList) {
-    pnlMap.set(item.positionId, { gross: item.grossUnrealizedPnL, net: item.netUnrealizedPnL });
+    pnlMap.set(item.positionId, {
+      gross: item.grossUnrealizedPnL,
+      net: item.netUnrealizedPnL,
+      moneyDigits: item.moneyDigits,
+    });
   }
 
   return (data?.position || []).map((pos: any) => {
@@ -806,9 +907,9 @@ function mapReconcilePositions(data: any, pnlList: CtraderPositionUnrealizedPnL[
     const tradeData = pos.tradeData || pos;
     const posId = Number(pos.positionId);
     const pnl = pnlMap.get(posId);
-    const moneyDigits = pos.moneyDigits !== undefined && Number.isFinite(Number(pos.moneyDigits)) ? Number(pos.moneyDigits) : 2;
-    const moneyDivisor = Math.pow(10, moneyDigits);
-    const serverProfit = pnl ? pnl.gross / moneyDivisor : Number(pos.profit ?? 0) / moneyDivisor;
+    const moneyDivisor = moneyDivisorFor(pos.moneyDigits);
+    const pnlDivisor = pnl ? moneyDivisorFor(pnl.moneyDigits ?? pos.moneyDigits) : moneyDivisor;
+    const serverProfit = pnl ? pnl.gross / pnlDivisor : Number(pos.profit ?? 0) / moneyDivisor;
     const openPrice = Number(pos.price ?? tradeData.openPrice ?? 0);
     const currentPrice = Number(pos.currentPrice ?? pos.price ?? tradeData.openPrice ?? 0);
 
@@ -954,6 +1055,12 @@ const mapRawDealRows = (rawDeals: any[], digitsById?: SymbolDigitsMap): CtraderD
       deal.openTimestamp
     ) ?? positionOpenTime ?? parseMapTimestamp(deal.createTimestamp);
     const closeTime = parseMapTimestamp(deal.executionTimestamp) ?? parseMapTimestamp(deal.createTimestamp);
+    const moneyDivisor = moneyDivisorFor(deal.moneyDigits ?? closePositionDetail.moneyDigits);
+    const humanPrice = (v: unknown): number | undefined => {
+      if (v === undefined || v === null || v === '') return undefined;
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : undefined;
+    };
 
     return {
       dealId: Number(deal.dealId),
@@ -966,21 +1073,16 @@ const mapRawDealRows = (rawDeals: any[], digitsById?: SymbolDigitsMap): CtraderD
       // tradeSide=2 (sell-to-close) → position was 'buy' (long).
       tradeSide: deal.tradeSide === 1 ? 'sell' : 'buy',
       volume: Number(deal.filledVolume ?? deal.volume ?? 0) / 10000000,
-      price: scalePrice(deal.executionPrice ?? deal.price ?? 0, symbolId, digitsById, deal.symbolName || tradeData.symbolName),
-      profit: Number(deal.closePositionDetail?.grossProfit ?? deal.profit ?? 0) / 100,
-      swap: Number(deal.closePositionDetail?.swap ?? deal.swap ?? 0) / 100,
-      commission: Number(deal.commission ?? 0) / 100,
+      // ProtoOA executionPrice/entryPrice/stopLoss/takeProfit are already decimal doubles.
+      price: humanPrice(deal.executionPrice ?? deal.price) ?? 0,
+      profit: Number(closePositionDetail.grossProfit ?? deal.profit ?? 0) / moneyDivisor,
+      swap: Number(closePositionDetail.swap ?? deal.swap ?? 0) / moneyDivisor,
+      commission: Number(deal.commission ?? 0) / moneyDivisor,
       openTimestamp: openTime ? new Date(openTime).toISOString() : '',
       closeTimestamp: closeTime ? new Date(closeTime).toISOString() : '',
-      stopLoss: deal.closePositionDetail?.stopLoss
-        ? scalePrice(deal.closePositionDetail.stopLoss, symbolId, digitsById, deal.symbolName || tradeData.symbolName)
-        : undefined,
-      takeProfit: deal.closePositionDetail?.takeProfit
-        ? scalePrice(deal.closePositionDetail.takeProfit, symbolId, digitsById, deal.symbolName || tradeData.symbolName)
-        : undefined,
-      entryPrice: deal.closePositionDetail?.entryPrice
-        ? scalePrice(deal.closePositionDetail.entryPrice, symbolId, digitsById, deal.symbolName || tradeData.symbolName)
-        : undefined,
+      stopLoss: humanPrice(closePositionDetail.stopLoss),
+      takeProfit: humanPrice(closePositionDetail.takeProfit),
+      entryPrice: humanPrice(closePositionDetail.entryPrice),
     };
   });
 };
@@ -1053,9 +1155,12 @@ export async function getClosedDealHistory(
   const seen = new Set<number>();
   const collected: CtraderDeal[] = [];
 
-  // fromTimestamp=1ms sidesteps the falsy-check that would drop 0.
+  const endMs = Math.min(Date.now(), DEAL_HISTORY_TS_CEILING);
+
+  // Fast path: single full-range DEAL_LIST_REQ with explicit toTimestamp
+  // (some brokers reject missing toTimestamp while accepting a full span).
   try {
-    const range = await getClosedDeals(ctidTraderAccountId, 1, undefined, isDemo, digitsById);
+    const range = await getClosedDeals(ctidTraderAccountId, 1, endMs, isDemo, digitsById);
     takeNewDeals(seen, collected, range);
     onProgress?.(1);
     return { deals: sortDealsByClose(collected), complete: true, failedWindows: 0 };
@@ -1063,14 +1168,22 @@ export async function getClosedDealHistory(
     console.warn('[cTrader] full-range deal list rejected, walking windows instead:', (error as any)?.message || error);
   }
 
-  const windows = buildDealHistoryWindows(0, Math.min(Date.now(), DEAL_HISTORY_TS_CEILING));
-  const BATCH_SIZE = 4;
+  // Fallback: walk 30-day windows newest-first in parallel batches of 12
+  // (instead of 16 slow sequential batches of 4 from oldest-first).
+  // If 2 full consecutive 12-month waves return zero deals and zero errors,
+  // stop early instead of hammering 3+ empty years on new accounts.
+  const startMs = Math.max(0, endMs - 5 * 365 * 24 * 60 * 60 * 1000);
+  const windows = buildDealHistoryWindows(startMs, endMs).reverse();
+  const BATCH_SIZE = 12;
   let failed: Array<{ s: number; e: number }> = [];
+  let consecutiveEmptyWaves = 0;
   const walkWindow = (w: { s: number; e: number }): Promise<CtraderDeal[]> =>
     getClosedDeals(ctidTraderAccountId, w.s, w.e, isDemo, digitsById);
 
   for (let i = 0; i < windows.length; i += BATCH_SIZE) {
     const batch = windows.slice(i, i + BATCH_SIZE);
+    const beforeCount = collected.length;
+    const beforeFailed = failed.length;
     const results = await Promise.allSettled(batch.map(walkWindow));
     for (let j = 0; j < batch.length; j++) {
       const res = results[j];
@@ -1078,18 +1191,28 @@ export async function getClosedDealHistory(
       else failed.push(batch[j]);
     }
     onProgress?.(Math.min(1, (i + BATCH_SIZE) / Math.max(1, windows.length)));
-  }
 
-  // One gentle retry pass (sequential) for windows that failed in the batch.
-  const retried: Array<{ s: number; e: number }> = [];
-  for (const w of failed) {
-    try {
-      takeNewDeals(seen, collected, await walkWindow(w));
-    } catch {
-      retried.push(w);
+    const foundNewDeals = collected.length > beforeCount;
+    const hadFailure = failed.length > beforeFailed;
+    if (!foundNewDeals && !hadFailure) {
+      consecutiveEmptyWaves += 1;
+      if (consecutiveEmptyWaves >= 2) break;
+    } else {
+      consecutiveEmptyWaves = 0;
     }
   }
-  failed = retried;
+
+  // Retry any failed windows in parallel instead of sequentially.
+  if (failed.length > 0) {
+    const retryResults = await Promise.allSettled(failed.map(walkWindow));
+    const retried: Array<{ s: number; e: number }> = [];
+    for (let j = 0; j < failed.length; j++) {
+      const res = retryResults[j];
+      if (res.status === 'fulfilled') takeNewDeals(seen, collected, res.value);
+      else retried.push(failed[j]);
+    }
+    failed = retried;
+  }
 
   return { deals: sortDealsByClose(collected), complete: failed.length === 0, failedWindows: failed.length };
 }
@@ -1133,22 +1256,28 @@ export async function getCashFlowHistory(
   const merged = new Map<number, CtraderCashFlow>();
 
   const collectEntries = (data: any) => {
+    const topMoneyDigits = data?.moneyDigits;
     ((data?.depositWithdraw || data?.depositWithdrawal || data?.depositWithdrawals) || []).forEach((entry: any) => {
-      const depositId = Number(entry.depositId);
+      const rawId = entry.balanceHistoryId ?? entry.depositId;
+      const depositId = Number(rawId);
       if (!Number.isFinite(depositId)) return;
       if (merged.has(depositId)) return;
 
-      // Amount arrives in cents — convert to major units and sign by type
-      // (deposits positive, withdrawals negative) to match CashTransaction norms.
-      const rawAmount = Number(entry.amount ?? 0) / 100;
-      const isWithdrawal = Number(entry.operationType) === 1;
-      const ts = Number(entry.timestamp ?? entry.createTimestamp ?? 0);
+      const moneyDivisor = moneyDivisorFor(entry.moneyDigits ?? topMoneyDigits);
+      const rawVal = entry.delta !== undefined && entry.delta !== null
+        ? Number(entry.delta)
+        : Number(entry.amount ?? 0);
+      const scaled = Number.isFinite(rawVal) ? rawVal / moneyDivisor : 0;
+      const opType = Number(entry.operationType);
+      // ProtoOAChangeBalanceType: BALANCE_DEPOSIT=0, BALANCE_WITHDRAW=1; also treat negative delta as withdrawal.
+      const isWithdrawal = opType === 1 || scaled < 0;
+      const ts = Number(entry.changeBalanceTimestamp ?? entry.timestamp ?? entry.createTimestamp ?? 0);
 
       merged.set(depositId, {
         depositId,
         transactionId: String(entry.transactionId || ''),
         operationType: isWithdrawal ? 'withdrawal' : 'deposit',
-        amount: isWithdrawal ? -Math.abs(rawAmount) : Math.abs(rawAmount),
+        amount: isWithdrawal ? -Math.abs(scaled) : Math.abs(scaled),
         timestamp: ts > 0 ? new Date(ts).toISOString() : new Date(end).toISOString(),
         creditFacility: Boolean(entry.creditFacility),
       });
@@ -1236,7 +1365,7 @@ export async function getCashFlowHistory(
 }
 
 export function disconnect() {
-  for (const stream of spotStreams.values()) stream.controller.abort();
+  for (const stream of spotStreams.values()) stopSpotStream(stream);
   spotStreams.clear();
 }
 
@@ -1312,14 +1441,15 @@ export async function getTrader(ctidTraderAccountId: number, isDemo: boolean = t
   const data = await authenticatedRequest(ctidTraderAccountId, PT.TRADER_REQ, {
     ctidTraderAccountId,
   }, isDemo, { allowEnvironmentFallback: true });
-  // ProtoOA monetary fields arrive in cents — normalize once at the boundary
-  // so every consumer (UI display, balance resolution) sees account currency.
+  // ProtoOA monetary fields scale by moneyDigits (default 2) — normalize once
+  // at the boundary so every consumer sees account-currency units.
   const trader = data.trader || {};
+  const moneyDivisor = moneyDivisorFor(trader.moneyDigits);
   return {
     ...trader,
-    balance: trader.balance !== undefined ? Number(trader.balance) / 100 : undefined,
-    equity: trader.equity !== undefined ? Number(trader.equity) / 100 : undefined,
-    margin: trader.margin !== undefined ? Number(trader.margin) / 100 : undefined,
+    balance: trader.balance !== undefined ? Number(trader.balance) / moneyDivisor : undefined,
+    equity: trader.equity !== undefined ? Number(trader.equity) / moneyDivisor : undefined,
+    margin: trader.margin !== undefined ? Number(trader.margin) / moneyDivisor : undefined,
   };
 }
 
@@ -1361,37 +1491,41 @@ export async function createNewOrder(
   const isDemo = isOptionsObj ? (optionsOrLimitPrice.isDemo ?? true) : (legacyIsDemo ?? true);
   const comment = isOptionsObj ? optionsOrLimitPrice.comment : undefined;
 
-  let orderType = 1; // 1=MARKET, 2=LIMIT, 3=STOP, 4=STOP_LIMIT
-  if (limitPrice && stopPrice) orderType = 4;
-  else if (limitPrice) orderType = 2;
-  else if (stopPrice) orderType = 3;
+  let orderType = 'market';
+  if (limitPrice && stopPrice) orderType = 'stop_limit';
+  else if (limitPrice) orderType = 'limit';
+  else if (stopPrice) orderType = 'stop';
 
-  // Auto-detect lots vs units: volumes >= 500 are units; < 500 are lots.
-  const volumeCents = volume >= 500 ? unitsToCtraderVolume(volume) : lotsToCtraderVolume(volume);
+  if (!Number.isFinite(volume) || volume <= 0) {
+    throw new Error('Volume must be a positive number of lots.');
+  }
 
-  const payload: Record<string, any> = {
+  const body: Record<string, any> = {
+    action: 'open',
     ctidTraderAccountId,
+    isDemo,
     symbolId,
     orderType,
-    tradeSide: tradeSide === 'buy' ? 1 : 2,
-    volume: volumeCents,
+    side: tradeSide,
+    volume,
+    volumeUnit: 'lots',
   };
 
-  if (limitPrice) payload.limitPrice = limitPrice;
-  if (stopPrice) payload.stopPrice = stopPrice;
-  if (stopLoss) payload.stopLoss = stopLoss;
-  if (takeProfit) payload.takeProfit = takeProfit;
-  if (comment) payload.comment = comment;
+  if (limitPrice !== undefined) body.limitPrice = limitPrice;
+  if (stopPrice !== undefined) body.stopPrice = stopPrice;
+  if (stopLoss !== undefined) body.stopLoss = stopLoss;
+  if (takeProfit !== undefined) body.takeProfit = takeProfit;
+  if (comment) body.comment = comment;
 
-  const result = await authenticatedRequest(ctidTraderAccountId, PT.NEW_ORDER_REQ, payload, isDemo);
+  const data = await ctraderApiRequest(body);
   invalidateReconcileCache(ctidTraderAccountId);
-  return result;
+  return data?.result ?? data;
 }
 
 /**
  * Closes an open position, fully or partially.
  *
- * volume: how many lots (e.g. 0.01) or units (e.g. 1000) to close.
+ * volume: how many lots (e.g. 0.01) to close.
  *
  * ProtoOA: ProtoOAClosePositionReq (payloadType 2111)
  */
@@ -1401,14 +1535,19 @@ export async function closePosition(
   volume: number,
   isDemo: boolean = true
 ): Promise<any> {
-  const volumeCents = volume >= 500 ? unitsToCtraderVolume(volume) : lotsToCtraderVolume(volume);
-  const result = await authenticatedRequest(ctidTraderAccountId, PT.CLOSE_POSITION_REQ, {
+  if (!Number.isFinite(volume) || volume <= 0) {
+    throw new Error('Close volume must be a positive number of lots.');
+  }
+  const data = await ctraderApiRequest({
+    action: 'close',
     ctidTraderAccountId,
+    isDemo,
     positionId,
-    volume: volumeCents,
-  }, isDemo);
+    volume,
+    volumeUnit: 'lots',
+  });
   invalidateReconcileCache(ctidTraderAccountId);
-  return result;
+  return data?.result ?? data;
 }
 
 /**
@@ -1421,12 +1560,14 @@ export async function cancelOrder(
   orderId: number,
   isDemo: boolean = true
 ): Promise<any> {
-  const result = await authenticatedRequest(ctidTraderAccountId, PT.CANCEL_ORDER_REQ, {
+  const data = await ctraderApiRequest({
+    action: 'cancel_order',
     ctidTraderAccountId,
+    isDemo,
     orderId,
-  }, isDemo);
+  });
   invalidateReconcileCache(ctidTraderAccountId);
-  return result;
+  return data?.result ?? data;
 }
 
 /**
@@ -1449,20 +1590,22 @@ export async function amendPositionSltp(
 ): Promise<any> {
   const { stopLoss, takeProfit, guaranteedStopLoss = false, isDemo = true } = options;
 
-  const payload: Record<string, any> = {
+  const body: Record<string, any> = {
+    action: 'modify_position',
     ctidTraderAccountId,
+    isDemo,
     positionId,
     guaranteedStopLoss,
   };
 
   // Only include SL/TP when explicitly provided.
   // Passing 0 removes the level; omitting the field leaves it unchanged.
-  if (stopLoss !== undefined) payload.stopLoss = stopLoss;
-  if (takeProfit !== undefined) payload.takeProfit = takeProfit;
+  if (stopLoss !== undefined) body.stopLoss = stopLoss;
+  if (takeProfit !== undefined) body.takeProfit = takeProfit;
 
-  const result = await authenticatedRequest(ctidTraderAccountId, PT.AMEND_POSITION_SLTP_REQ, payload, isDemo);
+  const data = await ctraderApiRequest(body);
   invalidateReconcileCache(ctidTraderAccountId);
-  return result;
+  return data?.result ?? data;
 }
 
 /**
@@ -1488,21 +1631,29 @@ export async function amendOrder(
 ): Promise<any> {
   const { volumeLots, limitPrice, stopPrice, stopLoss, takeProfit, expirationTimestamp, isDemo = true } = options;
 
-  const payload: Record<string, any> = {
+  const body: Record<string, any> = {
+    action: 'modify_order',
     ctidTraderAccountId,
+    isDemo,
     orderId,
   };
 
-  if (volumeLots !== undefined) payload.volume = lotsToCtraderVolume(volumeLots);
-  if (limitPrice !== undefined) payload.limitPrice = limitPrice;
-  if (stopPrice !== undefined) payload.stopPrice = stopPrice;
-  if (stopLoss !== undefined) payload.stopLoss = stopLoss;
-  if (takeProfit !== undefined) payload.takeProfit = takeProfit;
-  if (expirationTimestamp !== undefined) payload.expirationTimestamp = expirationTimestamp;
+  if (volumeLots !== undefined) {
+    if (!Number.isFinite(volumeLots) || volumeLots <= 0) {
+      throw new Error('Volume must be a positive number of lots.');
+    }
+    body.volume = volumeLots;
+    body.volumeUnit = 'lots';
+  }
+  if (limitPrice !== undefined) body.limitPrice = limitPrice;
+  if (stopPrice !== undefined) body.stopPrice = stopPrice;
+  if (stopLoss !== undefined) body.stopLoss = stopLoss;
+  if (takeProfit !== undefined) body.takeProfit = takeProfit;
+  if (expirationTimestamp !== undefined) body.expirationTimestamp = expirationTimestamp;
 
-  const result = await authenticatedRequest(ctidTraderAccountId, PT.AMEND_ORDER_REQ, payload, isDemo);
+  const data = await ctraderApiRequest(body);
   invalidateReconcileCache(ctidTraderAccountId);
-  return result;
+  return data?.result ?? data;
 }
 
 export async function getSymbolsList(ctidTraderAccountId: number, isDemo: boolean = true): Promise<any[]> {
@@ -1516,13 +1667,14 @@ export async function subscribeToSpots(ctidTraderAccountId: number, symbolId: nu
   const key = spotStreamKey(ctidTraderAccountId, isDemo);
   let stream = spotStreams.get(key);
   if (!stream) {
-    stream = { controller: new AbortController(), symbols: new Set(), version: 0 };
+    stream = { controller: new AbortController(), symbols: new Set(), version: 0, reconnectTimer: null, reconnectAttempt: 0 };
     spotStreams.set(key, stream);
   }
   const previous = new Set(stream.symbols);
   const symbolIds = Array.isArray(symbolId) ? symbolId : [symbolId];
   symbolIds.forEach(id => stream!.symbols.add(id));
   stream.version += 1;
+  stream.reconnectAttempt = 0;
   try {
     await startSpotStream(ctidTraderAccountId, isDemo);
     return {};
@@ -1532,7 +1684,7 @@ export async function subscribeToSpots(ctidTraderAccountId: number, symbolId: nu
       current.symbols = previous;
       current.version += 1;
       if (current.symbols.size === 0) {
-        current.controller.abort();
+        stopSpotStream(current);
         spotStreams.delete(key);
       } else {
         await startSpotStream(ctidTraderAccountId, isDemo).catch(() => {});
@@ -1549,8 +1701,9 @@ export async function unsubscribeFromSpots(ctidTraderAccountId: number, symbolId
   const symbolIds = Array.isArray(symbolId) ? symbolId : [symbolId];
   symbolIds.forEach(id => stream.symbols.delete(id));
   stream.version += 1;
+  stream.reconnectAttempt = 0;
   if (stream.symbols.size === 0) {
-    stream.controller.abort();
+    stopSpotStream(stream);
     spotStreams.delete(key);
     return {};
   }
@@ -1564,29 +1717,35 @@ export async function getExpectedMargin(
   volume: number,
   isDemo: boolean = true
 ): Promise<any> {
+  // ProtoOAExpectedMarginReq expects `volume` as repeated int64 in volume cents.
+  const volumeCents = Math.round(Number(volume) * CTRADER_VOLUME_CENTS_PER_UNIT);
+  if (!Number.isFinite(volumeCents) || volumeCents <= 0) {
+    throw new Error('Volume must be positive to calculate expected margin.');
+  }
   return authenticatedRequest(ctidTraderAccountId, PT.EXPECTED_MARGIN_REQ, {
     ctidTraderAccountId,
     symbolId,
-    volume: volume * 100,
+    volume: [volumeCents],
   }, isDemo, { allowEnvironmentFallback: true });
 }
 
 export function mapTimeframeToCtraderPeriod(tf: string): number {
   const norm = tf.toUpperCase().trim();
   switch (norm) {
-    case 'M1': case '1M': case '1m': case 'm1': return 1;
+    case 'M1': case '1M': return 1;
     case 'M2': case '2M': return 2;
     case 'M3': case '3M': return 3;
     case 'M4': case '4M': return 4;
-    case 'M5': case '5M': case '5m': case 'm5': return 5;
+    case 'M5': case '5M': return 5;
     case 'M10': case '10M': return 6;
-    case 'M15': case '15M': case '15m': case 'm15': return 7;
-    case 'M30': case '30M': case '30m': case 'm30': return 8;
-    case 'H1': case '1H': case '1h': case 'h1': return 9;
-    case 'H4': case '4H': case '4h': case 'h4': return 10;
-    case 'D1': case '1D': case '1d': case 'd1': return 11;
-    case 'W1': case '1W': case '1w': case 'w1': return 12;
-    case 'MN1': case '1MN': case 'MN': return 13;
+    case 'M15': case '15M': return 7;
+    case 'M30': case '30M': return 8;
+    case 'H1': case '1H': return 9;
+    case 'H4': case '4H': return 10;
+    case 'H12': case '12H': return 11;
+    case 'D1': case '1D': return 12;
+    case 'W1': case '1W': return 13;
+    case 'MN1': case '1MN': case 'MN': return 14;
     default: return 9;
   }
 }
@@ -1612,17 +1771,15 @@ export async function getTrendbars(
 
   const res = await authenticatedRequest(ctidTraderAccountId, PT.GET_TRENDBARS_REQ, payload, isDemo, { allowEnvironmentFallback: true });
 
-  // cTrader trendbar prices are integers scaled by the symbol's digits
-  // (same as deal prices). Use 10^digits — NOT a hardcoded 100000 — so
-  // synthetic indices (digits=2) and JPY pairs (digits=3) convert correctly.
-  const divisor = Math.pow(10, digits);
+  // ProtoOATrendbar prices (`low`, `deltaOpen`, `deltaHigh`, `deltaClose`) are
+  // always scaled by 100000 (10^5), regardless of the symbol's display digits.
   const trendbars = res.trendbar || [];
 
   const candles: Candle[] = trendbars.map((bar: any) => {
-    const lowPrice = Number(bar.low || 0) / divisor;
-    const deltaOpen = Number(bar.deltaOpen || 0) / divisor;
-    const deltaHigh = Number(bar.deltaHigh || 0) / divisor;
-    const deltaClose = Number(bar.deltaClose || 0) / divisor;
+    const lowPrice = Number(bar.low || 0) / CTRADER_PRICE_SCALE;
+    const deltaOpen = Number(bar.deltaOpen || 0) / CTRADER_PRICE_SCALE;
+    const deltaHigh = Number(bar.deltaHigh || 0) / CTRADER_PRICE_SCALE;
+    const deltaClose = Number(bar.deltaClose || 0) / CTRADER_PRICE_SCALE;
 
     let timeInSeconds = 0;
     if (bar.utcTimestampInMinutes) {
@@ -1649,22 +1806,39 @@ export async function getTrendbars(
 
 // Resolving a symbol costs a full GET_SYMBOLS round-trip on every candle
 // fetch, which made timeframe switches feel sluggish. Cache the list per
-// account in memory for 10 minutes (symbol definitions rarely change).
-const symbolsListCache = new Map<number, { at: number; symbols: any[] }>();
+// environment + account in memory for 10 minutes and dedupe concurrent loads.
+const symbolsListCache = new Map<string, { at: number; symbols: any[] }>();
+const symbolsListInflight = new Map<string, Promise<any[]>>();
 const SYMBOLS_LIST_TTL_MS = 10 * 60 * 1000;
+const symbolsListKey = (ctidTraderAccountId: number, isDemo: boolean) =>
+  `${isDemo ? 'demo' : 'live'}:${ctidTraderAccountId}`;
 
 export function clearCtraderCaches(): void {
   accountsCache = null;
   reconcileCache.clear();
+  reconcileInflight.clear();
   symbolsListCache.clear();
+  symbolsListInflight.clear();
+  void import('../hooks/useCtraderSymbols').then((m) => m.clearSymbolsCache?.()).catch(() => {});
+  void import('../hooks/useCtraderSpots').then((m) => m.clearSpotsCache?.()).catch(() => {});
 }
 
 export async function getCachedSymbolsList(ctidTraderAccountId: number, isDemo: boolean = true): Promise<any[]> {
-  const hit = symbolsListCache.get(ctidTraderAccountId);
+  const key = symbolsListKey(ctidTraderAccountId, isDemo);
+  const hit = symbolsListCache.get(key);
   if (hit && Date.now() - hit.at < SYMBOLS_LIST_TTL_MS) return hit.symbols;
-  const symbols = await getSymbolsList(ctidTraderAccountId, isDemo);
-  symbolsListCache.set(ctidTraderAccountId, { at: Date.now(), symbols });
-  return symbols;
+  const pending = symbolsListInflight.get(key);
+  if (pending) return pending;
+  const promise = getSymbolsList(ctidTraderAccountId, isDemo)
+    .then((symbols) => {
+      symbolsListCache.set(key, { at: Date.now(), symbols });
+      return symbols;
+    })
+    .finally(() => {
+      if (symbolsListInflight.get(key) === promise) symbolsListInflight.delete(key);
+    });
+  symbolsListInflight.set(key, promise);
+  return promise;
 }
 
 export async function fetchCtraderCandles(
@@ -1675,20 +1849,41 @@ export async function fetchCtraderCandles(
   isDemo: boolean = true,
   maxRetries: number = 3,
   fromTimestamp?: number,
-  toTimestamp?: number
+  toTimestamp?: number,
+  symbolIdHint?: number
 ): Promise<Candle[]> {
   let lastError: any;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
       const symbols = await getCachedSymbolsList(ctidTraderAccountId, isDemo);
       const cleanSym = symbolName.toUpperCase().replace('/', '').replace('_', '');
-      const match = symbols.find((s: any) => {
-        const sName = (s.symbolName || s.name || '').toUpperCase().replace('/', '').replace('_', '');
-        return sName === cleanSym || sName.includes(cleanSym);
-      });
 
-      const symbolId = match?.symbolId ? Number(match.symbolId) : 1;
-      const digits = match?.digits ? Number(match.digits) : (cleanSym.includes('JPY') ? 3 : 5);
+      // A caller that already resolved the symbol id (live chart) passes it
+      // as a hint: history must use the SAME id the spot tail subscribes to,
+      // not a second name-based resolution that can pick a different symbol.
+      const hintedId = symbolIdHint !== undefined && Number.isFinite(Number(symbolIdHint)) && Number(symbolIdHint) > 0
+        ? Number(symbolIdHint)
+        : null;
+      let symbolId: number;
+      let digits: number;
+      if (hintedId !== null) {
+        symbolId = hintedId;
+        const byId = symbols.find((s: any) => Number(s.symbolId) === hintedId);
+        digits = parseDigits(byId?.digits) ?? (cleanSym.includes('JPY') ? 3 : 5);
+      } else {
+        // Exact match first (an includes() hit can pick e.g. "EURUSDm"
+        // listed before "EURUSD"), then the loose broker-suffix fallback.
+        // No match at all must fail loudly: the old `|| 1` fallback silently
+        // returned EURUSD candles for any unknown symbol.
+        const cleanName = (s: any) => (s.symbolName || s.name || '').toUpperCase().replace('/', '').replace('_', '');
+        const match = symbols.find((s: any) => cleanName(s) === cleanSym)
+          || symbols.find((s: any) => cleanSym !== '' && cleanName(s).includes(cleanSym));
+        if (!match?.symbolId) {
+          throw new Error(`Symbol '${symbolName}' not found on account ${ctidTraderAccountId}.`);
+        }
+        symbolId = Number(match.symbolId);
+        digits = parseDigits(match.digits) ?? (cleanSym.includes('JPY') ? 3 : 5);
+      }
       const period = mapTimeframeToCtraderPeriod(timeframe);
 
       return await getTrendbars(ctidTraderAccountId, symbolId, period, fromTimestamp, toTimestamp, count, digits, isDemo);

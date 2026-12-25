@@ -104,9 +104,13 @@ export const initCapacitor = async () => {
     console.warn('LocalNotifications channel setup skipped', e);
   }
 
-  // Handle Android back button: close modals/drawers first, then back, then minimize
+  // Handle Android back button: let React SPA close modals/drawers or navigate
+  // back first; only fall back to History API / minimize when unhandled.
   CapApp.addListener('backButton', ({ canGoBack }) => {
-    if (canGoBack) {
+    const evt = new CustomEvent('jfx:back-button', { cancelable: true });
+    const notHandled = window.dispatchEvent(evt);
+    if (!notHandled) return;
+    if (canGoBack && window.history.length > 1) {
       window.history.back();
     } else {
       CapApp.minimizeApp();

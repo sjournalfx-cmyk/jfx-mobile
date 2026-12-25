@@ -29,9 +29,10 @@ export function mapTimeframeToCtraderPeriod(tf) {
     case 'M30': case '30M': return 8;
     case 'H1': case '1H': return 9;
     case 'H4': case '4H': return 10;
-    case 'D1': case '1D': return 11;
-    case 'W1': case '1W': return 12;
-    case 'MN1': case 'MN': return 13;
+    case 'H12': case '12H': return 11;
+    case 'D1': case '1D': return 12;
+    case 'W1': case '1W': return 13;
+    case 'MN1': case '1MN': case 'MN': return 14;
     default: return 9;
   }
 }

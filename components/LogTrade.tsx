@@ -3,7 +3,6 @@ import { Calendar, Clock, Target, Hash, Image as ImageIcon, Save, ChevronRight, 
 import { Trade, AssetType, UserProfile, Portfolio } from '../types';
 import { useLocalStorage } from '../hooks/useLocalStorage';
 import { getSASTDateTime } from '../lib/timeUtils';
-import RichTextEditor from './RichTextEditor';
 import { Select } from './Select';
 import ConfirmationModal from './ConfirmationModal';
 import { APP_CONSTANTS, PLAN_FEATURES, normalizePlan } from '../lib/constants';
@@ -242,7 +241,10 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
         }
     }, [formData.entryPrice, formData.stopLoss, formData.takeProfit, formData.exitPrice, formData.lots, formData.assetType, formData.direction]);
 
+    const prevTimeRef = useRef(formData.time);
     useEffect(() => {
+        if (prevTimeRef.current === formData.time) return;
+        prevTimeRef.current = formData.time;
         handleInputChange('session', getSessionFromTime(formData.time));
     }, [formData.time]);
 
@@ -256,11 +258,12 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
 
     const handleImportMT4MT5 = async (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
+        // Reset input value so re-selecting the same CSV file still fires onChange.
+        e.target.value = '';
         if (!file || !onBatchSave) return;
         const maxImportBytes = 5 * 1024 * 1024;
         if (file.size > maxImportBytes) {
             addToast({ type: 'error', title: 'Import too large', message: 'Choose a CSV smaller than 5 MB.', duration: 5000 });
-            e.target.value = '';
             return;
         }
         const reader = new FileReader();
@@ -281,6 +284,8 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
                         showCancel: true,
                         onConfirm: async () => { await onBatchSave(importedTrades); setConfirmModal(p => ({ ...p, isOpen: false })); }
                     });
+                } else {
+                    addToast({ type: 'warning', title: 'No trades found', message: 'Make sure the file is a valid MT4/MT5 CSV export.', duration: 5000 });
                 }
             } catch (err) { console.error(err); }
         };
@@ -290,7 +295,13 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
     const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>, type: 'before' | 'after') => {
         if (isFreeTier) return;
         const file = e.target.files?.[0];
+        e.target.value = '';
         if (file) {
+            const maxImageBytes = 2 * 1024 * 1024;
+            if (file.size > maxImageBytes) {
+                addToast({ type: 'error', title: 'Image too large', message: 'Choose an image smaller than 2 MB.', duration: 5000 });
+                return;
+            }
             const reader = new FileReader();
             reader.onloadend = () => setScreenshots(p => ({ ...p, [type]: reader.result as string }));
             reader.readAsDataURL(file);
@@ -304,6 +315,13 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
     const isFormDirty = !initialTrade?.id && (
         (formData.pair || '').trim() !== '' ||
         (formData.entryPrice || '') !== '' ||
+        (formData.exitPrice || '') !== '' ||
+        (formData.notes || '').trim() !== '' ||
+        (formData.exitComment || '').trim() !== '' ||
+        (formData.tags || '').trim() !== '' ||
+        Boolean(formData.voiceNote) ||
+        Object.keys(formData.checklistChecks || {}).length > 0 ||
+        (formData.behaviorTags || []).length > 0 ||
         step > 1 ||
         Boolean(screenshots.before || screenshots.after)
     );
@@ -344,16 +362,16 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
         return `trade-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     };
 
-    const finalizeSave = async () => {
+    const finalizeSave = async (skipDisciplineCheck = false) => {
     if (saveInFlightRef.current) {
         addToast({ type: 'info', title: 'Already saving', message: 'Your trade is being saved — please wait a moment.', duration: 3000 });
         return;
     }
     const entry = parseFloat(formData.entryPrice);
-    const stopLoss = parseFloat(formData.stopLoss);
-    const takeProfit = parseFloat(formData.takeProfit);
+    const stopLoss = formData.stopLoss === '' ? 0 : parseFloat(formData.stopLoss);
+    const takeProfit = formData.takeProfit === '' ? 0 : parseFloat(formData.takeProfit);
     const exitPrice = formData.exitPrice === '' ? undefined : parseFloat(formData.exitPrice);
-    const lots = parseFloat(formData.lots);
+    const lots = formData.lots === '' ? 0 : parseFloat(formData.lots);
     const rating = Number(formData.rating) || 0;
     const normalizedPair = formData.pair.trim().toUpperCase();
     const hasInitialTrade = Boolean(initialTrade?.id || initialTrade?.ticketId || initialTrade?.pnl !== undefined);
@@ -372,8 +390,29 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
       formData.result !== initialTrade?.result,
     ].some(Boolean) : false;
 
-    if (!formData.pair || isNaN(entry)) {
-        setConfirmModal({ isOpen: true, title: 'Incomplete', description: 'Fill required fields.', onConfirm: () => setConfirmModal(p => ({ ...p, isOpen: false })) });
+    if (!normalizedPair) {
+        setStep(1);
+        setConfirmModal({ isOpen: true, title: 'Pair Required', description: 'Enter a trading pair or symbol before saving.', onConfirm: () => setConfirmModal(p => ({ ...p, isOpen: false })) });
+        return;
+    }
+    if (!Number.isFinite(entry) || entry <= 0) {
+        setStep(2);
+        setConfirmModal({ isOpen: true, title: 'Invalid Entry Price', description: 'Enter a valid entry price greater than 0.', onConfirm: () => setConfirmModal(p => ({ ...p, isOpen: false })) });
+        return;
+    }
+    if (!Number.isFinite(lots) || lots <= 0) {
+        setStep(2);
+        setConfirmModal({ isOpen: true, title: 'Invalid Lot Size', description: 'Enter a lot size greater than 0.', onConfirm: () => setConfirmModal(p => ({ ...p, isOpen: false })) });
+        return;
+    }
+    if (!Number.isFinite(stopLoss) || stopLoss < 0 || !Number.isFinite(takeProfit) || takeProfit < 0) {
+        setStep(2);
+        setConfirmModal({ isOpen: true, title: 'Invalid Risk Levels', description: 'Stop loss and take profit cannot be negative.', onConfirm: () => setConfirmModal(p => ({ ...p, isOpen: false })) });
+        return;
+    }
+    if (exitPrice !== undefined && (!Number.isFinite(exitPrice) || exitPrice < 0)) {
+        setStep(2);
+        setConfirmModal({ isOpen: true, title: 'Invalid Exit Price', description: 'Exit price must be a valid non-negative number.', onConfirm: () => setConfirmModal(p => ({ ...p, isOpen: false })) });
         return;
     }
 
@@ -382,7 +421,7 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
     const checklistTouched =
         Object.keys(formData.checklistChecks || {}).length > 0 || (formData.behaviorTags || []).length > 0;
     const uncheckedCount = templateItems.filter((i) => !formData.checklistChecks?.[i.id]).length;
-    if (templateItems.length > 0 && uncheckedCount > 0 && !disciplineConfirmed) {
+    if (templateItems.length > 0 && uncheckedCount > 0 && !disciplineConfirmed && !skipDisciplineCheck) {
         const rate = computeAdherence(formData.checklistChecks, templateItems) ?? 0;
         const grade = gradeFor(rate);
         setConfirmModal({
@@ -395,7 +434,7 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
             onConfirm: () => {
                 setConfirmModal(p => ({ ...p, isOpen: false }));
                 setDisciplineConfirmed(true);
-                void finalizeSave();
+                void finalizeSave(true);
             },
         });
         return;
@@ -476,6 +515,13 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
     // Editing an existing trade and read-only demo mode keep the form, so a
     // missing live connection can never trap an edit or blank the demo.
     const [showManualForm, setShowManualForm] = useState(() => Boolean(forceManualForm) || Boolean(trades && trades.length > 0));
+    const entrySuffix = useMemo(() => Date.now().toString().slice(-4), []);
+
+    useEffect(() => {
+        if (forceManualForm || (trades && trades.length > 0)) {
+            setShowManualForm(true);
+        }
+    }, [forceManualForm, trades?.length]);
 
     if (!initialTrade && !isReadOnly && !hasBrokerConnection && !showManualForm) {
         return (
@@ -486,9 +532,10 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
         );
     }
 
-    const isLong = formData.direction === 'Long';
-    const themeColor = isLong ? 'text-teal-500' : 'text-rose-500';
-    const ratingTheme = formData.rating === 5 ? { border: 'border-amber-500', shadow: 'shadow-amber-500/20', glow: 'from-amber-500/20' } : { border: isDarkMode ? 'border-[#27272a]' : 'border-slate-200', shadow: isDarkMode ? 'shadow-black/50' : 'shadow-slate-200', glow: 'from-transparent' };
+    const showMonthlyQuota =
+        tradesUsedThisMonth !== undefined &&
+        maxTradesThisMonth !== undefined &&
+        Number.isFinite(maxTradesThisMonth);
 
     return (
         <div className={cn("w-full h-full overflow-hidden flex flex-col font-sans", isDarkMode ? 'bg-[#000000] text-zinc-200' : 'bg-[#F8FAFC] text-slate-900')}>
@@ -509,9 +556,17 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
                 </div>
                 <div className="hidden md:block md:w-[220px] shrink-0" aria-hidden />
                 <div className="flex-1 min-w-0 text-center px-2 overflow-visible">
-                    <h1 className="text-[11px] sm:text-[13px] font-bold tracking-tight leading-none text-white">{initialTrade?.id ? 'Edit Trade' : 'Log Trade'}</h1>
-                    <div className="flex items-center justify-center gap-1.5 mt-0.5">
-                        <p className="text-[9px] text-zinc-400 font-medium font-mono leading-none">{initialTrade?.id ? `#${initialTrade.id.slice(0, 6)}` : `Entry #${Date.now().toString().slice(-4)}`}</p>
+                    <h1 className={cn("text-[11px] sm:text-[13px] font-bold tracking-tight leading-none", isDarkMode ? "text-white" : "text-slate-900")}>{initialTrade?.id ? 'Edit Trade' : 'Log Trade'}</h1>
+                    <div className="flex items-center justify-center gap-1.5 mt-0.5 flex-wrap">
+                        <p className="text-[9px] text-zinc-400 font-medium font-mono leading-none">
+                            {initialTrade?.id ? `#${initialTrade.id.slice(0, 6)}` : `Entry #${entrySuffix}`}
+                            {portfolioName ? ` · ${portfolioName}` : ''}
+                        </p>
+                        {showMonthlyQuota && (
+                            <span className="text-[9px] font-mono leading-none text-zinc-500">
+                                ({tradesUsedThisMonth}/{maxTradesThisMonth})
+                            </span>
+                        )}
                         {!hasBrokerConnection && onConnectBroker && (
                             <>
                                 <span className="text-zinc-600 text-[9px] leading-none">·</span>
@@ -531,7 +586,7 @@ const LogTrade: React.FC<LogTradeProps> = ({ isDarkMode, onSave, onBatchSave, in
                     {!initialTrade && onCancel && <Button variant="destructive" size="sm" onClick={requestCancel} leftIcon={<X size={14} />} className="hidden md:inline-flex">Cancel</Button>}
                     <Button variant="secondary" size="sm" disabled={isRestricted || isReadOnly} onClick={() => !isReadOnly && importTradesInputRef.current?.click()} leftIcon={isRestricted || isReadOnly ? <Lock size={14} /> : <Upload size={14} />} className="hidden sm:flex">Import</Button>
                     <input type="file" ref={importTradesInputRef} className="hidden" accept=".csv,.txt" onChange={handleImportMT4MT5} />
-                    <Button variant="primary" size="sm" onClick={finalizeSave} isLoading={isSaving} disabled={isReadOnly} leftIcon={!isSaving && <Save size={14} />} className="!min-h-[34px] sm:!min-h-[40px] !px-2 sm:!px-3 shrink-0 whitespace-nowrap !text-xs">{initialTrade?.id ? 'Update' : 'Save'}</Button>
+                    <Button variant="primary" size="sm" onClick={() => void finalizeSave()} isLoading={isSaving} disabled={isReadOnly} leftIcon={!isSaving && <Save size={14} />} className="!min-h-[34px] sm:!min-h-[40px] !px-2 sm:!px-3 shrink-0 whitespace-nowrap !text-xs">{initialTrade?.id ? 'Update' : 'Save'}</Button>
                 </div>
             </div>
 

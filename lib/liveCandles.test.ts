@@ -17,9 +17,9 @@ describe('midPrice', () => {
     expect(midPrice({}, 5)).toBeNull();
     expect(midPrice({ bid: NaN, ask: undefined }, 5)).toBeNull();
   });
-  it('scales JPY (3) and XAU (2) digits', () => {
-    expect(midPrice({ bid: 157100, ask: 157120 }, 3)).toBe(157.11);
-    expect(midPrice({ bid: 265010, ask: 265030 }, 2)).toBe(2650.2);
+  it('scales JPY (3) and XAU (2) wire ticks by 100000 and rounds to digits', () => {
+    expect(midPrice({ bid: 15710000, ask: 15712000 }, 3)).toBe(157.11);
+    expect(midPrice({ bid: 265010000, ask: 265030000 }, 2)).toBe(2650.2);
   });
 });
 

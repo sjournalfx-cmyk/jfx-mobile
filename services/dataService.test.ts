@@ -1,7 +1,19 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { dataService, extractMissingColumnName } from './dataService';
+import {
+  cashTransactionSignature,
+  dataService,
+  extractMissingColumnName,
+  getTradePortfolioKey,
+  isPortfolioFkViolation,
+  isTradeInPortfolio,
+  readTradePortfolioOverlay,
+  reassignTradePortfolioOverlay,
+  removeTradePortfolioOverlays,
+  writeTradePortfolioOverlay,
+  writeTradePortfolioOverlays,
+} from './dataService';
 import { supabase } from '../lib/supabase';
-import { Trade } from '../types';
+import { Trade, type CashTransaction } from '../types';
 
 // Mock Supabase with improved chaining
 const createMockQueryBuilder = (mockData: any = null, mockError: any = null) => {
@@ -258,5 +270,79 @@ describe('extractMissingColumnName', () => {
     expect(extractMissingColumnName({ code: '42501', message: 'permission denied' })).toBeNull();
     expect(extractMissingColumnName(new Error('DB error'))).toBeNull();
     expect(extractMissingColumnName(null)).toBeNull();
+  });
+});
+
+describe('isPortfolioFkViolation', () => {
+  it('detects 23503 portfolio FK errors', () => {
+    expect(isPortfolioFkViolation({ code: '23503', message: 'insert violates FK on portfolios' })).toBe(true);
+  });
+
+  it('rejects other errors', () => {
+    expect(isPortfolioFkViolation(null)).toBe(false);
+    expect(isPortfolioFkViolation({ code: '23503', message: 'other constraint' })).toBe(false);
+    expect(isPortfolioFkViolation({ code: '42501', message: 'portfolio permission denied' })).toBe(false);
+  });
+});
+
+describe('isTradeInPortfolio', () => {
+  it("'all' matches every trade", () => {
+    expect(isTradeInPortfolio('p1', 'all', 'default')).toBe(true);
+    expect(isTradeInPortfolio(null, 'all', undefined)).toBe(true);
+  });
+
+  it('default portfolio matches empty/default trade assignments only', () => {
+    expect(isTradeInPortfolio(null, 'default', undefined)).toBe(true);
+    expect(isTradeInPortfolio('default', 'default', undefined)).toBe(true);
+    expect(isTradeInPortfolio('p1', 'default', undefined)).toBe(false);
+  });
+
+  it('custom portfolio matches strictly', () => {
+    expect(isTradeInPortfolio('p1', 'p1', 'default')).toBe(true);
+    expect(isTradeInPortfolio('p2', 'p1', 'default')).toBe(false);
+    expect(isTradeInPortfolio(null, 'p1', 'default')).toBe(false);
+  });
+
+  it('uses a UUID default id when provided', () => {
+    expect(isTradeInPortfolio(null, 'uuid-default', 'uuid-default')).toBe(true);
+    expect(isTradeInPortfolio('uuid-default', 'default', 'uuid-default')).toBe(true);
+  });
+});
+
+describe('trade portfolio overlay (localStorage mirror)', () => {
+  // Unique user per test: the persistentStore in-memory mirror is not
+  // cleared by localStorage.removeItem, so shared ids would leak state.
+  let counter = 0;
+  const freshUser = () => `overlay-user-${++counter}`;
+
+  it('round-trips write -> read', () => {
+    const userId = freshUser();
+    writeTradePortfolioOverlay(userId, 't1', 'p1');
+    expect(readTradePortfolioOverlay(userId)).toEqual({ t1: 'p1' });
+    expect(getTradePortfolioKey(userId)).toBe(`jfx_trade_portfolios_${userId}`);
+  });
+
+  it('bulk write + remove', () => {
+    const userId = freshUser();
+    writeTradePortfolioOverlays(userId, { t1: 'p1', t2: 'p2', t3: 'p1' });
+    removeTradePortfolioOverlays(userId, ['t2']);
+    expect(readTradePortfolioOverlay(userId)).toEqual({ t1: 'p1', t3: 'p1' });
+  });
+
+  it('reassign moves only matching entries', () => {
+    const userId = freshUser();
+    writeTradePortfolioOverlays(userId, { t1: 'p1', t2: 'p2' });
+    reassignTradePortfolioOverlay(userId, 'p1', 'p9');
+    expect(readTradePortfolioOverlay(userId)).toEqual({ t1: 'p9', t2: 'p2' });
+  });
+});
+
+describe('cashTransactionSignature', () => {
+  it('is deterministic and field-sensitive', () => {
+    const base: Pick<CashTransaction, 'type' | 'amount' | 'date' | 'description'> =
+      { type: 'Deposit', amount: 100, date: '2026-01-01', description: 'Funding' };
+    expect(cashTransactionSignature(base)).toBe(cashTransactionSignature({ ...base }));
+    expect(cashTransactionSignature(base)).not.toBe(cashTransactionSignature({ ...base, amount: 101 }));
+    expect(cashTransactionSignature(base)).not.toBe(cashTransactionSignature({ ...base, description: 'Other' }));
   });
 });

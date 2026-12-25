@@ -26,10 +26,10 @@ describe('ctraderPnl', () => {
   });
 
   describe('toHumanPrice', () => {
-    it('scales wire integers using symbol digits', () => {
+    it('scales ProtoOA wire integers by 100000 regardless of display digits', () => {
       expect(toHumanPrice(108542, 5)).toBeCloseTo(1.08542, 5);
-      expect(toHumanPrice(152350, 3)).toBeCloseTo(152.35, 3);
-      expect(toHumanPrice(265050, 2)).toBeCloseTo(2650.50, 2);
+      expect(toHumanPrice(15235000, 3)).toBeCloseTo(152.35, 3);
+      expect(toHumanPrice(265050000, 2)).toBeCloseTo(2650.50, 2);
     });
 
     it('handles undefined or null gracefully', () => {
@@ -96,8 +96,8 @@ describe('ctraderPnl', () => {
         volume: 0.05, // 0.05 lots * 100 = 5 oz
         openPrice: 2650.00,
       };
-      // Live bid moves to 2652.50 (+2.50)
-      const res = calculateLivePositionProfit(pos, 265250, 265280, 2);
+      // Live bid moves to 2652.50 (+2.50) in 10^5 wire scale
+      const res = calculateLivePositionProfit(pos, 265250000, 265280000, 2);
       expect(res.currentPrice).toBeCloseTo(2652.50, 2);
       // 2.50 * 5 oz = +12.50 USD
       expect(res.liveProfit).toBeCloseTo(12.50, 2);

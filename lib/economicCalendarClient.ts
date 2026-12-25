@@ -1,4 +1,5 @@
-import { apiUrl } from './capacitor';
+import { apiUrl, isNative } from './capacitor';
+import { CapacitorHttp } from '@capacitor/core';
 
 export type EconomicCalendarItem = {
   date: string;
@@ -50,12 +51,31 @@ const persistCache = (c: MemCache) => {
 const isFresh = (c: MemCache | null) => !!c && Date.now() - c.at < MEM_TTL_MS;
 const isStaleUsable = (c: MemCache | null) => !!c && Date.now() - c.at < STALE_TTL_MS;
 
-const fetchWithTimeout = async (url: string, ms = 12000, init?: RequestInit): Promise<Response> => {
+const fetchJson = async (
+  url: string,
+  ms = 12000,
+  headers?: Record<string, string>
+): Promise<{ ok: boolean; status: number; json: () => Promise<any> }> => {
+  if (isNative) {
+    const res = await CapacitorHttp.request({
+      method: 'GET',
+      url,
+      headers: headers || {},
+      connectTimeout: ms,
+      readTimeout: ms,
+    });
+    const status = res.status;
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => (typeof res.data === 'string' ? JSON.parse(res.data) : res.data),
+    };
+  }
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), ms);
   try {
-    const res = await fetch(url, { ...init, signal: controller.signal });
-    return res;
+    const res = await fetch(url, { headers, signal: controller.signal });
+    return { ok: res.ok, status: res.status, json: () => res.json() };
   } finally {
     window.clearTimeout(timer);
   }
@@ -126,7 +146,7 @@ const filterByRange = (events: EconomicCalendarItem[], from?: string, to?: strin
  * Web: relative `/api/...` works because Vercel serves the function from the
  * same origin.
  * Native (APK): there is no local backend — `https://localhost/api/...` 404s.
- * So we first try the hosted API via `apiUrl()` (https://jfxjournal.site),
+ * So we first try the hosted API via `apiUrl()` (https://jfx8.vercel.app),
  * then fall back to the public ForexFactory CDN directly from the device.
  */
 export const fetchEconomicCalendar = async (
@@ -160,7 +180,7 @@ export const fetchEconomicCalendar = async (
       } catch {
         /* signed out — fall through to unauthenticated request + CDN fallback */
       }
-      const res = await fetchWithTimeout(url, 12000, Object.keys(authHeader).length > 0 ? { headers: authHeader } : undefined);
+      const res = await fetchJson(url, 12000, Object.keys(authHeader).length > 0 ? authHeader : undefined);
       const payload = await res.json().catch(() => ({} as any));
       if (res.ok && !payload?.error) {
         const data = Array.isArray(payload?.data)
@@ -197,8 +217,8 @@ export const fetchEconomicCalendar = async (
     // 2) Direct CDN fallback — throttled + 429-aware
     try {
       lastCdnAt = Date.now();
-      const direct = await fetchWithTimeout(FF_CDN_URL, 15000, {
-        headers: { Accept: 'application/json' },
+      const direct = await fetchJson(FF_CDN_URL, 15000, {
+        Accept: 'application/json',
       });
       if (direct.status === 429) {
         if (isStaleUsable(memCache)) {

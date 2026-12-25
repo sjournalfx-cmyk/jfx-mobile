@@ -33,6 +33,6 @@ This skill outlines the process for building and verifying the JFX Mobile Androi
 
 ## Common Troubleshooting
 
-- **CORS / Preflight errors on mobile**: Check that `apiBaseUrl` uses `https://www.jfxjournal.site` (avoid 307) and that native calls use `CapacitorHttp`.
+- **CORS / Preflight errors on mobile**: Check that `apiBaseUrl` uses `https://jfx8.vercel.app` (avoid 307) and that native calls use `CapacitorHttp`.
 - **Single-use OAuth code failure**: Ensure only `App.tsx` listens to `CapApp.addListener('appUrlOpen')`.
 - **Missing broker logos or icons**: Check that assets are present in `public/` before running `vite build`.

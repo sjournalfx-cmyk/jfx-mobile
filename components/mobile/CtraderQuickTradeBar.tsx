@@ -26,11 +26,17 @@ interface CtraderQuickTradeBarProps {
   symbolId: number;
   symbolName: string;
   digits?: number;
+  /** Raw cTrader volume constraints in volume cents (10^7 = 1.0 lot). */
+  minVolume?: number;
+  maxVolume?: number;
+  stepVolume?: number;
   portfolioId?: string | null;
   timezone?: string;
   lastBar?: Candle | null;
 }
 
+const CTRADER_PRICE_SCALE = 100000;
+const CTRADER_VOLUME_CENTS_PER_LOT = 10_000_000;
 const LOT_STORAGE_KEY = 'jfx_quick_trade_lot_v1';
 const PRESET_LOTS = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0];
 
@@ -41,6 +47,9 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
   symbolId,
   symbolName,
   digits = 5,
+  minVolume,
+  maxVolume,
+  stepVolume,
   portfolioId,
   timezone,
   lastBar,
@@ -52,16 +61,27 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
     return Number.isFinite(n) && n > 0 ? n : null;
   }, [ctidAccountId]);
 
+  const { minLots, maxLots, stepLots, lotDecimals } = useMemo(() => {
+    const rawMin = Number(minVolume);
+    const rawMax = Number(maxVolume);
+    const rawStep = Number(stepVolume);
+    const min = Number.isFinite(rawMin) && rawMin > 0 ? rawMin / CTRADER_VOLUME_CENTS_PER_LOT : 0.01;
+    const max = Number.isFinite(rawMax) && rawMax > 0 ? Math.max(min, rawMax / CTRADER_VOLUME_CENTS_PER_LOT) : 100;
+    const step = Number.isFinite(rawStep) && rawStep > 0 ? rawStep / CTRADER_VOLUME_CENTS_PER_LOT : 0.01;
+    const decimals = Math.max(2, Math.min(4, Math.ceil(-Math.log10(step))));
+    return { minLots: min, maxLots: max, stepLots: step, lotDecimals: Number.isFinite(decimals) ? decimals : 2 };
+  }, [minVolume, maxVolume, stepVolume]);
+
   // Volume / Lot size state
   const [volume, setVolume] = useState<number>(() => {
     try {
       const saved = localStorage.getItem(LOT_STORAGE_KEY);
       const parsed = Number(saved);
-      if (Number.isFinite(parsed) && parsed >= 0.01 && parsed <= 100) {
+      if (Number.isFinite(parsed) && parsed >= minLots && parsed <= maxLots) {
         return parsed;
       }
     } catch {}
-    return 0.01;
+    return minLots;
   });
 
   const [lotModalOpen, setLotModalOpen] = useState(false);
@@ -69,12 +89,19 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
 
   // Save volume preference
   const updateVolume = useCallback((val: number) => {
-    const clamped = Math.max(0.01, Math.min(100, Math.round(val * 100) / 100));
+    const snapped = stepLots > 0 ? Math.round((val - minLots) / stepLots) * stepLots + minLots : val;
+    const clamped = Math.max(minLots, Math.min(maxLots, Number(snapped.toFixed(lotDecimals))));
     setVolume(clamped);
     try {
       localStorage.setItem(LOT_STORAGE_KEY, clamped.toString());
     } catch {}
-  }, []);
+  }, [minLots, maxLots, stepLots, lotDecimals]);
+
+  useEffect(() => {
+    if (volume < minLots || volume > maxLots) {
+      updateVolume(volume);
+    }
+  }, [minLots, maxLots, volume, updateVolume]);
 
   const adjustVolume = useCallback(
     (delta: number) => {
@@ -129,19 +156,31 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
     };
   }, [numericAccountId, symbolId, isDemo]);
 
-  // Trading locks & fills today
+  // Trading locks & fills today (cloud is source of truth; newest updatedAt wins).
   const [locks, setLocks] = useState(() => readPortfolioLocks(portfolioId));
   useEffect(() => {
+    let alive = true;
     if (portfolioId) notifyElapsedLockChanges(portfolioId, addToast);
     const local = readPortfolioLocks(portfolioId);
     if (portfolioId) syncNativeLockChangeNotifications(portfolioId, local);
     setLocks(local);
+    if (!portfolioId) {
+      return () => { alive = false; };
+    }
+    void (async () => {
+      const { loadAndSyncPortfolioLocks } = await import('../../lib/portfolioLocksSync');
+      const effective = await loadAndSyncPortfolioLocks(portfolioId, { isStale: () => !alive });
+      if (!alive) return;
+      syncNativeLockChangeNotifications(portfolioId, effective);
+      setLocks(effective);
+    })();
+    return () => { alive = false; };
   }, [addToast, portfolioId]);
 
-  const [fillsToday, setFillsToday] = useState(0);
+  const [fillsToday, setFillsToday] = useState<number | null>(null);
   const refreshFills = useCallback(async () => {
     if (numericAccountId === null) {
-      setFillsToday(0);
+      setFillsToday(null);
       return;
     }
     const n = await countOpensToday(numericAccountId, isDemo, timezone);
@@ -152,28 +191,26 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
     void refreshFills();
   }, [refreshFills]);
 
-  // Price formatting
-  const divisor = useMemo(() => Math.pow(10, digits), [digits]);
-
+  // ProtoOASpotEvent bid/ask values are always scaled by 100000 (10^5).
   const sellPriceDisplay = useMemo(() => {
     if (rawBid !== null && Number.isFinite(rawBid)) {
-      return (rawBid / divisor).toFixed(digits);
+      return (rawBid / CTRADER_PRICE_SCALE).toFixed(digits);
     }
     if (lastBar && Number.isFinite(lastBar.close)) {
       return lastBar.close.toFixed(digits);
     }
     return '—';
-  }, [rawBid, divisor, digits, lastBar]);
+  }, [rawBid, digits, lastBar]);
 
   const buyPriceDisplay = useMemo(() => {
     if (rawAsk !== null && Number.isFinite(rawAsk)) {
-      return (rawAsk / divisor).toFixed(digits);
+      return (rawAsk / CTRADER_PRICE_SCALE).toFixed(digits);
     }
     if (lastBar && Number.isFinite(lastBar.close)) {
       return lastBar.close.toFixed(digits);
     }
     return '—';
-  }, [rawAsk, divisor, digits, lastBar]);
+  }, [rawAsk, digits, lastBar]);
 
   // Market Order Execution
   const executeOrder = useCallback(
@@ -204,7 +241,7 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
       }
 
       // Check trading locks
-      const verdict = evaluateLocks(locks, { symbolId, volumeLots: volume, fillsToday });
+      const verdict = evaluateLocks(locks, { symbolId, volumeLots: volume, fillsToday, timezone });
       if (verdict.allowed === false) {
         bumpLockStat(portfolioId, dayKeyInTz(Date.now(), timezone), 'blocks');
         notifyLockBlock(
@@ -246,6 +283,9 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
           volume,
           price: priceStr,
         });
+        void import('../../lib/ctraderLiveStore')
+          .then((m) => m.refreshCtraderLive(numericAccountId, isDemo, true))
+          .catch(() => {});
         void refreshFills();
       } catch (err: any) {
         if (err?.code === 'locked_by_rule' || err?.data?.error === 'locked_by_rule') {
@@ -318,8 +358,8 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
             {/* Minus Button */}
             <button
               type="button"
-              disabled={volume <= 0.01 || isPlacing !== null}
-              onClick={() => adjustVolume(-0.01)}
+              disabled={volume <= minLots || isPlacing !== null}
+              onClick={() => adjustVolume(-stepLots)}
               aria-label="Decrease lot size"
               className="w-9 h-9 flex items-center justify-center text-white/80 hover:text-white active:scale-90 transition-all rounded-lg active:bg-white/10 disabled:opacity-30 touch-manipulation"
             >
@@ -341,7 +381,7 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
               className="flex flex-col items-center justify-center min-w-[56px] py-0.5 px-2 rounded-lg active:bg-white/10 transition-all touch-manipulation"
             >
               <span className="text-[17px] font-bold text-white leading-tight tracking-tight">
-                {volume.toFixed(2)}
+                {volume.toFixed(lotDecimals)}
               </span>
               <span className="text-[10px] font-semibold text-zinc-400 uppercase tracking-wide leading-tight">
                 Lots
@@ -351,8 +391,8 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
             {/* Plus Button */}
             <button
               type="button"
-              disabled={volume >= 100 || isPlacing !== null}
-              onClick={() => adjustVolume(0.01)}
+              disabled={volume >= maxLots || isPlacing !== null}
+              onClick={() => adjustVolume(stepLots)}
               aria-label="Increase lot size"
               className="w-9 h-9 flex items-center justify-center text-white/80 hover:text-white active:scale-90 transition-all rounded-lg active:bg-white/10 disabled:opacity-30 touch-manipulation"
             >
@@ -415,14 +455,14 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
               <div className="relative flex-1">
                 <input
                   type="number"
-                  step="0.01"
-                  min="0.01"
-                  max="100"
+                  step={stepLots}
+                  min={minLots}
+                  max={maxLots}
                   inputMode="decimal"
                   value={customLotInput}
                   onChange={(e) => setCustomLotInput(e.target.value)}
                   className="w-full h-12 px-4 rounded-xl bg-zinc-900 border border-white/10 text-white font-bold text-lg focus:outline-none focus:border-[#FF4F01]"
-                  placeholder="0.01"
+                  placeholder={String(minLots)}
                 />
                 <span className="absolute right-4 top-1/2 -translate-y-1/2 text-xs font-semibold text-zinc-500 uppercase">
                   Lots
@@ -432,7 +472,7 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
                 type="button"
                 onClick={() => {
                   const val = parseFloat(customLotInput);
-                  if (Number.isFinite(val) && val >= 0.01) {
+                  if (Number.isFinite(val) && val > 0) {
                     updateVolume(val);
                     setLotModalOpen(false);
                   }
@@ -446,13 +486,13 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
 
             {/* Step buttons */}
             <div className="grid grid-cols-4 gap-2">
-              {[-0.1, -0.01, +0.01, +0.1].map((delta) => (
+              {[-stepLots * 10, -stepLots, +stepLots, +stepLots * 10].map((delta) => (
                 <button
                   key={delta}
                   type="button"
                   onClick={() => {
                     const current = parseFloat(customLotInput) || volume;
-                    const next = Math.max(0.01, Math.min(100, Math.round((current + delta) * 100) / 100));
+                    const next = Math.max(minLots, Math.min(maxLots, Number((current + delta).toFixed(lotDecimals))));
                     setCustomLotInput(next.toString());
                   }}
                   className="h-10 rounded-xl bg-white/5 hover:bg-white/10 text-zinc-300 font-bold text-xs active:scale-95 transition-all"

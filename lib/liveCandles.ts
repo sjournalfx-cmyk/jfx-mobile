@@ -1,16 +1,25 @@
 import type { Candle } from '../types';
 
-/** Seconds per bar — mirrors BACKTEST_TF_SECONDS plus W1. */
+/** Seconds per bar — mirrors BACKTEST_TF_SECONDS plus cTrader periods. */
 export const LIVE_TF_SECONDS: Record<string, number> = {
   M1: 60,
+  M2: 120,
+  M3: 180,
+  M4: 240,
   M5: 300,
+  M10: 600,
   M15: 900,
   M30: 1800,
   H1: 3600,
   H4: 14400,
+  H12: 43200,
   D1: 86400,
   W1: 604800,
+  MN1: 2592000,
 };
+
+/** ProtoOASpotEvent bid/ask wire prices are always scaled by 10^5. */
+const CTRADER_PRICE_SCALE = 100000;
 
 /** In-memory cap for the live series (history top-up keeps it fresh). */
 export const MAX_LIVE_BARS = 2000;
@@ -30,12 +39,11 @@ export interface RawSpot {
 export function midPrice(tick: RawSpot, digits: number): number | null {
   const bid = tick?.bid === undefined || tick?.bid === null || tick?.bid === '' ? NaN : Number(tick.bid);
   const ask = tick?.ask === undefined || tick?.ask === null || tick?.ask === '' ? NaN : Number(tick.ask);
-  const divisor = Math.pow(10, digits);
   if (Number.isFinite(bid) && Number.isFinite(ask)) {
-    return Number((((bid + ask) / 2 / divisor)).toFixed(digits));
+    return Number((((bid + ask) / 2 / CTRADER_PRICE_SCALE)).toFixed(digits));
   }
-  if (Number.isFinite(bid)) return Number((bid / divisor).toFixed(digits));
-  if (Number.isFinite(ask)) return Number((ask / divisor).toFixed(digits));
+  if (Number.isFinite(bid)) return Number((bid / CTRADER_PRICE_SCALE).toFixed(digits));
+  if (Number.isFinite(ask)) return Number((ask / CTRADER_PRICE_SCALE).toFixed(digits));
   return null;
 }
 

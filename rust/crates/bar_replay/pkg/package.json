@@ -1,0 +1,17 @@
+{
+  "name": "bar_replay",
+  "type": "module",
+  "description": "Safe Rust port of the JournalFX deterministic bar-replay engine.",
+  "version": "0.1.0",
+  "license": "MIT",
+  "files": [
+    "bar_replay_bg.wasm",
+    "bar_replay.js",
+    "bar_replay.d.ts"
+  ],
+  "main": "bar_replay.js",
+  "types": "bar_replay.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}

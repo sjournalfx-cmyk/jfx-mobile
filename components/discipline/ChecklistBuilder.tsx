@@ -120,7 +120,19 @@ const RuleCard: React.FC<{
 };
 
 export const ChecklistBuilder: React.FC<ChecklistBuilderProps> = ({ isDarkMode = true }) => {
-  const { activeTemplate, addItem, updateItem, removeItem } = useChecklistTemplates();
+  const {
+    templates,
+    activeTemplate,
+    setActiveTemplate,
+    addItem,
+    updateItem,
+    removeItem,
+    renameTemplate,
+    createTemplate,
+    deleteTemplate,
+    syncFailed,
+    retrySync,
+  } = useChecklistTemplates();
   const [filter, setFilter] = useState<Filter>('all');
   const [composerOpen, setComposerOpen] = useState(false);
   const [newText, setNewText] = useState('');
@@ -180,8 +192,78 @@ export const ChecklistBuilder: React.FC<ChecklistBuilderProps> = ({ isDarkMode =
     { id: 'post-trade', label: 'After' },
   ];
 
+  const handleRenameTemplate = () => {
+    try {
+      const name = window.prompt('Template name', activeTemplate.name);
+      if (name && name.trim()) renameTemplate(name);
+    } catch { /* prompt unavailable */ }
+  };
+
+  const handleDeleteTemplate = () => {
+    try {
+      if (window.confirm(`Delete template "${activeTemplate.name}" and all its rules?`)) {
+        deleteTemplate(activeTemplate.id);
+      }
+    } catch { /* confirm unavailable */ }
+  };
+
   return (
     <div className="space-y-4 pb-24">
+      {/* Template switcher + management (templates sync across devices/agents) */}
+      <div className="flex items-center gap-1.5">
+        <select
+          value={activeTemplate.id}
+          onChange={(e) => { try { haptic.selection(); } catch {} setActiveTemplate(e.target.value); }}
+          aria-label="Active checklist template"
+          className={`flex-1 min-w-0 h-10 rounded-lg border px-3 text-[12px] font-bold outline-none ${
+            isDarkMode
+              ? 'bg-[#0a0a0a] border-zinc-800 text-white focus:border-[#FF4F01]'
+              : 'bg-white border-slate-200 text-slate-900 focus:border-[#FF4F01]'
+          }`}
+        >
+          {templates.map((t) => (
+            <option key={t.id} value={t.id} className="bg-black">
+              {t.name} ({t.items.length})
+            </option>
+          ))}
+        </select>
+        <button
+          onClick={handleRenameTemplate}
+          aria-label="Rename template"
+          className={`w-10 h-10 shrink-0 rounded-lg flex items-center justify-center touch-manipulation active:scale-95 transition-transform ${isDarkMode ? 'bg-white/[0.04] text-zinc-400' : 'bg-slate-100 text-slate-500'}`}
+        >
+          <Pencil size={14} />
+        </button>
+        <button
+          onClick={() => { try { haptic.selection(); } catch {} createTemplate(); }}
+          aria-label="New template"
+          className={`w-10 h-10 shrink-0 rounded-lg flex items-center justify-center touch-manipulation active:scale-95 transition-transform ${isDarkMode ? 'bg-white/[0.04] text-zinc-400' : 'bg-slate-100 text-slate-500'}`}
+        >
+          <Plus size={14} />
+        </button>
+        <button
+          onClick={handleDeleteTemplate}
+          disabled={templates.length <= 1}
+          aria-label="Delete template"
+          className={`w-10 h-10 shrink-0 rounded-lg flex items-center justify-center touch-manipulation active:scale-95 transition-transform disabled:opacity-30 ${isDarkMode ? 'bg-white/[0.04] text-zinc-400' : 'bg-slate-100 text-slate-500'}`}
+        >
+          <Trash2 size={14} />
+        </button>
+      </div>
+
+      {syncFailed && (
+        <div className="flex items-center justify-between gap-2 px-1">
+          <p className="text-[11px] font-bold text-amber-300">Not synced: rules only on this device</p>
+          <button
+            type="button"
+            onClick={() => { try { haptic.selection(); } catch {} retrySync(); }}
+            className="text-[11px] font-black text-amber-200 underline active:scale-95"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       {/* Phase filter pills — help is the 5th cell so the row fills edge-to-edge */}
       <div className="grid grid-cols-5 gap-1.5">
         {filters.map((f) => {

@@ -18,9 +18,7 @@ import {
   dayKeyInTz,
   evaluateLocks,
   isRuleActive,
-  normalizePortfolioLocks,
   readPortfolioLocks,
-  writePortfolioLocks,
 } from '../../lib/tradingLocks';
 
 interface CtraderTradeTabProps {
@@ -48,15 +46,19 @@ interface CtraderTradeTabProps {
 /** Quick-pick sizes (lots) shown as chips under the size field. */
 const VOLUME_PRESETS = [0.01, 0.05, 0.1, 0.5, 1];
 
-const toDisplayPrice = (value: number | null | undefined, digits: number): number | null => {
+const CTRADER_PRICE_SCALE = 100000;
+const CTRADER_VOLUME_CENTS_PER_LOT = 10_000_000;
+
+const sanitizeDecimal = (raw: string): string => {
+  const cleaned = raw.replace(/[^0-9.]/g, '');
+  const dot = cleaned.indexOf('.');
+  return dot === -1 ? cleaned : cleaned.slice(0, dot + 1) + cleaned.slice(dot + 1).replace(/\./g, '');
+};
+
+const toDisplayPrice = (value: number | null | undefined, _digits: number): number | null => {
   if (value === null || value === undefined || !Number.isFinite(value)) return null;
-  // cTrader wire values are scaled integers. For JPY pairs (digits=3),
-  // cTrader Open API standardizes spot prices to 5 decimals (e.g. 15726200 for 157.262).
-  // If digits === 3 and value > 1_000_000, scale by 10^5 instead of 10^3.
-  if (digits === 3 && value > 1_000_000) {
-    return value / 100000;
-  }
-  return value / Math.pow(10, digits);
+  // ProtoOASpotEvent bid/ask values are always scaled by 100000 (10^5).
+  return value / CTRADER_PRICE_SCALE;
 };
 
 const formatPrice = (value: number | null | undefined, digits: number): string => {
@@ -144,6 +146,16 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
   // real digits resolve so wire integers never render as garbage prices.
   const digits = resolvedDigits ?? 5;
   const priceStep = useMemo(() => 10 / Math.pow(10, digits), [digits]);
+  const { minLots, maxLots, stepLots, lotDecimals } = useMemo(() => {
+    const rawMin = Number(activeSymbol?.minVolume);
+    const rawMax = Number(activeSymbol?.maxVolume);
+    const rawStep = Number(activeSymbol?.stepVolume);
+    const min = Number.isFinite(rawMin) && rawMin > 0 ? rawMin / CTRADER_VOLUME_CENTS_PER_LOT : 0.01;
+    const max = Number.isFinite(rawMax) && rawMax > 0 ? Math.max(min, rawMax / CTRADER_VOLUME_CENTS_PER_LOT) : 100;
+    const step = Number.isFinite(rawStep) && rawStep > 0 ? rawStep / CTRADER_VOLUME_CENTS_PER_LOT : 0.01;
+    const decimals = Math.max(2, Math.min(4, Math.ceil(-Math.log10(step))));
+    return { minLots: min, maxLots: max, stepLots: step, lotDecimals: Number.isFinite(decimals) ? decimals : 2 };
+  }, [activeSymbol]);
 
   // Default to the first symbol when uncontrolled and nothing selected yet.
   useEffect(() => {
@@ -173,22 +185,11 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
       };
     }
     void (async () => {
-      try {
-        const m = await import('../../services/dataService');
-        const remote = await m.dataService.loadPortfolioLocks(portfolioId);
-        if (!alive || !remote) return;
-        const currentLocal = readPortfolioLocks(portfolioId);
-        const remoteAt = Date.parse(remote.updatedAt || '') || 0;
-        const localAt = Date.parse(currentLocal.updatedAt || '') || 0;
-        if (remoteAt > localAt) {
-          const normalized = normalizePortfolioLocks(remote);
-          writePortfolioLocks(portfolioId, normalized);
-          syncNativeLockChangeNotifications(portfolioId, normalized);
-          setLocks(normalized);
-        }
-      } catch {
-        // Cloud unavailable: keep the local cache.
-      }
+      const { loadAndSyncPortfolioLocks } = await import('../../lib/portfolioLocksSync');
+      const effective = await loadAndSyncPortfolioLocks(portfolioId, { isStale: () => !alive });
+      if (!alive) return;
+      syncNativeLockChangeNotifications(portfolioId, effective);
+      setLocks(effective);
     })();
     return () => {
       alive = false;
@@ -256,10 +257,11 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
   }, [numericAccountId, symbolId, isDemo]);
 
   const setVolumeValue = useCallback((next: number) => {
-    const clamped = Math.max(0.01, Math.min(100, Math.round(next * 100) / 100));
+    const snapped = stepLots > 0 ? Math.round((next - minLots) / stepLots) * stepLots + minLots : next;
+    const clamped = Math.max(minLots, Math.min(maxLots, Number(snapped.toFixed(lotDecimals))));
     setVolume(clamped);
-    setVolumeDraft(clamped.toFixed(2));
-  }, []);
+    setVolumeDraft(clamped.toFixed(lotDecimals));
+  }, [minLots, maxLots, stepLots, lotDecimals]);
 
   const adjustVolume = useCallback((delta: number) => {
     try {
@@ -269,13 +271,21 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
   }, [volume, setVolumeValue]);
 
   const onVolumeDraftChange = useCallback((text: string) => {
-    const cleaned = text.replace(/[^0-9.]/g, '');
+    const cleaned = sanitizeDecimal(text);
     setVolumeDraft(cleaned);
     const parsed = Number(cleaned);
     if (Number.isFinite(parsed) && parsed > 0) {
-      setVolume(Math.max(0.01, Math.min(100, parsed)));
+      setVolume(Math.max(minLots, Math.min(maxLots, parsed)));
     }
-  }, []);
+  }, [minLots, maxLots]);
+
+  // Keep selected volume inside the active symbol's lot bounds when switching pairs.
+  useEffect(() => {
+    if (!activeSymbol) return;
+    if (volume < minLots || volume > maxLots) {
+      setVolumeValue(volume);
+    }
+  }, [activeSymbol, minLots, maxLots, volume, setVolumeValue]);
 
   const stepPrice = useCallback(
     (setter: React.Dispatch<React.SetStateAction<string>>, dir: 1 | -1, base: number | null) => {
@@ -354,8 +364,11 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
           volume,
           price: currentPriceFormatted,
         });
-        const msg = `${side === 'buy' ? 'Buy' : 'Sell'} ${volume.toFixed(2)} ${activeSymbol?.symbolName ?? ''} placed`;
+        const msg = `${side === 'buy' ? 'Buy' : 'Sell'} ${volume.toFixed(lotDecimals)} ${activeSymbol?.symbolName ?? ''} placed`;
         setLastResult(msg);
+        void import('../../lib/ctraderLiveStore')
+          .then((m) => m.refreshCtraderLive(numericAccountId, isDemo, true))
+          .catch(() => {});
         void refreshFills();
       } catch (e: any) {
         const msg = e?.message || 'Order failed. Check connection and retry.';
@@ -379,7 +392,7 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
         setIsPlacing(null);
       }
     },
-    [numericAccountId, symbolId, volume, stopLoss, takeProfit, isDemo, isDemoMode, activeSymbol, addToast, locks, fillsToday, portfolioId, timezone, refreshFills, isPlacing, ask, bid, resolvedDigits]
+    [numericAccountId, symbolId, volume, lotDecimals, stopLoss, takeProfit, isDemo, isDemoMode, activeSymbol, addToast, locks, fillsToday, portfolioId, timezone, refreshFills, isPlacing, ask, bid, resolvedDigits]
   );
 
   if (numericAccountId === null) {
@@ -543,8 +556,8 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
         <div className="flex items-center justify-between gap-3 bg-black/50 rounded-xl p-1.5">
           <button
             type="button"
-            onClick={() => adjustVolume(-0.01)}
-            disabled={volume <= 0.01}
+            onClick={() => adjustVolume(-stepLots)}
+            disabled={volume <= minLots}
             aria-label="Decrease lot size"
             className="h-11 w-11 grid place-items-center rounded-lg bg-white/[0.05] hover:bg-white/[0.08] text-zinc-200 active:scale-95 disabled:opacity-20 transition-all touch-manipulation"
           >
@@ -557,15 +570,15 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
               inputMode="decimal"
               value={volumeDraft}
               onChange={(e) => onVolumeDraftChange(e.target.value)}
-              onBlur={() => setVolumeDraft(volume.toFixed(2))}
+              onBlur={() => setVolumeValue(volume)}
               aria-label="Order volume in lots"
               className="w-full bg-transparent text-center text-[22px] font-black tabular-nums text-white outline-none focus:text-[#FF4F01] transition-colors"
             />
           </div>
           <button
             type="button"
-            onClick={() => adjustVolume(0.01)}
-            disabled={volume >= 100}
+            onClick={() => adjustVolume(stepLots)}
+            disabled={volume >= maxLots}
             aria-label="Increase lot size"
             className="h-11 w-11 grid place-items-center rounded-lg bg-white/[0.05] hover:bg-white/[0.08] text-zinc-200 active:scale-95 disabled:opacity-20 transition-all touch-manipulation"
           >
@@ -648,7 +661,7 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
               inputMode="decimal"
               placeholder="Price"
               value={stopLoss}
-              onChange={(e) => setStopLoss(e.target.value.replace(/[^0-9.]/g, ''))}
+              onChange={(e) => setStopLoss(sanitizeDecimal(e.target.value))}
               className="w-24 text-center bg-transparent text-[14px] font-bold tabular-nums text-white placeholder:text-zinc-700 outline-none"
             />
             <button
@@ -702,7 +715,7 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
               inputMode="decimal"
               placeholder="Price"
               value={takeProfit}
-              onChange={(e) => setTakeProfit(e.target.value.replace(/[^0-9.]/g, ''))}
+              onChange={(e) => setTakeProfit(sanitizeDecimal(e.target.value))}
               className="w-24 text-center bg-transparent text-[14px] font-bold tabular-nums text-white placeholder:text-zinc-700 outline-none"
             />
             <button

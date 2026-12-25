@@ -126,23 +126,31 @@ export const CtraderPositionsCard: React.FC<CtraderPositionsCardProps> = ({
   const confirmClose = useCallback(
     async (pos: CtraderPosition) => {
       if (numericAccountId === null || closingId !== null) return;
+      const vol = Number(pos.volume);
+      if (!Number.isFinite(vol) || vol <= 0) {
+        handleExecutionFailure(new Error('Invalid position volume.'), { symbol: pos.symbol });
+        return;
+      }
       setClosingId(pos.positionId);
       try {
         try {
           haptic.selection();
         } catch {}
         const svc = await import('../../services/ctraderService');
-        await svc.closePosition(numericAccountId, pos.positionId, Number(pos.volume) || 0, isDemo);
+        await svc.closePosition(numericAccountId, pos.positionId, vol, isDemo);
         setConfirmingId(null);
         // Nudge the auto-sync so the closed deal lands in the trade
         // journal within seconds (the ws execution event may also fire;
         // both collapse into one debounced poll).
         requestCtraderAutoSync(1500);
+        const digits = digitsForSymbol(Number(pos.symbolId), pos.symbol, symbols);
+        const tick = ticks[String(pos.symbolId)];
+        const computedPnl = calculateLivePositionProfit(pos, tick?.bid, tick?.ask, digits).floating;
         notifyPositionClosed({
           symbol: pos.symbol,
           side: pos.tradeSide === 'buy' ? 'buy' : 'sell',
-          volume: Number(pos.volume),
-          pnl: pos.profit,
+          volume: vol,
+          pnl: computedPnl,
         });
         await load();
       } catch (e: any) {
@@ -151,7 +159,7 @@ export const CtraderPositionsCard: React.FC<CtraderPositionsCardProps> = ({
         setClosingId(null);
       }
     },
-    [numericAccountId, isDemo, closingId, load, addToast]
+    [numericAccountId, isDemo, closingId, load, symbols, ticks]
   );
 
   if (numericAccountId === null) {

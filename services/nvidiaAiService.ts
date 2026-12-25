@@ -3,13 +3,16 @@ import { calculateStats } from "../lib/statsUtils";
 import { overallComplianceRate, topViolation, costOfViolations } from "../lib/disciplineChecklist";
 import { cleanAssistantResponse, isInsideThinkingBlock } from "../lib/thinkingCleaner";
 import { apiUrl, isNative } from "../lib/capacitor";
+import { CapacitorHttp } from "@capacitor/core";
 
 // Same-origin on web; absolute hosted URL inside the native shell, which has
 // no local /api/* backend (see lib/capacitor apiBaseUrl).
 const BASE_URL = apiUrl("/api/nvidia");
-const ZEN_BASE_URL = apiUrl("/api/zen");
-const ZEN_FREE_MODELS = new Set(["big-pickle","mimo-v2.5-free","ling-3.0-flash-fin-free","nemotron-3-ultra-free","nemotron-3.5-lightning-free","muse-spark-1.3-contributor-free","muse-spark-1.2-contributor-free"]);
-export const NVIDIA_CHAT_MODEL_ID = "nvidia/nemotron-3.5-lightning-30b-a3b";
+// The live jfx8 backend serves Zen models on POST /api/nvidia with `{ zen: true }`
+// (there is no standalone /api/zen route in production).
+const ZEN_BASE_URL = apiUrl("/api/nvidia");
+const ZEN_FREE_MODELS = new Set<string>();
+export const NVIDIA_CHAT_MODEL_ID = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning";
 // Bullet-proofing: automatic fallback when the primary model is deprecated,
 // rate-limited upstream, times out, or returns an empty answer. Verified live
 // against the NVIDIA Integrate API (the account allowlist rejects most other
@@ -160,26 +163,11 @@ export const describeAiError = (error: any): string => {
 };
 
 export type ModelId =
-  | "nvidia/nemotron-3-ultra-550b-a55b"
-  | "muse-spark-1.2-contributor-free"
-  | "z-ai/glm-5.3-flash"
-  | "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
-  | "meta/llama-3.2-11b-vision-instruct"
   | typeof NVIDIA_CHAT_MODEL_ID
   | typeof NVIDIA_FALLBACK_MODEL_ID;
 
-export const CHAT_MODELS: { id: string; label: string; desc: string; badge: string }[] = [
-  { id: "nvidia/nemotron-3-super-120b-a12b", label: "Nemotron 3.5 Super", desc: "Balanced reasoning & speed", badge: "FAST" },
-  { id: "nvidia/nemotron-3-ultra-550b-a55b", label: "Nemotron 3.5 Ultra", desc: "Strongest reasoning", badge: "POWERFUL" },
-  { id: "z-ai/glm-5.3-flash", label: "GLM 5.3 Flash", desc: "Ultra-fast responses", badge: "FLASH" },
-  { id: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", label: "Nemotron 3 Nano 30B", desc: "Fastest reasoning 30B", badge: "FAST" },
-  { id: "meta/llama-3.2-11b-vision-instruct", label: "Llama 3.2 11B Vision", desc: "Vision + fast text", badge: "LIGHTNING" },
-  { id: "big-pickle", label: "Big Pickle (Zen Free)", desc: "Free - stealth model", badge: "FREE" },
-  { id: "mimo-v2.5-free", label: "MiMo V2.5 Free", desc: "Free - Xiaomi", badge: "FREE" },
-  { id: "ling-3.0-flash-fin-free", label: "Ling 3.0 Flash Fin Free", desc: "Free - finance tuned", badge: "FREE" },
-  { id: "nemotron-3-ultra-free", label: "Nemotron 3 Ultra Free", desc: "Free - NVIDIA", badge: "FREE" },
-  { id: "nemotron-3.5-lightning-free", label: "Nemotron 3.5 Lightning Free", desc: "Free - NVIDIA", badge: "FREE" },
-  { id: "muse-spark-1.3-contributor-free", label: "Muse Spark 1.3 Free", desc: "Free - Meta", badge: "FREE" },
+export const CHAT_MODELS: { id: string; label: string; desc: string; badge: string; provider: string }[] = [
+  { id: NVIDIA_CHAT_MODEL_ID, label: "Nemotron 3 Nano 30B", desc: "Fastest reasoning 30B • default", badge: "DEFAULT", provider: "NVIDIA" },
 ];
 
 export const MODAL_MODELS = {
@@ -761,6 +749,31 @@ const parseEndpointError = (errorText: string): { message: string; code?: string
   }
 };
 
+async function nativePostJson(
+  url: string,
+  headers: Record<string, string>,
+  payload: Record<string, unknown>,
+  timeoutMs: number
+): Promise<Response> {
+  const res = await CapacitorHttp.request({
+    method: "POST",
+    url,
+    headers,
+    data: payload,
+    connectTimeout: Math.min(timeoutMs, 30000),
+    readTimeout: timeoutMs,
+  });
+  const status = res.status || 500;
+  const rawText = typeof res.data === "string" ? res.data : JSON.stringify(res.data ?? {});
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    body: null,
+    text: async () => rawText,
+    json: async () => (typeof res.data === "string" ? JSON.parse(res.data) : (res.data ?? {})),
+  } as unknown as Response;
+}
+
 async function chatCompletion(
   model: string,
   messages: ChatMessage[],
@@ -795,25 +808,35 @@ async function chatCompletion(
         modelId: model,
       });
     }
+    const requestHeaders: Record<string, string> = {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    };
+    const requestPayload: Record<string, unknown> = {
+      ...(isZen ? { zen: true } : {}),
+      model,
+      messages,
+      max_tokens: maxTokens,
+      // NVIDIA reasoning models can put their hidden reasoning in `content`
+      // unless this is explicitly disabled.
+      chat_template_kwargs: { enable_thinking: false },
+      ...(onStream ? { stream: true } : {}),
+    };
     let response: Response;
+    let usedNativeFallback = false;
     try {
-      response = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({
-          model,
-          messages,
-          max_tokens: maxTokens,
-          // NVIDIA reasoning models can put their hidden reasoning in `content`
-          // unless this is explicitly disabled.
-          chat_template_kwargs: { enable_thinking: false },
-          ...(onStream ? { stream: true } : {}),
-        }),
-        signal: combined.signal as any,
-      });
+      if (isNative && !onStream) {
+        // Non-streaming native calls bypass WebView CORS preflight entirely.
+        response = await nativePostJson(url, requestHeaders, requestPayload, effectiveTimeout);
+        usedNativeFallback = true;
+      } else {
+        response = await fetch(url, {
+          method: "POST",
+          headers: requestHeaders,
+          body: JSON.stringify(requestPayload),
+          signal: combined.signal as any,
+        });
+      }
     } catch (error: any) {
       if (error?.name === "AbortError") {
         if (signal?.aborted) {
@@ -824,17 +847,35 @@ async function chatCompletion(
           retryWithFallback: true,
         });
       }
-      throw new AiRequestError(
-        `Could not reach the AI service (${error?.message || "network error"}).`,
-        "network",
-        { modelId: model, retryWithFallback: true }
-      );
+      // On native WebView, streaming fetch() can fail CORS preflight if the
+      // host lacks OPTIONS support — fall back to non-streaming CapacitorHttp.
+      if (isNative && onStream) {
+        try {
+          const nonStreamPayload = { ...requestPayload };
+          delete nonStreamPayload.stream;
+          gotFirstToken = true;
+          response = await nativePostJson(url, requestHeaders, nonStreamPayload, effectiveTimeout);
+          usedNativeFallback = true;
+        } catch (nativeError: any) {
+          throw new AiRequestError(
+            `Could not reach the AI service (${nativeError?.message || error?.message || "network error"}).`,
+            "network",
+            { modelId: model, retryWithFallback: true }
+          );
+        }
+      } else {
+        throw new AiRequestError(
+          `Could not reach the AI service (${error?.message || "network error"}).`,
+          "network",
+          { modelId: model, retryWithFallback: true }
+        );
+      }
     }
 
     // Non-streaming: response headers mean the upstream is alive and working.
     // Streaming keeps the watchdog armed until the first delta arrives, so a
     // stalled-open SSE connection still fails over quickly.
-    if (!onStream) {
+    if (!onStream || usedNativeFallback) {
       gotFirstToken = true;
     }
 
@@ -977,6 +1018,9 @@ async function chatCompletion(
         retryWithFallback: true,
       });
     }
+    if (onStream && usedNativeFallback) {
+      onStream(cleaned);
+    }
     return cleaned;
   } catch (error: any) {
     if (error instanceof AiRequestError) {
@@ -1027,8 +1071,15 @@ async function completeWithFallback(
   const firstTokenTimeoutMs = attemptOpts.firstTokenTimeoutMs ?? AI_TIMEOUTS.firstTokenMs;
   const retryDelayMs = attemptOpts.retryDelayMs ?? AI_TIMEOUTS.retryDelayMs;
 
-  // If user picked a custom chat model from drawer, use it as primary (localStorage)
-  try { const stored = typeof localStorage !== 'undefined' ? localStorage.getItem('jfx_ai_chat_model_id') : null; if (stored) { const parsed = JSON.parse(stored); const id = typeof parsed === 'string' ? parsed : String(parsed); if (id && id !== modelId) modelId = id; } } catch {}
+  // If user picked a valid chat model from drawer, use it as primary (localStorage)
+  try {
+    const stored = typeof localStorage !== 'undefined' ? localStorage.getItem('jfx_ai_chat_model_id') : null;
+    if (stored) {
+      const parsed = JSON.parse(stored);
+      const id = typeof parsed === 'string' ? parsed : String(parsed);
+      if (id && id !== modelId && CHAT_MODELS.some((m) => m.id === id)) modelId = id;
+    }
+  } catch {}
   const attempt = (id: string, tokens: number) =>
     chatCompletion(id, messages, tokens, onStream, signal, timeoutMs, firstTokenTimeoutMs);
 

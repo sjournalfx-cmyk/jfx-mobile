@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -30,7 +30,7 @@
                 <data android:scheme="jfxjournal" android:host="ctrader-callback" />
             </intent-filter>
 
-            <!-- cTrader OAuth return via Custom Tab: site.jfxjournal.app://ctrader?code=... (302 from https://jfxjournal.site/api/ctrader/callback?state=jfx-native) -->
+            <!-- cTrader OAuth return via Custom Tab: site.jfxjournal.app://ctrader?code=... (302 from https://jfx8.vercel.app/api/ctrader/callback?state=jfx-native:...) -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -38,20 +38,12 @@
                 <data android:scheme="site.jfxjournal.app" android:host="ctrader" />
             </intent-filter>
 
-            <!-- Google sign-in return via Custom Tab: site.jfxjournal.app://auth-callback?code=... (Supabase redirectTo, PKCE exchange in-app) -->
+            <!-- Google sign-in & password recovery return via Custom Tab: site.jfxjournal.app://auth-callback?code=... -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="site.jfxjournal.app" android:host="auth-callback" />
-            </intent-filter>
-
-            <!-- Broad fallback for site.jfxjournal.app scheme -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="site.jfxjournal.app" />
             </intent-filter>
 
             <!-- Fallback for jfxjournal://auth-callback -->
@@ -77,11 +69,9 @@
 
     <!-- Permissions -->
 
-        <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
-    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />

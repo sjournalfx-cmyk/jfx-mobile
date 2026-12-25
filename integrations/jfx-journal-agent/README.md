@@ -15,7 +15,7 @@ Set the key before starting the agent:
 ```bash
 export JFX_KEY="jfx_pat_..."
 export JFX_BASE="https://lwlikhjgwazyrahucatl.supabase.co/functions/v1/jfx-api"
-export JFX_CTRADER_TRADE_URL="https://jfxjournal.site/api/ctrader/trade"
+export JFX_CTRADER_TRADE_URL="https://jfx8.vercel.app/api/ctrader/trade"
 ```
 
 PowerShell:
@@ -23,7 +23,7 @@ PowerShell:
 ```powershell
 $env:JFX_KEY = "jfx_pat_..."
 $env:JFX_BASE = "https://lwlikhjgwazyrahucatl.supabase.co/functions/v1/jfx-api"
-$env:JFX_CTRADER_TRADE_URL = "https://jfxjournal.site/api/ctrader/trade"
+$env:JFX_CTRADER_TRADE_URL = "https://jfx8.vercel.app/api/ctrader/trade"
 ```
 
 ## Quick tests
@@ -37,20 +37,21 @@ cTrader positions (requires `trades:read` or `trades:write`):
 ```bash
 curl -sS -H "X-API-Key: $JFX_KEY" -H "Content-Type: application/json" \
   -d '{"action":"get_positions","isDemo":true}' \
-  "${JFX_CTRADER_TRADE_URL:-https://jfxjournal.site/api/ctrader/trade}"
+  "${JFX_CTRADER_TRADE_URL:-https://jfx8.vercel.app/api/ctrader/trade}"
 ```
 
-cTrader open demo trade (requires `trades:write`; `isDemo:true` for demo, `false` for live):
+cTrader open demo trade (requires `trades:write`; `isDemo:true` for demo, `false` for live; fresh `Idempotency-Key` UUID required on every open):
 ```bash
 curl -sS -H "X-API-Key: $JFX_KEY" -H "Content-Type: application/json" \
+  -H "Idempotency-Key: $(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen)" \
   -d '{"action":"open","symbol":"EURUSD","side":"buy","volume":0.01,"orderType":"market","isDemo":true}' \
-  "${JFX_CTRADER_TRADE_URL:-https://jfxjournal.site/api/ctrader/trade}"
+  "${JFX_CTRADER_TRADE_URL:-https://jfx8.vercel.app/api/ctrader/trade}"
 ```
 
 cTrader candles (GET only; `symbol` or `symbolId`; requires `trades:read`):
 ```bash
 curl -sS -H "X-API-Key: $JFX_KEY" \
-  "${JFX_CTRADER_CANDLES_URL:-https://jfxjournal.site/api/ctrader/candles}?symbol=EURUSD&timeframe=H1&count=50"
+  "${JFX_CTRADER_CANDLES_URL:-https://jfx8.vercel.app/api/ctrader/candles}?symbol=EURUSD&timeframe=H1&count=50"
 ```
 
 Portfolio registry (canonical ids for /v1/locks targets; requires `trades:read` or `locks:read`):

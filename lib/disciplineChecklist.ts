@@ -45,6 +45,68 @@ export const newTemplateId = (): string =>
 export const newItemId = (): string =>
   `rule_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
+const CHECKLIST_PHASE_SET = new Set<string>(['pre-entry', 'in-trade', 'post-trade']);
+
+/**
+ * Drop malformed templates/items from an untrusted document (localStorage or
+ * the cloud mirror written by another client/version). The builder assumes
+ * `items` is always an array of valid items — a corrupt doc must degrade to
+ * fewer rules, never crash the page.
+ */
+export const sanitizeTemplates = (raw: unknown): ChecklistTemplate[] => {
+  if (!Array.isArray(raw)) return [];
+  const out: ChecklistTemplate[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const t = entry as Record<string, unknown>;
+    if (typeof t.id !== 'string' || t.id === '') continue;
+    const items: ChecklistTemplateItem[] = [];
+    if (Array.isArray(t.items)) {
+      for (const entryItem of t.items) {
+        if (!entryItem || typeof entryItem !== 'object') continue;
+        const i = entryItem as Record<string, unknown>;
+        if (typeof i.id !== 'string' || i.id === '') continue;
+        if (typeof i.text !== 'string' || i.text.trim() === '') continue;
+        if (typeof i.phase !== 'string' || !CHECKLIST_PHASE_SET.has(i.phase)) continue;
+        items.push({ id: i.id, text: i.text, phase: i.phase as ChecklistPhase });
+      }
+    }
+    out.push({
+      id: t.id,
+      name: typeof t.name === 'string' && t.name.trim() !== '' ? t.name : 'My Checklist',
+      isActive: t.isActive === true,
+      createdAt: typeof t.createdAt === 'string' ? t.createdAt : '',
+      updatedAt: typeof t.updatedAt === 'string' ? t.updatedAt : '',
+      items,
+    });
+  }
+  return out;
+};
+
+/**
+ * Stamp `updatedAt = nowIso` only on templates that actually changed versus
+ * `prev` (by id: name/isActive/items). Blanket-stamping every template on
+ * every edit destroys the per-template last-writer-wins merge — an edit on
+ * one device would make untouched templates look newer than concurrent
+ * edits made on another device.
+ */
+export const stampChangedTemplates = (
+  prev: ChecklistTemplate[],
+  next: ChecklistTemplate[],
+  nowIso: string
+): ChecklistTemplate[] => {
+  const prevById = new Map(prev.map((t) => [t.id, t]));
+  return next.map((t) => {
+    const p = prevById.get(t.id);
+    if (!p) return { ...t, updatedAt: nowIso };
+    const changed =
+      p.name !== t.name ||
+      p.isActive !== t.isActive ||
+      JSON.stringify(p.items) !== JSON.stringify(t.items);
+    return changed ? { ...t, updatedAt: nowIso } : t;
+  });
+};
+
 // --- Grading (locked bands) ---
 export type ExecutionGrade = 'A' | 'B' | 'C' | 'D' | 'F';
 

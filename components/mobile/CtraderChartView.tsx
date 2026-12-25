@@ -124,13 +124,7 @@ const categorizeSymbol = (name: string): WatchlistCategory => {
 };
 
 import { bySymbolPopularity } from '../../lib/ctraderSymbolGroups';
-
-const cloneDrawing = (d: Drawing): Drawing => ({
-  ...d,
-  p1: { ...d.p1 },
-  p2: d.p2 ? { ...d.p2 } : undefined,
-});
-const cloneDrawings = (arr: Drawing[]): Drawing[] => arr.map(cloneDrawing);
+import { cloneDrawing, cloneDrawings, stripLogicalAnchors } from '../backtest/labUtils';
 
 const digitsFor = (symbolName: string, digits?: number): number => {
   const d = Number(digits);
@@ -151,13 +145,6 @@ const readLiveDrawings = (): Drawing[] => {
     return [];
   }
 };
-
-const stripLogicalAnchors = (list: Drawing[]): Drawing[] =>
-  list.map((d) => ({
-    ...d,
-    p1: { time: d.p1.time, price: d.p1.price },
-    p2: d.p2 ? { time: d.p2.time, price: d.p2.price } : undefined,
-  }));
 
 interface TapPoint {
   x: number;
@@ -306,8 +293,14 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
 
   const setPaneTimeframe = useCallback((id: SplitPaneId, timeframe: string) => {
     setPaneTimeframes((prev) => {
+      if (timeframe === prev[id]) return prev;
       const otherId: SplitPaneId = id === 'a' ? 'b' : 'a';
-      if (timeframe === prev[otherId]) return prev;
+      // The other pane already shows this timeframe (e.g. the default M1+M5
+      // pair made M5 a silent no-op in single-chart mode): swap instead of
+      // blocking, so the button always visibly works and panes stay distinct.
+      if (timeframe === prev[otherId]) {
+        return { ...prev, [id]: timeframe, [otherId]: prev[id] };
+      }
       return { ...prev, [id]: timeframe };
     });
   }, []);
@@ -525,6 +518,7 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
   // Session-scoped by design — nothing persists after the chart unmounts
   // and no history is fetched when the chart opens.
   type SessionMarker = {
+    positionId?: string;
     symbolId: number;
     direction: 'Long' | 'Short';
     entryPrice: number;
@@ -603,18 +597,27 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       const remaining: Record<string, { snap: SessionMarker; seenAt: number }> = {};
       for (const id of ids) {
         const { snap, seenAt } = pending[id];
+        const targetPosId = snap.positionId || id;
         const side = snap.direction === 'Long' ? 'buy' : 'sell';
         const nowMs = Date.now();
-        const matches = deals
-          .filter((d) => {
-            if (d.symbolId !== snap.symbolId || d.tradeSide !== side) return false;
-            const closeT = Date.parse(d.closeTimestamp);
-            return Number.isFinite(closeT) &&
-              closeT >= seenAt - 2 * 60_000 &&
-              closeT <= nowMs + 2 * 60_000 &&
-              !used.has(d.dealId);
-          })
+        // Match by positionId first when the broker returned it; fall back to
+        // symbolId + side + close-time window only for deals without positionId.
+        const byPositionId = deals
+          .filter((d) => d.positionId && String(d.positionId) === targetPosId && !used.has(d.dealId))
           .sort((a, b) => Date.parse(a.closeTimestamp) - Date.parse(b.closeTimestamp));
+        const matches = byPositionId.length > 0
+          ? byPositionId
+          : deals
+              .filter((d) => {
+                if (d.positionId) return false;
+                if (d.symbolId !== snap.symbolId || d.tradeSide !== side) return false;
+                const closeT = Date.parse(d.closeTimestamp);
+                return Number.isFinite(closeT) &&
+                  closeT >= seenAt - 2 * 60_000 &&
+                  closeT <= nowMs + 2 * 60_000 &&
+                  !used.has(d.dealId);
+              })
+              .sort((a, b) => Date.parse(a.closeTimestamp) - Date.parse(b.closeTimestamp));
         if (matches.length > 0) {
           if (matches.length === 1) {
             const d = matches[0];
@@ -677,6 +680,7 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       const key = String(p.positionId);
       if (next[key]?.closed) continue; // closed markers are immutable
       next[key] = {
+        positionId: key,
         symbolId: p.symbolId,
         direction: p.tradeSide === 'buy' ? 'Long' : 'Short',
         entryPrice: p.openPrice,
@@ -2257,19 +2261,25 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       )}
 
       {/* Quick Trade Bar docked below the time scale */}
-      {quickTradeVisible && (
-        <CtraderQuickTradeBar
-          ctidAccountId={ctidAccountId}
-          isDemo={isDemo}
-          isDemoMode={isDemoMode}
-          symbolId={symbolId}
-          symbolName={symbolName}
-          digits={digitsFor(symbolName, digits)}
-          portfolioId={portfolioId}
-          timezone={timezone}
-          lastBar={activeBars.length > 0 ? activeBars[activeBars.length - 1] : null}
-        />
-      )}
+      {quickTradeVisible && (() => {
+        const activeQuote = symbols.find((s) => Number(s.symbolId) === Number(symbolId));
+        return (
+          <CtraderQuickTradeBar
+            ctidAccountId={ctidAccountId}
+            isDemo={isDemo}
+            isDemoMode={isDemoMode}
+            symbolId={symbolId}
+            symbolName={symbolName}
+            digits={digitsFor(symbolName, digits)}
+            minVolume={activeQuote?.minVolume}
+            maxVolume={activeQuote?.maxVolume}
+            stepVolume={activeQuote?.stepVolume}
+            portfolioId={portfolioId}
+            timezone={timezone}
+            lastBar={activeBars.length > 0 ? activeBars[activeBars.length - 1] : null}
+          />
+        );
+      })()}
 
       {/* Selection-pill style drawers (Backtest Lab parity) */}
       <ColorDrawer

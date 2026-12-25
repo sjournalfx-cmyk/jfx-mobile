@@ -17,7 +17,7 @@ interface MobileAnalyticsViewProps {
   isRefreshingPsychologyInsights?: boolean;
   psychologyAnalyzeLimitReached?: boolean;
   isDemoMode?: boolean;
-  activeTabOverride?: 'overview' | 'trades' | 'psychology' | 'compliance' | 'session' | 'comparison' | 'reports' | 'cash';
+  activeTabOverride?: 'overview' | 'trades' | 'discipline' | 'reports';
   hideTopChrome?: boolean;
 }
 

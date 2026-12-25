@@ -172,11 +172,7 @@ export const MobileDashboardView: React.FC<MobileDashboardViewProps> = ({
           ) : null}
         </div>
         <p className={`text-[28px] leading-none font-black jfx-value-mono ${currentBalance >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>{fmtMoney2(currentBalance)}</p>
-        {liveBalanceSource === 'ctrader' ? (
-          <p className="jfx-caption mt-1.5">
-            Live broker balance · cTrader{isLiveBalance ? '' : ' · last synced'}
-          </p>
-        ) : liveBalanceSource === 'bridge' ? (
+        {liveBalanceSource === 'ctrader' ? null : liveBalanceSource === 'bridge' ? (
           <p className="jfx-caption mt-1.5">
             Live broker balance · Bridge{isLiveBalance ? '' : ' · last synced'}
           </p>

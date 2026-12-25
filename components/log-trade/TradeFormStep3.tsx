@@ -1,8 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useState, lazy, Suspense } from 'react';
 import { Brain, ShieldCheck, AlertTriangle, Image as ImageIcon, Eye, Trash2, Type, Lock, ListChecks, ChevronDown } from 'lucide-react';
 import { APP_CONSTANTS, PLAN_FEATURES, normalizePlan } from '../../lib/constants';
 import { Select } from '../Select';
-import RichTextEditor from '../RichTextEditor';
+const RichTextEditor = lazy(() => import('../RichTextEditor'));
 import { Input } from '../ui/Input';
 import { FeatureGate } from '../ui/FeatureGate';
 import { cn } from '../../lib/utils';
@@ -168,13 +168,15 @@ export const TradeFormStep3: React.FC<TradeFormStep3Props> = ({
 
             <div className="pt-1">
                 <label className="block text-[11px] font-bold uppercase tracking-widest text-zinc-500 mb-1">Exit Comment</label>
-                <RichTextEditor
-                    isDarkMode={isDarkMode}
-                    placeholder="Describe why you exited the trade..."
-                    content={formData.exitComment}
-                    onChange={(val) => handleInputChange('exitComment', val)}
-                    minHeight="70px"
-                />
+                <Suspense fallback={<div className="rounded-lg border p-3 text-sm opacity-60">Loading editor…</div>}>
+                    <RichTextEditor
+                        isDarkMode={isDarkMode}
+                        placeholder="Describe why you exited the trade..."
+                        content={formData.exitComment}
+                        onChange={(val) => handleInputChange('exitComment', val)}
+                        minHeight="70px"
+                    />
+                </Suspense>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2 md:gap-3 pt-1">

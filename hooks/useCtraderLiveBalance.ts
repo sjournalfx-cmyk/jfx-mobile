@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 export interface CtraderLiveBalance {
   balance: number | null;
@@ -83,12 +83,22 @@ export const useCtraderLiveBalance = (
     return { balance: null, equity: null, isLive: false };
   });
   const [isLoading, setIsLoading] = useState(false);
+  // Generation counter: every fetchLive call (and every effect cleanup)
+  // bumps it, so a slow fetch for a PREVIOUS account can never overwrite
+  // the current account's balance or clear its loading flag. (The old
+  // local `cancelled` flag was never set, and a non-numeric id returned
+  // after setIsLoading(true) with no reset — loading stuck forever.)
+  const fetchSeqRef = useRef(0);
 
   const fetchLive = useCallback(async () => {
     if (normalized === null) return;
-    let cancelled = false;
+    const numericId = Number(normalized);
+    if (!Number.isFinite(numericId)) return;
+    const seq = ++fetchSeqRef.current;
+    const isCurrent = () => fetchSeqRef.current === seq;
     try {
       const svc = await import('../services/ctraderService');
+      if (!isCurrent()) return;
       // Respect an explicit disconnect — never silently re-mint a session.
       try {
         if (svc.hasLoggedOut && svc.hasLoggedOut()) return;
@@ -99,9 +109,8 @@ export const useCtraderLiveBalance = (
       } catch {
         /* flag checks are best-effort */
       }
+      if (!isCurrent()) return;
       setIsLoading(true);
-      const numericId = Number(normalized);
-      if (!Number.isFinite(numericId)) return;
       // Resolve demo/live so the request hits the right socket. A stale
       // guess still works via allowEnvironmentFallback, but prefer exact.
       let isDemo: boolean | undefined;
@@ -112,12 +121,13 @@ export const useCtraderLiveBalance = (
       } catch {
         /* account list is best-effort; getTrader falls back across envs */
       }
+      if (!isCurrent()) return;
       try {
         const trader = await svc.getTrader(numericId, isDemo ?? true);
         const balance = trader && trader.balance !== undefined ? Number(trader.balance) : NaN;
         const equity = trader && trader.equity !== undefined ? Number(trader.equity) : null;
         if (!Number.isFinite(balance)) return;
-        if (cancelled) return;
+        if (!isCurrent()) return;
         writeCachedCtraderBalance(numericId, balance, typeof equity === 'number' && Number.isFinite(equity) ? equity : undefined);
         setState({
           balance,
@@ -126,11 +136,9 @@ export const useCtraderLiveBalance = (
         });
       } catch {
         /* offline / expired token: keep the cached snapshot */
-      } finally {
-        if (!cancelled) setIsLoading(false);
       }
     } finally {
-      void cancelled;
+      if (isCurrent()) setIsLoading(false);
     }
   }, [normalized]);
 
@@ -160,6 +168,7 @@ export const useCtraderLiveBalance = (
     window.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('ctrader_auth_logout', onLogout);
     return () => {
+      fetchSeqRef.current += 1;
       window.clearInterval(intervalId);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('visibilitychange', onVisibility);

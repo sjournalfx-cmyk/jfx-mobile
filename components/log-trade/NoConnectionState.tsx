@@ -28,6 +28,43 @@ const CardGlow = ({ background }: { background: string }) => (
   />
 );
 
+/** Real brand logos featured on the broker / prop-firm cards (same files the drawers use). */
+const FEATURED_BROKER_LOGOS = [
+  { name: 'Deriv', src: '/brokers/ctrader/deriv.png' },
+  { name: 'IC Markets', src: '/brokers/ctrader/icmarkets.png' },
+  { name: 'Pepperstone', src: '/brokers/ctrader/pepperstone.png' },
+  { name: 'FxPro', src: '/brokers/ctrader/fxpro.png' },
+  { name: 'Fusion Markets', src: '/brokers/ctrader/fusionmarkets.png' },
+];
+
+const FEATURED_PROP_FIRM_LOGOS = [
+  { name: 'FTMO', src: '/prop-firms/ftmo.png' },
+  { name: 'Funding Pips', src: '/prop-firms/fundingpips.png' },
+  { name: 'The5ers', src: '/prop-firms/the5ers.png' },
+  { name: 'FundedNext', src: '/prop-firms/fundednext.png' },
+];
+
+/** Small logo tile with the same initials fallback the drawers use on image error. */
+const FeaturedLogo: React.FC<{ name: string; src: string }> = ({ name, src }) => {
+  const [failed, setFailed] = useState(false);
+  return (
+    <span className="flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-md">
+      {failed ? (
+        <span className="text-[10px] font-black text-[#FF4F00]">{name.slice(0, 2).toUpperCase()}</span>
+      ) : (
+        <img
+          src={src}
+          alt=""
+          aria-hidden
+          loading="lazy"
+          className="h-full w-full object-contain"
+          onError={() => setFailed(true)}
+        />
+      )}
+    </span>
+  );
+};
+
 interface ConnectionCardProps {
   icon: React.ReactNode;
   title: string;
@@ -35,6 +72,9 @@ interface ConnectionCardProps {
   glow: string;
   onClick: () => void;
   opensSheet?: boolean;
+  /** Real brand logos shown as a strip under the description (decorative; card still opens the drawer). */
+  logos?: { name: string; src: string }[];
+  moreLabel?: string;
 }
 
 const ConnectionCard: React.FC<ConnectionCardProps> = ({
@@ -44,6 +84,8 @@ const ConnectionCard: React.FC<ConnectionCardProps> = ({
   glow,
   onClick,
   opensSheet = false,
+  logos,
+  moreLabel,
 }) => (
   <button
     type="button"
@@ -59,6 +101,16 @@ const ConnectionCard: React.FC<ConnectionCardProps> = ({
         <span className="mt-1 block text-sm leading-relaxed text-zinc-400">{description}</span>
       </span>
     </span>
+    {logos && logos.length > 0 && (
+      <span className="relative mt-4 flex flex-wrap items-center gap-2">
+        {logos.map((logo) => (
+          <FeaturedLogo key={logo.name} name={logo.name} src={logo.src} />
+        ))}
+        {moreLabel && (
+          <span className="ml-1 text-[11px] font-semibold tracking-wide text-zinc-500">{moreLabel}</span>
+        )}
+      </span>
+    )}
   </button>
 );
 
@@ -107,6 +159,8 @@ export const NoConnectionState: React.FC<NoConnectionStateProps> = ({ onConnect,
               glow={ORANGE_GLOW}
               onClick={() => setOpenSheet('brokers')}
               opensSheet
+              logos={FEATURED_BROKER_LOGOS}
+              moreLabel="+49 more"
             />
 
             <ConnectionCard
@@ -116,6 +170,8 @@ export const NoConnectionState: React.FC<NoConnectionStateProps> = ({ onConnect,
               glow={ORANGE_GLOW}
               onClick={() => setOpenSheet('prop-firms')}
               opensSheet
+              logos={FEATURED_PROP_FIRM_LOGOS}
+              moreLabel="+29 more"
             />
 
             <div className="flex items-center gap-3 py-1" aria-hidden>

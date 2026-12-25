@@ -1,6 +1,11 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
+import { initJfxStatsWasm } from './lib/jfxStats';
+
+// Stats/PnL maths runs on the Rust/WASM `jfx_stats` crate from the first
+// render (gated below). The TS implementations remain only as a fallback
+// if WASM fails to load or the bounded wait times out (identical results).
 
 // Renders any boot/render crash on-screen instead of a blank screen, so
 // device users can report the underlying error (no WebView console needed).
@@ -42,10 +47,18 @@ if (!rootElement) {
 }
 
 const root = ReactDOM.createRoot(rootElement);
-root.render(
-  <React.StrictMode>
-    <ErrorBoundary>
-      <App />
-    </ErrorBoundary>
-  </React.StrictMode>
-);
+const renderApp = () => {
+  root.render(
+    <React.StrictMode>
+      <ErrorBoundary>
+        <App />
+      </ErrorBoundary>
+    </React.StrictMode>
+  );
+};
+// Gate first paint on WASM init (bounded wait so a slow/blocked load can
+// never hang the app); fallbacks inside the facades cover timeout/failure.
+void Promise.race([
+  initJfxStatsWasm(),
+  new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+]).finally(renderApp);

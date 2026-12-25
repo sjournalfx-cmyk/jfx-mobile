@@ -60,6 +60,7 @@ export const useLiveCandles = (
   const barsRef = useRef<Candle[]>([]);
   const flushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadSeq = useRef(0);
+  const historyLoadedAtRef = useRef(0);
   const [isLoadingOlder, setIsLoadingOlder] = useState(false);
   const loadingOlderRef = useRef(false);
   const hasMoreOlderRef = useRef(true);
@@ -87,20 +88,24 @@ export const useLiveCandles = (
     }
     setIsLoading(true);
     setError(null);
+    historyLoadedAtRef.current = 0;
     hasMoreOlderRef.current = true;
     try {
       const svc = await import('../services/ctraderService');
       if (loadSeq.current !== seq) return;
       const data = await svc.fetchCtraderCandles(
-        validAccountId, symbolName, timeframe, HISTORY_COUNT, isDemo
+        validAccountId, symbolName, timeframe, HISTORY_COUNT, isDemo, 3, undefined, undefined, validSymbolId ?? undefined
       );
       if (loadSeq.current !== seq) return;
       const clean = Array.isArray(data) ? data : [];
       barsRef.current = clean.slice(-MAX_HISTORY_BARS);
       setBars(barsRef.current);
+      historyLoadedAtRef.current = Date.now();
       if (clean.length === 0) setError('No candles returned for this symbol.');
     } catch (e: any) {
       if (loadSeq.current !== seq) return;
+      barsRef.current = [];
+      setBars([]);
       setError(e?.message || 'Failed to load chart.');
     } finally {
       if (loadSeq.current === seq) setIsLoading(false);
@@ -118,14 +123,17 @@ export const useLiveCandles = (
     if (loadingOlderRef.current || !hasMoreOlderRef.current) return 0;
     const oldest = barsRef.current[0];
     if (!oldest) return 0;
+    const seq = loadSeq.current;
     loadingOlderRef.current = true;
     setIsLoadingOlder(true);
     try {
       const svc = await import('../services/ctraderService');
+      if (loadSeq.current !== seq) return 0;
       const older = await svc.fetchCtraderCandles(
         validAccountId, symbolName, timeframe, OLDER_CHUNK, isDemo, 1,
-        undefined, Number(oldest.time) * 1000
+        undefined, Number(oldest.time) * 1000, validSymbolId ?? undefined
       );
+      if (loadSeq.current !== seq) return 0;
       const clean = (Array.isArray(older) ? older : []).filter(
         (b) => Number.isFinite(Number(b?.time)) && Number(b.time) < Number(oldest.time)
       );
@@ -140,8 +148,10 @@ export const useLiveCandles = (
     } catch {
       return 0;
     } finally {
-      loadingOlderRef.current = false;
-      setIsLoadingOlder(false);
+      if (loadSeq.current === seq) {
+        loadingOlderRef.current = false;
+        setIsLoadingOlder(false);
+      }
     }
   }, [validAccountId, validSymbolId, symbolName, timeframe, isDemo]);
 
@@ -202,12 +212,15 @@ export const useLiveCandles = (
       const tfSec = LIVE_TF_SECONDS[String(timeframe || 'H1').toUpperCase()] || 3600;
       if (Date.now() / 1000 - Number(last.time) <= tfSec) return;
       void (async () => {
+        const seq = loadSeq.current;
         try {
           const svc = await import('../services/ctraderService');
+          if (loadSeq.current !== seq) return;
           const tail = await svc.fetchCtraderCandles(
             validAccountId, symbolName, timeframe, HISTORY_COUNT, isDemo,
-            1, Number(last.time) * 1000
+            1, Number(last.time) * 1000, undefined, validSymbolId ?? undefined
           );
+          if (loadSeq.current !== seq) return;
           if (Array.isArray(tail) && tail.length > 0) {
             barsRef.current = mergeHistory(barsRef.current, tail, MAX_HISTORY_BARS);
             setBars(barsRef.current);
@@ -218,7 +231,7 @@ export const useLiveCandles = (
       })();
     }, TOPUP_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [validAccountId, symbolName, timeframe, isDemo]);
+  }, [validAccountId, validSymbolId, symbolName, timeframe, isDemo]);
 
   // Re-evaluate staleness on a slow cadence so the badge flips without ticks.
   useEffect(() => {
@@ -227,9 +240,10 @@ export const useLiveCandles = (
   }, []);
 
   void staleTick;
-  // No ticks yet (history just loaded) is not stale — staleness only
-  // applies once the tail has ticked at least once.
-  const isStale = lastTickAt !== 0 && Date.now() - lastTickAt > staleAfterMs(timeframe);
+  // Flip stale once either the last tick or the initial history load ages
+  // past the timeframe freshness window (catches silent dead streams too).
+  const freshnessAnchor = Math.max(lastTickAt, historyLoadedAtRef.current);
+  const isStale = freshnessAnchor !== 0 && Date.now() - freshnessAnchor > staleAfterMs(timeframe);
 
   return { bars, isLoading, error, lastTickAt, isStale, reload: loadHistory, loadOlderBars, isLoadingOlder };
 };

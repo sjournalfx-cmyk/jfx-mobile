@@ -41,6 +41,18 @@ export const getCtraderLiveSnapshot = (
   return cache.get(keyFor(ctidAccountId, isDemo)) ?? null;
 };
 
+const NETWORK_ERROR_RE =
+  /unable to resolve host|unknownhost|no address associated|failed to connect|sockettimeout|connection reset|network is unreachable|failed to fetch|load failed|networkerror|eofexception/i;
+
+const formatLiveError = (raw: unknown): { message: string; isTransient: boolean } => {
+  const msg = String((raw as any)?.message || raw || '').trim();
+  if (!msg) return { message: 'Could not refresh account.', isTransient: false };
+  if (NETWORK_ERROR_RE.test(msg)) {
+    return { message: 'Connection interrupted — retrying…', isTransient: true };
+  }
+  return { message: msg, isTransient: false };
+};
+
 export const refreshCtraderLive = (
   ctidAccountId: number,
   isDemo: boolean,
@@ -55,27 +67,39 @@ export const refreshCtraderLive = (
     if (force) svc.invalidateReconcileCache(ctidAccountId);
 
     let loadError: string | null = null;
+    let isTransientError = false;
     const [accounts, trader, snapshot] = await Promise.all([
       svc.getAccountsCached().catch(() => [] as any[]),
       svc.getTrader(ctidAccountId, isDemo).catch(() => null),
       svc.getReconcileSnapshot(ctidAccountId, isDemo).catch((e: any) => {
-        loadError = e?.message || 'Could not refresh account.';
+        const formatted = formatLiveError(e);
+        loadError = formatted.message;
+        isTransientError = formatted.isTransient;
         return null;
       }),
     ]);
 
     const prev = cache.get(key);
+    const hasExistingData = Boolean(prev && (prev.account || prev.trader || prev.positions.length > 0 || prev.orders.length > 0));
     const account =
       (accounts || []).find(
         (a: any) => Number(a.ctidTraderAccountId) === Number(ctidAccountId)
       ) ?? prev?.account ?? null;
+
+    // Don't replace healthy on-screen positions/balance with a noisy error banner
+    // on a single transient DNS/network hiccup.
+    const nextError = snapshot
+      ? null
+      : isTransientError && hasExistingData
+        ? null
+        : loadError ?? prev?.error ?? null;
 
     const next: CtraderLiveSnapshot = {
       account,
       trader: trader ?? prev?.trader ?? null,
       positions: snapshot ? snapshot.positions : prev?.positions ?? [],
       orders: snapshot ? snapshot.orders : prev?.orders ?? [],
-      error: snapshot ? null : loadError ?? prev?.error ?? null,
+      error: nextError,
       updatedAt: Date.now(),
     };
 
@@ -180,6 +204,15 @@ export const useCtraderLive = (
 
 if (typeof window !== 'undefined') {
   window.addEventListener('ctrader_auth_logout', () => {
+    for (const stop of pollers.values()) {
+      try {
+        stop();
+      } catch {
+        /* ignore cleanup error */
+      }
+    }
+    pollers.clear();
+    inflight.clear();
     cache.clear();
     listeners.forEach((_set, key) => emit(key));
   });

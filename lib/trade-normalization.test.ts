@@ -88,4 +88,39 @@ describe('normalizeTrade', () => {
     expect(normalizedWin.result).toBe('Win');
     expect(normalizedWin.pnl).toBe(100);
   });
+
+  it('preserves explicit assetType when provided', () => {
+    const normalized = normalizeTrade({
+      id: '5',
+      pair: 'US100',
+      assetType: 'Indices',
+      date: '2026-04-21',
+      time: '10:00',
+      direction: 'Long',
+      entryPrice: 20000,
+      exitPrice: 20010,
+      lots: 1,
+      result: 'Win',
+      pnl: 100,
+    });
+    expect(normalized.assetType).toBe('Indices');
+  });
+
+  it('zeroes pnl for manual BE trades when preserveProvidedPnl is false', () => {
+    const normalized = normalizeTrade({
+      id: '6',
+      pair: 'EURUSD',
+      assetType: 'Forex',
+      date: '2026-04-21',
+      time: '10:00',
+      direction: 'Long',
+      entryPrice: 1.1,
+      exitPrice: 1.101,
+      lots: 1,
+      result: 'BE',
+      pnl: 100,
+    }, {}, { preserveProvidedPnl: false });
+    expect(normalized.result).toBe('BE');
+    expect(normalized.pnl).toBe(0);
+  });
 });

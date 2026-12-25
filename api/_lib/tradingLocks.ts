@@ -194,11 +194,11 @@ export function startOfDayMs(dayKey: string, tz: string): number {
 
 export type LockVerdict =
   | { allowed: true }
-  | { allowed: false; rule: 'pairWhitelist' | 'maxTrades' | 'lotGuard'; message: string };
+  | { allowed: false; rule: 'pairWhitelist' | 'maxTrades' | 'lotGuard'; message: string; reason?: 'count_unavailable' };
 
 export function evaluateLocks(
   locks: PortfolioLocks | null | undefined,
-  input: { symbolId: number | null; volumeLots: number; fillsToday: number },
+  input: { symbolId: number | null; volumeLots: number; fillsToday: number | null },
   now = Date.now()
 ): LockVerdict {
   const doc = normalizeLockDoc(locks, now);
@@ -213,6 +213,14 @@ export function evaluateLocks(
 
   if (isRuleActive(doc.maxTrades, now)) {
     const max = Math.max(1, Math.floor(Number(doc.maxTrades?.maxPerDay) || 1));
+    if (input.fillsToday === null || input.fillsToday === undefined || !Number.isFinite(Number(input.fillsToday))) {
+      return {
+        allowed: false,
+        rule: 'maxTrades',
+        reason: 'count_unavailable',
+        message: "Couldn't confirm today's trade count. Try again in a moment.",
+      };
+    }
     if (input.fillsToday >= max) {
       return { allowed: false, rule: 'maxTrades', message: `Daily limit reached (${input.fillsToday}/${max}) — resets 00:00.` };
     }
@@ -222,6 +230,9 @@ export function evaluateLocks(
     const vol = Number(input.volumeLots);
     const min = doc.lotGuard?.minLots !== undefined ? Number(doc.lotGuard.minLots) : undefined;
     const max = doc.lotGuard?.maxLots !== undefined ? Number(doc.lotGuard.maxLots) : undefined;
+    if (min !== undefined && max !== undefined && Number.isFinite(min) && Number.isFinite(max) && min > max) {
+      return { allowed: false, rule: 'lotGuard', message: 'Lot limits are invalid (min above max). Fix them in Trading Locks.' };
+    }
     if ((min !== undefined && Number.isFinite(min) && vol < min) || (max !== undefined && Number.isFinite(max) && vol > max)) {
       return { allowed: false, rule: 'lotGuard', message: `Lot size ${Number.isFinite(vol) ? vol : '?'} is outside the allowed range.` };
     }
@@ -548,16 +559,26 @@ export async function countOpensToday(
         })
         .catch(() => ({ deal: [] })),
     ]);
-    const openNow = ((rec as any)?.position || []).filter((p: any) => {
+    const seenPositions = new Set<string>();
+    let unnamedCount = 0;
+    for (const p of ((rec as any)?.position || [])) {
       const ts = p?.tradeData?.openTimestamp;
       const t = typeof ts === 'number' ? ts : Date.parse(String(ts ?? ''));
-      return Number.isFinite(t) && dayKeyInTz(t, tz) === today;
-    }).length;
-    const opened = (((dealsRes as any)?.deal) || []).filter((d: any) => {
+      if (Number.isFinite(t) && dayKeyInTz(t, tz) === today) {
+        const pid = p?.positionId ?? p?.tradeData?.positionId;
+        if (pid !== undefined && pid !== null && String(pid) !== '') seenPositions.add(String(pid));
+        else unnamedCount += 1;
+      }
+    }
+    for (const d of (((dealsRes as any)?.deal) || [])) {
       const t = dealOpenTime(d);
-      return t !== null && dayKeyInTz(t, tz) === today;
-    }).length;
-    return openNow + opened;
+      if (t === null || dayKeyInTz(t, tz) !== today) continue;
+      // Deduplicate by positionId so open+close pairs and partial closes each count once.
+      const pid = d?.positionId ?? d?.tradeData?.positionId ?? d?.closePositionDetail?.positionId;
+      if (pid !== undefined && pid !== null && String(pid) !== '') seenPositions.add(String(pid));
+      else unnamedCount += 1;
+    }
+    return seenPositions.size + unnamedCount;
   } catch (e) {
     console.warn('[locks] opens count failed (fail-open):', (e as Error)?.message);
     return null;

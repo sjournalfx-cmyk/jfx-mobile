@@ -44,8 +44,25 @@ const QuickLogModal: React.FC<QuickLogModalProps> = ({ isOpen, onClose, onSave, 
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.pair || !formData.entryPrice) {
-      addToast({ type: 'warning', title: 'Missing details', message: 'Enter a pair and entry price to save a quick trade.', duration: 4000 });
+    const pair = formData.pair.trim().toUpperCase();
+    const entryPrice = parseFloat(formData.entryPrice);
+    const lots = formData.lots === '' ? 0 : parseFloat(formData.lots);
+    const stopLoss = formData.stopLoss === '' ? 0 : parseFloat(formData.stopLoss);
+    const takeProfit = formData.takeProfit === '' ? 0 : parseFloat(formData.takeProfit);
+    if (!pair) {
+      addToast({ type: 'warning', title: 'Missing pair', message: 'Enter a trading pair or symbol to save a quick trade.', duration: 4000 });
+      return;
+    }
+    if (!Number.isFinite(entryPrice) || entryPrice <= 0) {
+      addToast({ type: 'warning', title: 'Invalid entry price', message: 'Enter an entry price greater than 0.', duration: 4000 });
+      return;
+    }
+    if (!Number.isFinite(lots) || lots <= 0) {
+      addToast({ type: 'warning', title: 'Invalid lot size', message: 'Enter a lot size greater than 0.', duration: 4000 });
+      return;
+    }
+    if (!Number.isFinite(stopLoss) || stopLoss < 0 || !Number.isFinite(takeProfit) || takeProfit < 0) {
+      addToast({ type: 'warning', title: 'Invalid risk levels', message: 'Stop loss and take profit cannot be negative.', duration: 4000 });
       return;
     }
     if (saveInFlightRef.current) {
@@ -61,15 +78,15 @@ const QuickLogModal: React.FC<QuickLogModalProps> = ({ isOpen, onClose, onSave, 
       try {
         newTrade = normalizeTrade({
         id: newClientId(),
-        pair: formData.pair.toUpperCase(),
+        pair,
         assetType: formData.assetType,
         date: sast.date,
         time: sast.time,
         direction: formData.direction,
-        entryPrice: parseFloat(formData.entryPrice),
-        stopLoss: parseFloat(formData.stopLoss) || 0,
-        takeProfit: parseFloat(formData.takeProfit) || 0,
-        lots: parseFloat(formData.lots) || 0,
+        entryPrice,
+        stopLoss,
+        takeProfit,
+        lots,
         result: formData.result,
         pnl: 0,
         rr: 0,
@@ -188,6 +205,8 @@ const QuickLogModal: React.FC<QuickLogModalProps> = ({ isOpen, onClose, onSave, 
               <input
                 required
                 type="number"
+                inputMode="decimal"
+                min="0"
                 step="any"
                 className={`w-full px-4 py-2.5 rounded-lg border outline-none text-sm font-mono ${
                   isDarkMode ? 'bg-black border-zinc-800 focus:border-[#FF4F00]' : 'bg-slate-50 border-slate-200 focus:border-[#FF4F00]'
@@ -201,7 +220,9 @@ const QuickLogModal: React.FC<QuickLogModalProps> = ({ isOpen, onClose, onSave, 
               <label className="block text-[10px] font-black uppercase tracking-widest mb-1.5 opacity-40">Lots</label>
               <input
                 type="number"
-                step="0.01"
+                inputMode="decimal"
+                min="0.01"
+                step="any"
                 className={`w-full px-4 py-2.5 rounded-lg border outline-none text-sm font-mono ${
                   isDarkMode ? 'bg-black border-zinc-800 focus:border-[#FF4F00]' : 'bg-slate-50 border-slate-200 focus:border-[#FF4F00]'
                 }`}
@@ -217,6 +238,8 @@ const QuickLogModal: React.FC<QuickLogModalProps> = ({ isOpen, onClose, onSave, 
               <label className="block text-[10px] font-black uppercase tracking-widest mb-1.5 opacity-40 text-rose-500">Stop Loss</label>
               <input
                 type="number"
+                inputMode="decimal"
+                min="0"
                 step="any"
                 className={`w-full px-4 py-2.5 rounded-lg border outline-none text-sm font-mono ${
                   isDarkMode ? 'bg-black border-zinc-800 focus:border-rose-500' : 'bg-slate-50 border-slate-200 focus:border-rose-500'
@@ -230,6 +253,8 @@ const QuickLogModal: React.FC<QuickLogModalProps> = ({ isOpen, onClose, onSave, 
               <label className="block text-[10px] font-black uppercase tracking-widest mb-1.5 opacity-40 text-teal-500">Take Profit</label>
               <input
                 type="number"
+                inputMode="decimal"
+                min="0"
                 step="any"
                 className={`w-full px-4 py-2.5 rounded-lg border outline-none text-sm font-mono ${
                   isDarkMode ? 'bg-black border-zinc-800 focus:border-teal-500' : 'bg-slate-50 border-slate-200 focus:border-teal-500'

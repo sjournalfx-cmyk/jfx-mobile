@@ -7,6 +7,7 @@ import { supabase } from '../lib/supabase';
 import { normalizeThemePreference } from '../lib/theme';
 import { normalizePlan } from '../lib/constants';
 import { setDefaultTimezone, getDefaultTimezone } from '../lib/timeUtils';
+import { clearDisciplineLocalData } from '../lib/tradingLocks';
 
 const AUTH_BOOT_TIMEOUT_MS = 8000;
 const PROFILE_CACHE_KEY = 'jfx_profile_cache';
@@ -71,8 +72,18 @@ export const useAuth = () => {
   const [userEmail, setUserEmail] = useState<string>('');
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [isInitialLoading, setIsInitialLoading] = useState(true);
+  // True while a profile fetch is in flight. The auth listener marks the
+  // user authenticated before the profile lands; without this gate the
+  // onboarding screen flashes on login (profile is null, cache was cleared
+  // at logout). Sequenced so concurrent loads (listener + onLogin) don't
+  // clear the flag early.
+  const [isProfileLoading, setIsProfileLoading] = useState(false);
+  const profileLoadSeq = useRef(0);
 
   const loadUserData = async (userId: string) => {
+    const seq = ++profileLoadSeq.current;
+    const isCurrent = () => seq === profileLoadSeq.current;
+    setIsProfileLoading(true);
     try {
       const { data: profile } = await authService.getProfile(userId);
       let mappedProfile: UserProfile | null = null;
@@ -113,8 +124,20 @@ export const useAuth = () => {
           mappedProfile.timezone = userTz;
         }
 
-        setUserProfile(mappedProfile);
-        cacheProfile(mappedProfile);
+        // Guard stale loads (sign-out / account switch / newer load started):
+        // only the latest load may publish profile state.
+        if (isCurrent()) {
+          setUserProfile(mappedProfile);
+          cacheProfile(mappedProfile);
+        }
+      } else {
+        // No profile row / fetch came back empty (timeout, offline): fall
+        // back to the last-known onboarded profile for this device instead
+        // of dropping to onboarding. Genuine new users have no cache entry,
+        // so they still land on onboarding once loading settles.
+        const cached = readCachedProfile();
+        if (cached && isCurrent()) setUserProfile(cached);
+        return cached;
       }
       return mappedProfile;
     } catch (error) {
@@ -122,7 +145,11 @@ export const useAuth = () => {
       // Profile fetch failed mid-session (offline / Supabase hiccup): keep
       // the app running on the last known onboarded profile instead of
       // dropping state and re-entering onboarding.
-      return readCachedProfile();
+      const cached = readCachedProfile();
+      if (cached && isCurrent()) setUserProfile(cached);
+      return cached;
+    } finally {
+      if (isCurrent()) setIsProfileLoading(false);
     }
   };
 
@@ -150,13 +177,24 @@ export const useAuth = () => {
   useEffect(() => {
     initApp();
 
+    let lastUserId: string | null = null;
     const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, session) => {
       if (session?.user && (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED')) {
+        // Account switch without an intervening sign-out (expired session ->
+        // different user): wipe the previous user's discipline caches first.
+        if (lastUserId && lastUserId !== session.user.id) {
+          try { clearDisciplineLocalData(); } catch { /* storage blocked */ }
+        }
+        lastUserId = session.user.id;
         setUserId(session.user.id);
         setUserEmail(session.user.email || '');
         setIsAuthenticated(true);
         void loadUserData(session.user.id);
       } else if (event === 'SIGNED_OUT') {
+        lastUserId = null;
+        profileLoadSeq.current += 1;
+        setIsProfileLoading(false);
+        try { clearDisciplineLocalData(); } catch { /* storage blocked */ }
         setIsAuthenticated(false);
         setUserProfile(null);
         setUserId(null);
@@ -223,6 +261,7 @@ export const useAuth = () => {
     userEmail,
     isAuthenticated,
     isInitialLoading,
+    isProfileLoading,
     handleLogout,
     handleOnboardingComplete,
     handleUpdateProfile,

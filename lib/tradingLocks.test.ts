@@ -19,6 +19,10 @@ import {
   pairCountLabel,
   pendingChangeDescription,
   pendingChangeElapsed,
+  bumpLockStat,
+  clearDisciplineLocalData,
+  pruneLockLocalStorage,
+  readLockStats,
   readPortfolioLocks,
   unlockMsRemaining,
   writePortfolioLocks,
@@ -332,5 +336,35 @@ describe('lock change notifications', () => {
     markLockChangeNotified(key);
     expect(hasNotifiedLockChange(key)).toBe(true);
     expect(hasNotifiedLockChange(lockChangeDedupeKey('p2', 'maxTrades', elapsed()))).toBe(false);
+  });
+
+  it('prunes stale stats/notified keys but keeps recent ones', () => {
+    const today = dayKeyInTz(Date.now());
+    bumpLockStat('p1', today, 'blocks');
+    const oldDay = dayKeyInTz(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    localStorage.setItem(`jfx_lock_stats_p1_${oldDay}`, '{"blocks":9,"fills":0}');
+    const oldKey = lockChangeDedupeKey('p1', 'maxTrades', new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString());
+    localStorage.setItem(oldKey, 'x');
+    const freshKey = lockChangeDedupeKey('p1', 'lotGuard', new Date().toISOString());
+    localStorage.setItem(freshKey, 'x');
+    pruneLockLocalStorage();
+    expect(readLockStats('p1', today).blocks).toBe(1);
+    expect(localStorage.getItem(`jfx_lock_stats_p1_${oldDay}`)).toBeNull();
+    expect(localStorage.getItem(oldKey)).toBeNull();
+    expect(localStorage.getItem(freshKey)).not.toBeNull();
+  });
+
+  it('clearDisciplineLocalData wipes locks, checklist and stats keys', () => {
+    writePortfolioLocks('p1', blankPortfolioLocks());
+    bumpLockStat('p1', dayKeyInTz(Date.now()), 'fills');
+    localStorage.setItem('jfx_checklist_templates', '[]');
+    localStorage.setItem('jfx_active_checklist_template', '"x"');
+    localStorage.setItem('unrelated_key', 'keep');
+    clearDisciplineLocalData();
+    expect(localStorage.getItem('jfx_trading_locks_v1')).toBeNull();
+    expect(localStorage.getItem('jfx_checklist_templates')).toBeNull();
+    expect(localStorage.getItem('jfx_active_checklist_template')).toBeNull();
+    expect(localStorage.getItem('unrelated_key')).toBe('keep');
+    expect(readLockStats('p1', dayKeyInTz(Date.now()))).toEqual({ blocks: 0, fills: 0 });
   });
 });

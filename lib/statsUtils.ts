@@ -1,6 +1,7 @@
 import { Trade } from '../types';
 import { calculatePnLAtPrice } from './trade-calculations';
 import { getCompletedTrades, sortTradesChronologically } from './analyticsUtils';
+import { jfxStatsWasm } from './jfxStats';
 
 const toFiniteNumber = (value: unknown, fallback = 0): number => {
   const n = typeof value === 'number' ? value : Number(value);
@@ -12,7 +13,7 @@ const safeDateKey = (date: string | undefined): string | null => {
   return /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : null;
 };
 
-export const calculateStats = (trades: Trade[]) => {
+const calculateStatsTs = (trades: Trade[]) => {
   const safeTrades = getCompletedTrades(trades || []);
   const wins = safeTrades.filter(t => t.result === 'Win');
   const losses = safeTrades.filter(t => t.result === 'Loss');
@@ -227,4 +228,103 @@ export const calculateStats = (trades: Trade[]) => {
       return Number.isFinite(sl) && sl > 0;
     }).length,
   };
+};
+
+/**
+ * Canonical `calculateStats`: delegates to the Rust/WASM `jfx_stats` crate
+ * once initialised (see lib/jfxStats.ts), otherwise uses the TS
+ * implementation above. Both produce identical results (parity-tested).
+ */
+export const calculateStats = (trades: Trade[]) => {
+  const wasm = jfxStatsWasm();
+  if (wasm) {
+    try {
+      return wasm.calculateStats(trades as any) as ReturnType<typeof calculateStatsTs>;
+    } catch {
+      // fall through to the TS implementation
+    }
+  }
+  return calculateStatsTs(trades);
+};
+
+/** Shape of the Dashboard quick-stats memo (totalPnL + string profit factor). */
+export interface DashboardSummaryResult {
+  totalPnL: number;
+  numWins: number;
+  numLosses: number;
+  winRate: number;
+  profitFactor: string;
+}
+
+const dashboardSummaryTs = (trades: Trade[]): DashboardSummaryResult => {
+  const list = trades || [];
+  const totalPnL = list.reduce((acc, t) => acc + (Number.isFinite(Number(t.pnl)) ? Number(t.pnl) : 0), 0);
+  const wins = list.filter(t => t.result === 'Win');
+  const losses = list.filter(t => t.result === 'Loss');
+  const grossProfit = wins.reduce((acc, t) => acc + toFiniteNumber(t.pnl, 0), 0);
+  const grossLoss = Math.abs(losses.reduce((acc, t) => acc + toFiniteNumber(t.pnl, 0), 0));
+  const profitFactor = grossLoss > 0 ? (grossProfit / grossLoss).toFixed(2) : (grossProfit > 0 ? '9.9' : '0.00');
+  // winRate denominator is ALL passed trades (incl. BE/Pending), matching
+  // the Rust port; Dashboard itself only consumes totalPnL/profitFactor.
+  return {
+    totalPnL,
+    numWins: wins.length,
+    numLosses: losses.length,
+    winRate: list.length > 0 ? parseFloat(((wins.length / list.length) * 100).toFixed(1)) : 0,
+    profitFactor,
+  };
+};
+
+/** Dashboard quick-stats memo, WASM-preferred (see calculateStats). */
+export const dashboardSummary = (trades: Trade[]): DashboardSummaryResult => {
+  const wasm = jfxStatsWasm();
+  if (wasm) {
+    try { return wasm.dashboardSummary(trades as any) as DashboardSummaryResult; } catch { /* TS fallback */ }
+  }
+  return dashboardSummaryTs(trades);
+};
+
+const equityCurveTs = (trades: Trade[]): number[] => {
+  let cumulative = 0;
+  const data = [0];
+  sortTradesChronologically(trades || []).forEach(t => {
+    cumulative += Number.isFinite(Number(t.pnl)) ? Number(t.pnl) : 0;
+    data.push(cumulative);
+  });
+  return data;
+};
+
+/** Dashboard equity-curve memo, WASM-preferred. */
+export const equityCurve = (trades: Trade[]): number[] => {
+  const wasm = jfxStatsWasm();
+  if (wasm) {
+    try { return wasm.equityCurve(trades as any); } catch { /* TS fallback */ }
+  }
+  return equityCurveTs(trades);
+};
+
+export interface CurrentStreakResult { count: number; type: 'Win' | 'Loss' }
+
+const currentStreakTs = (trades: Trade[]): CurrentStreakResult | null => {
+  if (!trades || trades.length === 0) return null;
+  const sorted = sortTradesChronologically([...trades]);
+  let count = 0;
+  let type: 'Win' | 'Loss' | null = null;
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const r = sorted[i].result;
+    if (r !== 'Win' && r !== 'Loss') break;
+    if (type === null) { type = r as 'Win' | 'Loss'; count = 1; }
+    else if (r === type) count++;
+    else break;
+  }
+  return type ? { count, type } : null;
+};
+
+/** Dashboard trailing-streak memo, WASM-preferred. */
+export const currentStreak = (trades: Trade[]): CurrentStreakResult | null => {
+  const wasm = jfxStatsWasm();
+  if (wasm) {
+    try { return wasm.currentStreak(trades as any) as CurrentStreakResult | null; } catch { /* TS fallback */ }
+  }
+  return currentStreakTs(trades);
 };

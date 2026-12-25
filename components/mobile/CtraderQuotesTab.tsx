@@ -7,7 +7,7 @@ import { useCtraderSpots } from '../../hooks/useCtraderSpots';
 import { useCtraderOpenPositions } from '../../hooks/useCtraderOpenPositions';
 import { computePositionStatusBySymbol, type PositionQuoteStatus } from '../../lib/ctraderPnl';
 import { useToast } from '../ui/Toast';
-import { isRuleActive, readPortfolioLocks } from '../../lib/tradingLocks';
+import { isRuleActive, normalizePortfolioLocks, readPortfolioLocks, writePortfolioLocks } from '../../lib/tradingLocks';
 
 interface CtraderQuotesTabProps {
   symbols: CtraderQuoteSymbol[];
@@ -34,15 +34,17 @@ const digitsFor = (symbol?: CtraderQuoteSymbol | null): number => {
   return 5;
 };
 
+const CTRADER_PRICE_SCALE = 100000;
+
 /**
  * MT5-style price: normal prefix + LARGE pip figures + superscript fractional
- * (e.g. 1.12|21|²). Wire integer normalized by digits first.
+ * (e.g. 1.12|21|²). ProtoOASpotEvent values are always scaled by 10^5.
  */
 const QuotePrice: React.FC<{ value?: number; digits: number; down: boolean }> = ({ value, digits, down }) => {
   if (value === undefined || !Number.isFinite(value)) {
     return <span className="text-[17px] font-black tabular-nums text-zinc-700">—</span>;
   }
-  const human = value / Math.pow(10, digits);
+  const human = value / CTRADER_PRICE_SCALE;
   if (!Number.isFinite(human)) {
     return <span className="text-[17px] font-black tabular-nums text-zinc-700">—</span>;
   }
@@ -67,7 +69,7 @@ const QuotePrice: React.FC<{ value?: number; digits: number; down: boolean }> = 
 const RangeLine: React.FC<{ lo?: number; hi?: number; digits: number }> = ({ lo, hi, digits }) => {
   if (lo === undefined || hi === undefined || !Number.isFinite(lo) || !Number.isFinite(hi)) return null;
   const fmt = (v: number) =>
-    (v / Math.pow(10, digits)).toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    (v / CTRADER_PRICE_SCALE).toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
   return (
     <span className="block text-right text-[10px] tabular-nums text-zinc-500 leading-tight mt-0.5">
       L: {fmt(lo)}&nbsp;&nbsp;H: {fmt(hi)}
@@ -256,9 +258,33 @@ export const CtraderQuotesTab: React.FC<CtraderQuotesTabProps> = ({
   const showReconnect = !!onReconnect && /access[_ ]denied|not authenticated|sign in again|signed out|session[\s\S]{0,40}expired|disconnected|reconnect ctrader/i.test(error || '');
 
   // Pair whitelist for this portfolio (greyed locked rows, never hidden).
+  // Cloud is source of truth; newest updatedAt wins over the local cache.
   const [whitelist, setWhitelist] = useState(() => readPortfolioLocks(portfolioId).pairWhitelist);
   React.useEffect(() => {
-    setWhitelist(readPortfolioLocks(portfolioId).pairWhitelist);
+    let alive = true;
+    const local = readPortfolioLocks(portfolioId);
+    setWhitelist(local.pairWhitelist);
+    if (!portfolioId) {
+      return () => { alive = false; };
+    }
+    void (async () => {
+      try {
+        const m = await import('../../services/dataService');
+        const remote = await m.dataService.loadPortfolioLocks(portfolioId);
+        if (!alive || !remote) return;
+        const currentLocal = readPortfolioLocks(portfolioId);
+        const remoteAt = Date.parse(remote.updatedAt || '') || 0;
+        const localAt = Date.parse(currentLocal.updatedAt || '') || 0;
+        if (remoteAt > localAt) {
+          const normalized = normalizePortfolioLocks(remote);
+          writePortfolioLocks(portfolioId, normalized);
+          setWhitelist(normalized.pairWhitelist);
+        }
+      } catch {
+        // Cloud unavailable: keep local cache.
+      }
+    })();
+    return () => { alive = false; };
   }, [portfolioId]);
   const whitelistActive = isRuleActive(whitelist);
   const isLockedSymbol = (id: number) =>
@@ -442,7 +468,7 @@ export const CtraderQuotesTab: React.FC<CtraderQuotesTabProps> = ({
           </div>
 
           {/* All pairs with add toggles */}
-          <div className="px-2 py-2 pb-28">
+          <div className="px-2 py-2 pb-28 space-y-1.5">
             {isLoading && symbols.length === 0 ? (
               <div className="py-10 text-center">
                 <p className="text-[13px] font-medium text-zinc-500">Loading symbols…</p>
@@ -513,7 +539,7 @@ export const CtraderQuotesTab: React.FC<CtraderQuotesTabProps> = ({
           </div>
 
           {/* My pairs */}
-          <div className="px-2 py-2 pb-28">
+          <div className="px-2 py-2 pb-28 space-y-1.5">
             {isLoading && symbols.length === 0 ? (
               <div className="py-10 text-center">
                 <p className="text-[13px] font-medium text-zinc-500">Loading symbols…</p>

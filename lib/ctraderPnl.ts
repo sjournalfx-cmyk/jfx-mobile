@@ -3,10 +3,16 @@
  * for cTrader open positions, matching MetaTrader 5 (MT5) live ticking behavior.
  */
 
+import { jfxStatsWasm } from './jfxStats';
+
 /**
  * Returns standard contract size (units per 1.0 lot) for a financial instrument.
  */
 export function getContractSize(symbolName: string): number {
+  const wasm = jfxStatsWasm();
+  if (wasm) {
+    try { return wasm.ctraderContractSize(String(symbolName ?? '')); } catch { /* TS fallback below */ }
+  }
   const clean = (symbolName || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (clean.includes('XAU') || clean.includes('GOLD')) return 100; // 100 oz per lot
   if (clean.includes('XAG') || clean.includes('SILVER')) return 5000; // 5,000 oz per lot
@@ -25,25 +31,69 @@ export function getContractSize(symbolName: string): number {
   return 100000;
 }
 
+/** ProtoOASpotEvent and ProtoOATrendbar prices are always scaled by 10^5. */
+export const CTRADER_PRICE_SCALE = 100000;
+
 /**
- * Normalizes raw wire price from cTrader ProtoOA (scaled integer) to a human floating price.
- * For example: EURUSD with digits=5: wire 108542 -> 1.08542.
- * If raw is already a floating point number (e.g. less than 1000 for standard forex, or already divided),
- * handles it gracefully.
+ * Normalizes raw wire price from cTrader ProtoOA (`ProtoOASpotEvent`) to a
+ * human floating price. ProtoOA always scales spot bid/ask by 100000 (10^5),
+ * regardless of the symbol's display digits.
  */
-export function toHumanPrice(raw: unknown, digits: number): number | undefined {
+export function toHumanPrice(raw: unknown, _digits: number = 5): number | undefined {
   if (raw === undefined || raw === null || raw === '') return undefined;
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) return undefined;
-  
-  // Wire prices in ProtoOASpotEvent are integers scaled by 10^digits.
-  // For example: EURUSD (digits=5) price 1.08542 is sent as 108542.
-  // JPY pairs (digits=3) price 152.350 is sent as 152350.
-  // If n is already small (e.g. n < 500 when digits >= 4), it might already be human float.
-  if (digits >= 4 && n < 500) {
-    return n;
+  return n / CTRADER_PRICE_SCALE;
+}
+
+function normalizePositionPrice(raw: unknown, digits: number): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  // ProtoOAPosition.price / currentPrice are normally human decimal doubles.
+  // Only unwrap legacy 10^5 wire integers when passed for 4-5 digit FX pairs.
+  if (digits >= 4 && n > 500) {
+    return n / CTRADER_PRICE_SCALE;
   }
-  return n / Math.pow(10, digits);
+  return n;
+}
+
+export interface LivePositionCalcOptions {
+  depositCurrency?: string;
+  /** Optional FX spot rates keyed by pair (e.g. `{ EURUSD: 1.08, USDJPY: 150 }`). */
+  fxRates?: Record<string, number>;
+}
+
+function resolveQuoteToDepositRate(
+  symbolName: string,
+  currentPrice: number,
+  options?: LivePositionCalcOptions
+): number | undefined {
+  const cleanSym = symbolName.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const quote = cleanSym.length >= 6 && /^[A-Z]{6}/.test(cleanSym) ? cleanSym.slice(3, 6) : 'USD';
+  const deposit = (options?.depositCurrency || 'USD').toUpperCase().replace(/[^A-Z]/g, '') || 'USD';
+  if (quote === deposit) return 1.0;
+
+  const rates = options?.fxRates;
+  if (rates) {
+    const direct = Number(rates[`${quote}${deposit}`]);
+    if (Number.isFinite(direct) && direct > 0) return direct;
+    const inverse = Number(rates[`${deposit}${quote}`]);
+    if (Number.isFinite(inverse) && inverse > 0) return 1 / inverse;
+  }
+
+  // Fallback to USD table only when deposit currency is USD (or no rate supplied).
+  if (deposit !== 'USD') return undefined;
+  if (cleanSym.endsWith('JPY')) {
+    const usdJpyRate = cleanSym.startsWith('USD') ? currentPrice : 150;
+    return usdJpyRate > 0 ? 1 / usdJpyRate : 1 / 150;
+  }
+  if (cleanSym.endsWith('CAD')) return 1 / 1.37;
+  if (cleanSym.endsWith('CHF')) return 1 / 0.88;
+  if (cleanSym.endsWith('GBP')) return 1.30;
+  if (cleanSym.endsWith('AUD')) return 0.65;
+  if (cleanSym.endsWith('NZD')) return 0.60;
+  return 1.0;
 }
 
 export interface LivePositionCalcResult {
@@ -76,17 +126,11 @@ export function calculateLivePositionProfit(
   },
   liveBidRaw?: number,
   liveAskRaw?: number,
-  digits: number = 5
+  digits: number = 5,
+  options?: LivePositionCalcOptions
 ): LivePositionCalcResult {
   const isBuy = String(pos.tradeSide || '').toLowerCase() === 'buy';
-  let openPrice = Number(pos.openPrice ?? 0);
-  if (digits >= 4 && openPrice > 500) {
-    openPrice = openPrice / Math.pow(10, digits);
-  } else if (digits === 3 && openPrice > 1000) {
-    openPrice = openPrice / Math.pow(10, digits);
-  } else if (digits === 2 && openPrice > 100000) {
-    openPrice = openPrice / Math.pow(10, digits);
-  }
+  const openPrice = normalizePositionPrice(pos.openPrice, digits) ?? 0;
 
   const volumeLots = Number(pos.volume ?? 0);
   const swap = Number(pos.swap ?? 0);
@@ -98,7 +142,7 @@ export function calculateLivePositionProfit(
 
   // Buy closes at Bid; Sell closes at Ask
   const fallbackRaw = pos.currentPrice ?? pos.openPrice;
-  const fallbackPrice = toHumanPrice(fallbackRaw, digits) ?? openPrice;
+  const fallbackPrice = normalizePositionPrice(fallbackRaw, digits) ?? openPrice;
   let currentPrice: number;
   if (isBuy) {
     currentPrice = currentBid ?? (currentAsk ? currentAsk : fallbackPrice);
@@ -117,30 +161,33 @@ export function calculateLivePositionProfit(
   // Real-time tick calculation if we have live quote and valid position info
   if (Number.isFinite(currentPrice) && Number.isFinite(openPrice) && openPrice > 0 && volumeLots > 0) {
     const symbolName = pos.symbol || '';
-    const contractSize = getContractSize(symbolName);
-    const cleanSym = symbolName.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const customRate = options?.fxRates || (options?.depositCurrency && options.depositCurrency.toUpperCase() !== 'USD')
+      ? resolveQuoteToDepositRate(symbolName, currentPrice, options)
+      : undefined;
+    const rateKnown = !(options?.depositCurrency && options.depositCurrency.toUpperCase() !== 'USD' && customRate === undefined);
 
-    // Conversion rate for quote currency to USD (deposit currency)
-    let quoteToDeposit = 1.0;
-    if (cleanSym.endsWith('JPY')) {
-      const usdJpyRate = cleanSym.startsWith('USD') ? currentPrice : 150;
-      quoteToDeposit = usdJpyRate > 0 ? 1 / usdJpyRate : 1 / 150;
-    } else if (cleanSym.endsWith('CAD')) {
-      quoteToDeposit = 1 / 1.37;
-    } else if (cleanSym.endsWith('CHF')) {
-      quoteToDeposit = 1 / 0.88;
-    } else if (cleanSym.endsWith('GBP')) {
-      quoteToDeposit = 1.30;
-    } else if (cleanSym.endsWith('AUD')) {
-      quoteToDeposit = 0.65;
-    } else if (cleanSym.endsWith('NZD')) {
-      quoteToDeposit = 0.60;
-    }
-
-    const calculatedGross = priceDelta * (volumeLots * contractSize) * quoteToDeposit;
-
-    if (currentBid !== undefined || currentAsk !== undefined) {
-      // If we have live quote ticks, use the real-time calculated gross profit
+    if (rateKnown && (currentBid !== undefined || currentAsk !== undefined)) {
+      const wasm = jfxStatsWasm();
+      let calculatedGross: number;
+      if (customRate !== undefined) {
+        if (wasm && typeof wasm.ctraderLiveGrossProfitWithRate === 'function') {
+          try {
+            calculatedGross = wasm.ctraderLiveGrossProfitWithRate(symbolName, isBuy, openPrice, currentPrice, volumeLots, customRate);
+          } catch {
+            calculatedGross = priceDelta * (volumeLots * getContractSize(symbolName)) * customRate;
+          }
+        } else {
+          calculatedGross = priceDelta * (volumeLots * getContractSize(symbolName)) * customRate;
+        }
+      } else {
+        const tsRate = resolveQuoteToDepositRate(symbolName, currentPrice) ?? 1.0;
+        calculatedGross = priceDelta * (volumeLots * getContractSize(symbolName)) * tsRate;
+        if (wasm) {
+          try {
+            calculatedGross = wasm.ctraderLiveGrossProfit(symbolName, isBuy, openPrice, currentPrice, volumeLots);
+          } catch { /* TS fallback above */ }
+        }
+      }
       liveProfit = calculatedGross;
     }
   }
@@ -233,7 +280,10 @@ export function computePositionStatusBySymbol(
         const calc = calculateLivePositionProfit(pos, quote.bid, quote.ask, digits);
         totalPnl += calc.floating;
       } else {
-        const fallback = Number(pos.profit ?? pos.netProfit ?? 0) + Number(pos.swap ?? 0) + Number(pos.commission ?? 0);
+        // netProfit already includes swap + commission; only add them to gross profit.
+        const fallback = pos.profit !== undefined && pos.profit !== null
+          ? Number(pos.profit) + Number(pos.swap ?? 0) + Number(pos.commission ?? 0)
+          : Number(pos.netProfit ?? 0);
         totalPnl += fallback;
       }
     }

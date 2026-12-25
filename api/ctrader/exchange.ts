@@ -2,7 +2,6 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { applyCorsHeaders } from '../_lib/cors.js';
 import { requireUser } from '../_lib/auth.js';
 import { persistRotatedCtraderToken } from '../_lib/ctraderTokens.js';
-import { createNativeOAuthState, isNativeOAuthState, verifyNativeOAuthState } from '../_lib/ctraderOAuthState.js';
 
 const CTRADER_TOKEN_URL = 'https://openapi.ctrader.com/apps/token';
 const CTRADER_AUTHORIZE_URL = 'https://id.ctrader.com/my/settings/openapi/grantingaccess/';

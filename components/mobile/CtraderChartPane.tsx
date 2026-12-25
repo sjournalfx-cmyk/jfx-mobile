@@ -393,23 +393,23 @@ export const CtraderChartPane: React.FC<CtraderChartPaneProps> = ({
                   className="absolute left-0 top-full z-[60] mt-1 w-16 rounded-2xl border border-white/10 bg-black/90 p-1.5 shadow-2xl backdrop-blur-xl"
                 >
                   {LIVE_TIMEFRAMES.map((tf) => {
-                    const disabled = tf === otherTimeframe;
+                    // Never disable: picking the other pane's timeframe swaps
+                    // the pair in the parent (see setPaneTimeframe), so every
+                    // button — including M5 — always responds.
+                    void otherTimeframe;
                     return (
                       <button
                         key={tf}
                         type="button"
                         role="menuitem"
-                        disabled={disabled}
                         onClick={() => {
                           setChipOpen(false);
-                          if (!disabled && tf !== timeframe) onTimeframeChange(tf);
+                          if (tf !== timeframe) onTimeframeChange(tf);
                         }}
                         className={`flex w-full items-center justify-center gap-1 rounded-xl px-1 py-2 transition-colors ${
                           tf === timeframe
                             ? 'bg-[#FF4F01] text-white'
-                            : disabled
-                              ? 'text-zinc-600 opacity-50'
-                              : 'text-zinc-400 hover:bg-white/5 hover:text-white'
+                            : 'text-zinc-400 hover:bg-white/5 hover:text-white'
                         }`}
                       >
                         <span className="text-[11px] font-bold">{tf}</span>

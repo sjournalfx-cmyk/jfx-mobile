@@ -63,21 +63,31 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
     async (pos: any) => {
       if (numericAccountId === null) throw new Error('No cTrader account selected.');
       const sName = symbolNameFor(pos, symbols);
+      const vol = Number(pos.volume);
+      if (!Number.isFinite(vol) || vol <= 0) {
+        const err = new Error('Position volume is invalid.');
+        handleExecutionFailure(err, { symbol: sName });
+        throw err;
+      }
       try {
         const svc = await import('../../services/ctraderService');
-        await svc.closePosition(numericAccountId, Number(pos.positionId), Number(pos.volume) || 0, isDemo);
+        await svc.closePosition(numericAccountId, Number(pos.positionId), vol, isDemo);
         // Pull the journal auto-sync forward so the closed trade shows in
         // Trade History within seconds (debounced with the ws event path).
         requestCtraderAutoSync(1500);
+        const closedPnl = typeof pos.profit === 'number' && Number.isFinite(pos.profit)
+          ? pos.profit
+          : undefined;
         notifyPositionClosed({
           symbol: sName,
           side: pos.tradeSide === 2 || pos.tradeSide === 'sell' ? 'sell' : 'buy',
-          volume: Number(pos.volume) || 0,
-          pnl: pos.pnl ?? pos.unrealizedPnl,
+          volume: vol,
+          pnl: closedPnl,
         });
         await refreshPositions();
       } catch (e: any) {
         handleExecutionFailure(e, { symbol: sName });
+        throw e;
       }
     },
     [numericAccountId, isDemo, refreshPositions, symbols]
@@ -99,6 +109,7 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
         await refreshPositions();
       } catch (e: any) {
         handleExecutionFailure(e, { symbol: sName });
+        throw e;
       }
     },
     [numericAccountId, isDemo, refreshPositions, symbols]
@@ -127,7 +138,7 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
     }
     return total;
   }, [positions, spotTicks, symbols]);
-  const equity = positions.length > 0 ? balance + liveFloatingTotal : Number(trader?.equity ?? (account as any)?.equity ?? 0);
+  const equity = positions.length > 0 ? balance + liveFloatingTotal : Number(trader?.equity ?? (account as any)?.equity ?? balance);
   const margin = Number(trader?.margin ?? 0);
 
   useEffect(() => {
@@ -163,7 +174,7 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
 
   const server = (account as any)?.server || trader?.brokerName || 'cTrader';
   const leverage = trader?.leverageInCents ? trader.leverageInCents / 100 : 100;
-  const depositAsset = trader?.depositAsset || (account as any)?.currency || 'USD';
+  const depositAsset = trader?.depositAsset || (account as any)?.currency || (trader?.depositAssetId ? `Asset #${trader.depositAssetId}` : 'USD');
   const level = margin > 0 && equity > 0 ? `${Math.round((equity / margin) * 100)}%` : '—';
 
   return (
@@ -214,7 +225,7 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
                   No open positions. Tap any pair in Quotes to open the trade screen.
                 </p>
               ) : (
-                <div className="max-h-[320px] overflow-y-auto custom-scrollbar">
+                <div className="max-h-[420px] overflow-y-auto custom-scrollbar pb-1">
                   {positions.map((p, idx) => {
                     const tick = spotTicks[String(p.symbolId)];
                     return (

@@ -91,12 +91,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
   } catch { /* fall through to mint */ }
 
-  let refreshToken = (req.cookies?.[REFRESH_COOKIE] || '') as string;
+  // Prefer the DB-stored refresh token (authoritative across devices/agents
+  // since cTrader refresh tokens are single-use); cookie is the fallback.
+  let refreshToken = await getStoredRefreshTokenForUser(supabaseUrl, serviceKey, auth.userId);
   if (!refreshToken) {
-    // Native-app fallback: the Capacitor WebView cannot persist third-party
-    // httpOnly cookies, so resolve the server-stored refresh token for the
-    // verified Supabase user instead.
-    refreshToken = await getStoredRefreshTokenForUser(supabaseUrl, serviceKey, auth.userId);
+    refreshToken = (req.cookies?.[REFRESH_COOKIE] || '') as string;
     if (!refreshToken) {
       res.status(401).json({ error: 'Missing cTrader session' });
       return;

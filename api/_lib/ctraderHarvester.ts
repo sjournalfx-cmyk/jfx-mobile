@@ -100,10 +100,20 @@ export async function mintAccessToken(refreshToken: string): Promise<{ accessTok
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken, client_id: clientId, client_secret: clientSecret }),
+    signal: AbortSignal.timeout(25000),
   });
   const data: any = await res.json().catch(() => ({}));
-  if (!res.ok || !data.access_token) throw new Error(data.error || data.description || `Token refresh failed (${res.status})`);
-  return { accessToken: data.access_token, expiresIn: Number(data.expires_in || 2628000), refreshToken: data.refresh_token || null };
+  const accessToken = data.accessToken || data.access_token;
+  const newRefreshToken = data.refreshToken || data.refresh_token || null;
+  const expiresRaw = Number(data.expiresIn ?? data.expires_in);
+  if (!res.ok || data.errorCode || !accessToken) {
+    throw new Error(data.description || data.error_description || data.errorCode || data.error || `Token refresh failed (${res.status})`);
+  }
+  return {
+    accessToken: String(accessToken),
+    expiresIn: Number.isFinite(expiresRaw) ? Math.max(60, expiresRaw) : 2628000,
+    refreshToken: newRefreshToken ? String(newRefreshToken) : null,
+  };
 }
 
 /** Build a fully-authenticated session: token + socket + app/account auth. */
@@ -134,7 +144,7 @@ export async function createServiceSession(persist?: {
 
   const minted = await mintAccessToken(refreshToken);
   if (minted.refreshToken && persist) {
-    try { await persist.saveRotatedToken(minted.refreshToken); } catch (e: any) { console.error('[harvester] failed to persist rotated token:', e?.message || e); }
+    await persist.saveRotatedToken(minted.refreshToken);
   }
   const session: ServiceSession = {
     accessToken: minted.accessToken,
@@ -145,8 +155,13 @@ export async function createServiceSession(persist?: {
   };
 
   const socket = await openSocket(session);
-  await send(socket, PT.APPLICATION_AUTH_REQ, { clientId: session.clientId, clientSecret: session.clientSecret });
-  await send(socket, PT.ACCOUNT_AUTH_REQ, { ctidTraderAccountId: accountId, accessToken: session.accessToken });
+  try {
+    await send(socket, PT.APPLICATION_AUTH_REQ, { clientId: session.clientId, clientSecret: session.clientSecret });
+    await send(socket, PT.ACCOUNT_AUTH_REQ, { ctidTraderAccountId: accountId, accessToken: session.accessToken });
+  } catch (err) {
+    try { socket.close(); } catch { /* ignore */ }
+    throw err;
+  }
   return { ...session, socket };
 }
 

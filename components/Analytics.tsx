@@ -280,7 +280,7 @@ interface AnalyticsProps {
   isRefreshingPsychologyInsights?: boolean;
   psychologyAnalyzeLimitReached?: boolean;
   isDemoMode?: boolean;
-  activeTabOverride?: 'overview' | 'trades' | 'psychology' | 'comparison' | 'cash' | 'reports' | 'session' | 'compliance';
+  activeTabOverride?: 'overview' | 'trades' | 'discipline' | 'reports';
   hideTopChrome?: boolean;
 }
 
@@ -640,7 +640,9 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
         }
     };
 
-    const [activeTab, setActiveTab] = useState<'overview' | 'trades' | 'psychology' | 'comparison' | 'cash' | 'reports' | 'session' | 'compliance'>(activeTabOverride ?? 'overview');
+    const [activeTab, setActiveTab] = useState<'overview' | 'trades' | 'discipline' | 'reports'>(activeTabOverride ?? 'overview');
+    const [tradesSubTab, setTradesSubTab] = useState<'analysis' | 'sessions' | 'compare'>('analysis');
+    const [disciplineSubTab, setDisciplineSubTab] = useState<'psychology' | 'compliance'>('psychology');
     // Sync when Home top bar drives the tab externally (e.g. Overview/Trades/… at Home level)
     useEffect(() => {
         if (activeTabOverride && activeTabOverride !== activeTab) {
@@ -654,7 +656,7 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
     useEffect(() => {
         analyticsRootRef.current?.scrollTo({ top: 0, behavior: 'auto' });
         analyticsRootRef.current?.closest('main')?.scrollTo({ top: 0, behavior: 'auto' });
-    }, [activeTab]);
+    }, [activeTab, tradesSubTab, disciplineSubTab]);
     const [isHelpDrawerOpen, setIsHelpDrawerOpen] = useState(false);
     const [helpWidgetId, setHelpWidgetId] = useState<string | null>(null);
 
@@ -665,13 +667,9 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
 
     const tabDefinitions = [
         { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-        { id: 'trades', label: 'Trade Analysis', icon: LineChart },
-        { id: 'psychology', label: 'Psychology', icon: Target },
-        { id: 'compliance', label: 'Rules Compliance', icon: Shield },
-        { id: 'session', label: 'Session', icon: Zap },
-        { id: 'comparison', label: 'Reports', icon: Activity },
-        { id: 'reports', label: 'Comparison', icon: Shield },
-        { id: 'cash', label: 'Transactions', icon: Coins }
+        { id: 'trades', label: 'Trades', icon: LineChart },
+        { id: 'discipline', label: 'Discipline', icon: Shield },
+        { id: 'reports', label: 'Reports', icon: Activity },
     ];
 
     const renderOverviewLayout = () => (
@@ -728,8 +726,9 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
         </div>
     );
 
-    const pageIsLight = !isDarkMode && activeTab !== 'psychology';
-    const pageBackgroundClass = activeTab === 'psychology'
+    const isPsychologyView = activeTab === 'discipline' && disciplineSubTab === 'psychology';
+    const pageIsLight = !isDarkMode && !isPsychologyView;
+    const pageBackgroundClass = isPsychologyView
         ? 'bg-[#000000] text-zinc-200'
         : pageIsLight
             ? 'bg-[#F8FAFC] text-slate-900'
@@ -780,33 +779,111 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
             
             {activeTab === 'trades' && (
                 <div className="space-y-6 pb-20">
-                    <div className="grid grid-cols-1 gap-4">
-                        <SymbolPerformanceWidget trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('symbolPerformance')} />
+                    <div className={`flex w-full p-1 rounded-xl border ${pageIsLight ? 'bg-slate-100 border-slate-200' : 'bg-zinc-900/80 border-zinc-800'}`}>
+                        {([
+                            { id: 'analysis', label: 'Analysis' },
+                            { id: 'sessions', label: 'Sessions' },
+                            { id: 'compare', label: 'Compare' },
+                        ] as const).map(sub => (
+                            <button
+                                key={sub.id}
+                                type="button"
+                                onClick={() => setTradesSubTab(sub.id)}
+                                className={`flex-1 text-center px-3 py-2 rounded-lg text-xs font-bold uppercase tracking-widest transition-all ${
+                                    tradesSubTab === sub.id
+                                        ? (pageIsLight ? 'bg-white text-black shadow-sm' : 'bg-[#FF4F01] text-white')
+                                        : (pageIsLight ? 'text-slate-500 hover:text-slate-800' : 'text-zinc-400 hover:text-zinc-200')
+                                }`}
+                            >
+                                {sub.label}
+                            </button>
+                        ))}
                     </div>
-                    <div className="grid grid-cols-1 gap-4">
-                        <StrategyPerformancePieChart trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('strategyPerformance')} />
-                    </div>
-                    <div className="grid grid-cols-1 gap-4">
-                        <PairDistributionTreemapWidget trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('pairDistribution')} />
-                    </div>
+
+                    {tradesSubTab === 'analysis' && (
+                        <>
+                            <div className="grid grid-cols-1 gap-4">
+                                <SymbolPerformanceWidget trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('symbolPerformance')} />
+                            </div>
+                            <div className="grid grid-cols-1 gap-4">
+                                <StrategyPerformancePieChart trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('strategyPerformance')} />
+                            </div>
+                            <div className="grid grid-cols-1 gap-4">
+                                <PairDistributionTreemapWidget trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('pairDistribution')} />
+                            </div>
+                        </>
+                    )}
+
+                    {tradesSubTab === 'sessions' && (
+                        <div className="space-y-12">
+                            <PerformanceBySession
+                                trades={completedTrades}
+                                isDarkMode={isDarkMode}
+                                currencySymbol={currencySymbol}
+                                onMarketSessionsInfoClick={() => handleOpenHelp('marketSessions')}
+                                onHourlyPerformanceInfoClick={() => handleOpenHelp('hourlyPerformance')}
+                                onDailyActivityInfoClick={() => handleOpenHelp('dailyActivity')}
+                            />
+
+                            <TimeAnalysisMatrixWidget
+                                trades={completedTrades}
+                                isDarkMode={isDarkMode}
+                                currencySymbol={currencySymbol}
+                                onInfoClick={() => handleOpenHelp('timeAnalysis')}
+                            />
+                        </div>
+                    )}
+
+                    {tradesSubTab === 'compare' && (
+                        <ComparisonView
+                            trades={completedTrades}
+                            isDarkMode={isDarkMode}
+                            currencySymbol={currencySymbol}
+                            onInfoClick={() => handleOpenHelp('comparison')}
+                        />
+                    )}
                 </div>
             )}
 
-            {activeTab === 'psychology' && renderPsychologyLayout()}
+            {activeTab === 'discipline' && (
+                <div className="space-y-6 pb-20">
+                    <div className={`flex w-full p-1 rounded-xl border ${pageIsLight ? 'bg-slate-100 border-slate-200' : 'bg-zinc-900/80 border-zinc-800'}`}>
+                        {([
+                            { id: 'psychology', label: 'Psychology' },
+                            { id: 'compliance', label: 'Rules Compliance' },
+                        ] as const).map(sub => (
+                            <button
+                                key={sub.id}
+                                type="button"
+                                onClick={() => setDisciplineSubTab(sub.id)}
+                                className={`flex-1 text-center px-3 py-2 rounded-lg text-xs font-bold uppercase tracking-widest transition-all ${
+                                    disciplineSubTab === sub.id
+                                        ? (pageIsLight ? 'bg-white text-black shadow-sm' : 'bg-[#FF4F01] text-white')
+                                        : (pageIsLight ? 'text-slate-500 hover:text-slate-800' : 'text-zinc-400 hover:text-zinc-200')
+                                }`}
+                            >
+                                {sub.label}
+                            </button>
+                        ))}
+                    </div>
 
-            {activeTab === 'compliance' && (
-                <ComplianceView
-                    trades={completedTrades}
-                    isDarkMode={isDarkMode}
-                    currencySymbol={currencySymbol}
-                    userProfile={userProfile}
-                    onInfoClick={(id) => handleOpenHelp(id)}
-                    onUpgrade={() => onViewChange('settings')}
-                    onCta={() => onViewChange('history')}
-                />
+                    {disciplineSubTab === 'psychology' && renderPsychologyLayout()}
+
+                    {disciplineSubTab === 'compliance' && (
+                        <ComplianceView
+                            trades={completedTrades}
+                            isDarkMode={isDarkMode}
+                            currencySymbol={currencySymbol}
+                            userProfile={userProfile}
+                            onInfoClick={(id) => handleOpenHelp(id)}
+                            onUpgrade={() => onViewChange('settings')}
+                            onCta={() => onViewChange('history')}
+                        />
+                    )}
+                </div>
             )}
 
-            {activeTab === 'comparison' && (
+            {activeTab === 'reports' && (
                 <div className="space-y-8 pb-20 [zoom:0.88] origin-top">
                     <div className="flex justify-between items-center gap-3">
                         <div className="flex items-center gap-2 min-w-0">
@@ -843,38 +920,6 @@ const Analytics: React.FC<AnalyticsProps> = ({ isDarkMode, trades: rawTrades = [
                             stats={stats}
                         />
                     </div>
-                </div>
-            )}
-
-            {activeTab === 'reports' && <ComparisonView trades={completedTrades} isDarkMode={isDarkMode} currencySymbol={currencySymbol} onInfoClick={() => handleOpenHelp('comparison')} />}
-
-            {activeTab === 'cash' && (
-                <CashTransactionsView
-                    isDarkMode={isDarkMode}
-                    userProfile={userProfile}
-                    cashTransactions={cashTransactions}
-                    onCashTransactionsInfoClick={() => handleOpenHelp('cashTransactions')}
-                    onTransactionMomentumInfoClick={() => handleOpenHelp('transactionMomentum')}
-                />
-            )}
-
-            {activeTab === 'session' && (
-                <div className="space-y-12 pb-20">
-                    <PerformanceBySession
-                        trades={completedTrades}
-                        isDarkMode={isDarkMode}
-                        currencySymbol={currencySymbol}
-                        onMarketSessionsInfoClick={() => handleOpenHelp('marketSessions')}
-                        onHourlyPerformanceInfoClick={() => handleOpenHelp('hourlyPerformance')}
-                        onDailyActivityInfoClick={() => handleOpenHelp('dailyActivity')}
-                    />
-
-                    <TimeAnalysisMatrixWidget
-                        trades={completedTrades}
-                        isDarkMode={isDarkMode}
-                        currencySymbol={currencySymbol}
-                        onInfoClick={() => handleOpenHelp('timeAnalysis')}
-                    />
                 </div>
             )}
 

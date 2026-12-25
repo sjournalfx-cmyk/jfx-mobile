@@ -1070,6 +1070,28 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
         const TOKEN_PATTERN = /^jfx_pat_[a-z0-9]{8}_[A-Za-z0-9]{32}$/;
         const PT_DEV = { APPLICATION_AUTH_REQ: 2100, ACCOUNT_AUTH_REQ: 2102, NEW_ORDER_REQ: 2106, CANCEL_ORDER_REQ: 2108, AMEND_ORDER_REQ: 2109, AMEND_POSITION_SLTP_REQ: 2110, CLOSE_POSITION_REQ: 2111, SYMBOLS_LIST_REQ: 2114, RECONCILE_REQ: 2124, GET_ACCOUNTS_BY_TOKEN_REQ: 2149, ERROR_RES: 2142 };
         const toVolumeCentsDev = (v) => v >= 500 ? Math.round(v * 100) : Math.round(v * 10000000);
+        // Dev trading-locks mirror (prod: api/_lib/tradingLocks.ts + Rust gate).
+        const LOCK_COOLDOWN_DEV = 24 * 60 * 60 * 1000;
+        const devUnlockLeft = (ts, now = Date.now()) => { if (!ts) return 0; const t = Date.parse(ts); return Number.isFinite(t) ? t + LOCK_COOLDOWN_DEV - now : 0; };
+        const devRuleActive = (r, now = Date.now()) => !!(r && r.enabled && (!r.unlockRequestedAt || devUnlockLeft(r.unlockRequestedAt, now) > 0));
+        const devPendingElapsed = (c, now = Date.now()) => { if (!c?.requestedAt) return false; const t = Date.parse(c.requestedAt); return Number.isFinite(t) && t <= now && t + LOCK_COOLDOWN_DEV <= now; };
+        const devNormalizeLocks = (locks, now = Date.now()) => {
+          if (!locks || typeof locks !== 'object') return null;
+          const out = { ...locks };
+          const norm = (r, apply) => {
+            if (!r || typeof r !== 'object') return r;
+            if (!r.enabled) return { ...r, pendingChange: null };
+            if (r.unlockRequestedAt && devUnlockLeft(r.unlockRequestedAt, now) <= 0) return { ...r, enabled: false, unlockRequestedAt: null, pendingChange: null };
+            if (r.pendingChange && !Number.isFinite(Date.parse(r.pendingChange.requestedAt))) return { ...r, pendingChange: null };
+            if (r.pendingChange && devPendingElapsed(r.pendingChange, now)) return apply(r);
+            return r;
+          };
+          const fb = (v) => { const n = Number(v); return v === undefined || v === null || v === '' || !Number.isFinite(n) ? undefined : n; };
+          if (out.pairWhitelist) out.pairWhitelist = norm(out.pairWhitelist, (r) => { const v = r.pendingChange.value || {}; const ids = Array.isArray(v.symbolIds) ? [...new Set(v.symbolIds.map(Number).filter(Number.isFinite))] : (r.symbolIds || []); return { ...r, symbolIds: ids.length === 0 && (r.symbolIds || []).length > 0 ? r.symbolIds : ids, pendingChange: null }; });
+          if (out.maxTrades) out.maxTrades = norm(out.maxTrades, (r) => { const pm = Number(r.pendingChange.value?.maxPerDay); return { ...r, maxPerDay: Number.isFinite(pm) ? Math.max(1, Math.floor(pm)) : r.maxPerDay, pendingChange: null }; });
+          if (out.lotGuard) out.lotGuard = norm(out.lotGuard, (r) => { const v = r.pendingChange.value || {}; const n = { ...r, pendingChange: null }; if ('minLots' in v) n.minLots = fb(v.minLots); if ('maxLots' in v) n.maxLots = fb(v.maxLots); return n; });
+          return out;
+        };
         const hashTokenDev = (raw) => { try { const c = _require('crypto'); return c.createHash('sha256').update(raw).digest('hex'); } catch { return raw; } };
         const openCtraderSessionDev = (host, clientId, clientSecret, ctidTraderAccountId, accessToken, timeoutMs = 25000) => new Promise((resolve, reject) => {
           let ws; try { ws = new (_require('ws'))(`wss://${host}:5036`); } catch (e) { return reject(e); }
@@ -1237,16 +1259,23 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
           }
           session = await openCtraderSessionDev(host, clientId, clientSecret, accountId, accessToken);
           // Shared dev portfolio attribution (mirrors resolvePortfolioContext).
-          const devPortfolioCtx = { fields: null, warnings: [] };
+          const devPortfolioCtx = { fields: null, warnings: [], locks: null, locksUnchecked: false, portfolioId: null, linkedKnown: false, multiple: false };
           if (authenticatedUserId && supabaseUrl && serviceKey) {
             try {
               const pr = await fetch(`${supabaseUrl}/rest/v1/portfolios?user_id=eq.${authenticatedUserId}&select=id,name,is_archived,accounts`, { headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` } });
               if (pr.ok) {
                 const rows3 = await pr.json().catch(() => []);
                 const hits = (Array.isArray(rows3) ? rows3 : []).filter((r) => r?.is_archived !== true && ((r?.accounts) || []).some((x) => x?.provider === 'ctrader' && String(x?.externalAccountId) === String(accountId)));
+                devPortfolioCtx.linkedKnown = true;
                 if (hits.length > 0) {
                   devPortfolioCtx.fields = { portfolioId: String(hits[0].id), portfolioName: typeof hits[0].name === 'string' ? hits[0].name : null, ...(hits.length > 1 ? { portfolioIds: hits.map((h) => String(h.id)) } : {}) };
-                  if (hits.length > 1) devPortfolioCtx.warnings.push('multiple_portfolios_linked');
+                  devPortfolioCtx.portfolioId = String(hits[0].id);
+                  if (hits.length > 1) { devPortfolioCtx.warnings.push('multiple_portfolios_linked'); devPortfolioCtx.multiple = true; }
+                  try {
+                    const lr = await fetch(`${supabaseUrl}/rest/v1/portfolio_locks?user_id=eq.${authenticatedUserId}&portfolio_id=eq.${encodeURIComponent(hits[0].id)}&select=locks&limit=1`, { headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` } });
+                    if (lr.ok) { const lrows = await lr.json().catch(() => []); devPortfolioCtx.locks = Array.isArray(lrows) && lrows[0]?.locks && typeof lrows[0].locks === 'object' ? lrows[0].locks : null; }
+                    else devPortfolioCtx.locksUnchecked = true;
+                  } catch { devPortfolioCtx.locksUnchecked = true; }
                 } else { devPortfolioCtx.fields = { portfolioId: null, portfolioName: null }; devPortfolioCtx.warnings.push('account_not_linked_to_portfolio'); }
               } else devPortfolioCtx.warnings.push('locks_unchecked');
             } catch { devPortfolioCtx.warnings.push('locks_unchecked'); }
@@ -1333,6 +1362,43 @@ const readCtraderEnvScoped = (key) => readCtraderEnv(key);
                 session.close();
                 if (prior.hash === idemHash) { res.statusCode = 200; res.end(JSON.stringify({ ...prior.result, deduplicated: true })); return; }
                 res.statusCode = 409; res.end(JSON.stringify({ error: 'idempotency_conflict', message: 'This Idempotency-Key was already used for a different order.' })); return;
+              }
+            }
+            // Dev trading-locks gate (runs after dev idempotency replay, mirrors prod).
+            if (authenticatedUserId && supabaseUrl && serviceKey) {
+              if (devPortfolioCtx.linkedKnown && !devPortfolioCtx.portfolioId) { session.close(); res.statusCode = 400; res.end(JSON.stringify({ ok: false, error: 'account_not_linked', message: 'This cTrader account is not linked to any portfolio. Link it to a portfolio before trading so discipline rules can be enforced.' })); return; }
+              if (devPortfolioCtx.multiple) { session.close(); res.statusCode = 400; res.end(JSON.stringify({ ok: false, error: 'multiple_portfolios_linked', message: 'This cTrader account is linked to multiple portfolios. A broker account must only belong to one portfolio.' })); return; }
+              if (devPortfolioCtx.portfolioId && devPortfolioCtx.locks) {
+                const locks = devNormalizeLocks(devPortfolioCtx.locks);
+                const volumeLots = volumeCents / 10000000;
+                let blocked = null;
+                if (devRuleActive(locks.pairWhitelist) && !(locks.pairWhitelist.symbolIds || []).map(Number).includes(Number(symbolId))) blocked = { rule: 'pairWhitelist', message: "This pair isn't on the portfolio's allowed-pairs list.", context: { allowedSymbolIds: (locks.pairWhitelist.symbolIds || []).map(Number) } };
+                if (!blocked && devRuleActive(locks.maxTrades)) {
+                  let fillsToday = null;
+                  try {
+                    const tz = 'Africa/Johannesburg';
+                    const dayKey = (ts) => { try { return new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ts)); } catch { return new Date(ts).toISOString().slice(0, 10); } };
+                    const todayK = dayKey(Date.now());
+                    const rec = await session.send(PT_DEV.RECONCILE_REQ, { ctidTraderAccountId: accountId });
+                    const dealsRes = await session.send(2133, { ctidTraderAccountId: accountId, fromTimestamp: 0, toTimestamp: Date.now() }).catch(() => ({ deal: [] }));
+                    const seen = new Set(); let anon = 0;
+                    for (const p of (rec.position || [])) { const ts = p?.tradeData?.openTimestamp; const t = typeof ts === 'number' ? ts : Date.parse(String(ts ?? '')); if (Number.isFinite(t) && dayKey(t) === todayK) { const pid = p?.positionId ?? p?.tradeData?.positionId; if (pid != null && String(pid) !== '') seen.add(String(pid)); else anon += 1; } }
+                    for (const d of (dealsRes.deal || [])) { const raw = d?.closePositionDetail?.openTimestamp ?? d?.tradeData?.openTimestamp ?? d?.openTimestamp; const t = typeof raw === 'number' ? raw : Date.parse(String(raw ?? '')); if (!Number.isFinite(t) || dayKey(t) !== todayK) continue; const pid = d?.positionId ?? d?.tradeData?.positionId ?? d?.closePositionDetail?.positionId; if (pid != null && String(pid) !== '') seen.add(String(pid)); else anon += 1; }
+                    fillsToday = seen.size + anon;
+                  } catch { fillsToday = null; }
+                  const maxD = Math.max(1, Math.floor(Number(locks.maxTrades.maxPerDay) || 1));
+                  if (fillsToday === null) blocked = { rule: 'maxTrades', message: "Couldn't confirm today's trade count. Try again in a moment.", context: { reason: 'count_unavailable' } };
+                  else if (fillsToday >= maxD) blocked = { rule: 'maxTrades', message: `Daily limit reached (${fillsToday}/${maxD}) — resets 00:00.`, context: { maxPerDay: maxD, fillsToday } };
+                }
+                if (!blocked && devRuleActive(locks.lotGuard)) {
+                  const g = locks.lotGuard; const mn = g.minLots !== undefined ? Number(g.minLots) : undefined; const mx = g.maxLots !== undefined ? Number(g.maxLots) : undefined;
+                  const invalid = mn !== undefined && mx !== undefined && mn > mx;
+                  if (invalid || (mn !== undefined && volumeLots < mn) || (mx !== undefined && volumeLots > mx)) blocked = { rule: 'lotGuard', message: invalid ? 'Lot limits are invalid (min above max). Fix them in Trading Locks.' : `Lot size ${volumeLots} is outside the allowed range.`, context: { ...(mn !== undefined ? { minLots: mn } : {}), ...(mx !== undefined ? { maxLots: mx } : {}), volumeLots } };
+                }
+                if (blocked) {
+                  void fetch(`${supabaseUrl}/rest/v1/lock_blocks`, { method: 'POST', headers: { 'Content-Type': 'application/json', apikey: serviceKey, Authorization: `Bearer ${serviceKey}` }, body: JSON.stringify({ user_id: authenticatedUserId, portfolio_id: devPortfolioCtx.portfolioId, rule: blocked.rule }) }).catch(() => {});
+                  session.close(); res.statusCode = 403; res.end(JSON.stringify({ ok: false, error: 'locked_by_rule', rule: blocked.rule, message: blocked.message, portfolioId: devPortfolioCtx.portfolioId, accountId, isDemo, context: blocked.context })); return;
+                }
               }
             }
             const payload = { ctidTraderAccountId: accountId, symbolId, orderType, tradeSide, volume: volumeCents };
@@ -1541,7 +1607,7 @@ export default defineConfig(({ mode }) => {
       globals: true,
       environment: 'jsdom',
       setupFiles: './test/setup.ts',
-      exclude: ['**/.ref-web/**', '**/.ref-audit/**', '**/.ref-web2/**', '**/node_modules/**', '**/.git/**'],
+      exclude: ['**/.ref-web/**', '**/.ref-audit/**', '**/.ref-web2/**', '**/node_modules/**', '**/.git/**', 'tests/e2e/**'],
     },
     build: {
       rollupOptions: {
@@ -1562,7 +1628,6 @@ export default defineConfig(({ mode }) => {
               '@tiptap/extension-task-item',
             ],
             'vendor-ui': ['@dnd-kit/core', '@dnd-kit/sortable', 'motion', 'lucide-react'],
-            'vendor-ai': ['@google/generative-ai', 'agentation'],
           },
         },
       },
@@ -1640,25 +1705,19 @@ export default defineConfig(({ mode }) => {
         '@tiptap/extension-task-list',
         '@tiptap/extension-text-style',
         '@tiptap/extension-underline',
-        'agentation',
-        'canvas-confetti',
         'clsx',
         'lightweight-charts',
         'lucide-react',
-        'mermaid',
         'motion',
-        'openai',
         'react',
         'react-dom',
         'react-dom/client',
         'react-joyride',
         'react-markdown',
-        'react-window',
         'recharts',
         'remark-gfm',
         'tailwind-merge',
       ],
-      exclude: ['@google/generative-ai'],
     },
   };
 });

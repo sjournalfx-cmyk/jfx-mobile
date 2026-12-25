@@ -66,3 +66,12 @@ android/keystore.properties
 # Local reference dumps
 .ref-audit/
 .ref-web2/
+
+# Vendored jfx_stats WASM crate build output (pkg/ itself is committed)
+rust/crates/jfx_stats/target/
+
+.cache/
+rust/crates/bar_replay/target/
+
+# Playwright output
+test-results/

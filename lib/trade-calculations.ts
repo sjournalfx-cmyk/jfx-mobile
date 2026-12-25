@@ -1,4 +1,5 @@
 import { Trade, AssetType } from '../types';
+import { jfxStatsWasm } from './jfxStats';
 
 const toFiniteNumber = (value: unknown, fallback = 0): number => {
   const n = typeof value === 'number' ? value : Number(value);
@@ -93,14 +94,26 @@ const calculateDirectionalPnL = (trade: Partial<Trade>, exit: number): number =>
 };
 
 export const calculatePnL = (trade: Partial<Trade>): number => {
+  const wasm = jfxStatsWasm();
+  if (wasm) {
+    try { return wasm.calculatePnL(trade as any); } catch { /* fall through to TS */ }
+  }
   return calculateDirectionalPnL(trade, resolveExitPrice(trade));
 };
 
 export const calculatePnLAtPrice = (trade: Partial<Trade>, exitPrice: number): number => {
+  const wasm = jfxStatsWasm();
+  if (wasm) {
+    try { return wasm.calculatePnLAtPrice(trade as any, exitPrice); } catch { /* fall through to TS */ }
+  }
   return calculateDirectionalPnL(trade, exitPrice);
 };
 
 export const calculateRiskReward = (formData: any) => {
+    const wasm = jfxStatsWasm();
+    if (wasm) {
+        try { return wasm.calculateRiskReward(formData); } catch { /* fall through to TS */ }
+    }
     const entry = parseFloat(formData.entryPrice);
     const sl = parseFloat(formData.stopLoss);
     const tp = parseFloat(formData.takeProfit);
@@ -140,6 +153,10 @@ export const calculateRiskReward = (formData: any) => {
 };
 
 export const getSessionFromTime = (time: string): string => {
+    const wasm = jfxStatsWasm();
+    if (wasm) {
+        try { return wasm.getSessionFromTime(time); } catch { /* fall through to TS */ }
+    }
     const [h] = time.split(':').map(Number);
     const hour = h;
 

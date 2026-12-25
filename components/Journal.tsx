@@ -20,6 +20,8 @@ import { TradeChecklistPanel, GradePill } from './discipline/TradeChecklistPanel
 import { useChecklistTemplates } from '../lib/useChecklistTemplates';
 import { computeAdherence, derivePlanAdherence, gradeFor, isViolationTag } from '../lib/disciplineChecklist';
 import { getPipSize } from '../lib/tradeDirectionRepair';
+import { PLAN_FEATURES, normalizePlan } from '../lib/constants';
+import { useToast } from './ui/Toast';
 
 // Set false to fall back to the legacy Link Trades modal below (kept intact).
 const USE_NEW_LINK_CARD = true;
@@ -1013,6 +1015,7 @@ const Journal: React.FC<JournalProps> = ({
     onLogTrade,
     ctraderImporting = false,
 }) => {
+    const { addToast } = useToast();
     // Empty-state "Log Trade" entry point routes through the dedicated handler
     // (mobile shells use it to land on the connection gate) with the direct
     // view change as the desktop fallback.
@@ -1280,7 +1283,26 @@ const Journal: React.FC<JournalProps> = ({
         }
     };
 
-    const handleUpload = (trade: Trade, type: 'before' | 'after', e: React.ChangeEvent<HTMLInputElement>) => { if (!e.target.files || !e.target.files[0]) return; const file = e.target.files[0]; const reader = new FileReader(); reader.onloadend = () => { onUpdateTrade({ ...trade, [type === 'before' ? 'beforeScreenshot' : 'afterScreenshot']: reader.result as string }); }; reader.readAsDataURL(file); };
+    const handleUpload = (trade: Trade, type: 'before' | 'after', e: React.ChangeEvent<HTMLInputElement>) => {
+        const file = e.target.files?.[0];
+        e.target.value = '';
+        if (!file) return;
+        const plan = normalizePlan(userProfile?.plan);
+        if (!PLAN_FEATURES[plan]?.allowImageUploads) {
+            addToast({ type: 'warning', title: 'Upgrade required', message: 'Image uploads are not available on your current plan.', duration: 5000 });
+            return;
+        }
+        const maxImageBytes = 2 * 1024 * 1024;
+        if (file.size > maxImageBytes) {
+            addToast({ type: 'error', title: 'Image too large', message: 'Choose an image smaller than 2 MB.', duration: 5000 });
+            return;
+        }
+        const reader = new FileReader();
+        reader.onloadend = () => {
+            onUpdateTrade({ ...trade, [type === 'before' ? 'beforeScreenshot' : 'afterScreenshot']: reader.result as string });
+        };
+        reader.readAsDataURL(file);
+    };
     const handleDeleteImage = (trade: Trade, type: 'before' | 'after') => {
         onUpdateTrade({
             ...trade,
@@ -2061,9 +2083,15 @@ const Journal: React.FC<JournalProps> = ({
                     <div className="sm:hidden flex flex-col px-0 py-1 pb-nav overflow-y-auto no-scrollbar flex-1 min-h-0">
                         {filteredTrades.length === 0 ? (
                             ctraderImporting && !searchTerm && !dateRange ? (
-                                <div className="flex flex-col items-center justify-center py-16 px-6 text-center">
-                                    <Loader2 size={26} className="animate-spin text-[#FF4F00]" />
-                                    <p className="text-[13px] font-medium text-zinc-500 mt-3">Importing…</p>
+                                <div className="flex flex-col items-center justify-center py-16 px-6 text-center rounded-2xl border border-zinc-800/60 bg-zinc-900/20 my-3">
+                                    <div className="relative mb-5">
+                                        <div className="w-16 h-16 border-4 border-zinc-800 rounded-full" />
+                                        <div className="absolute top-0 left-0 w-16 h-16 border-t-4 border-[#FF4F01] rounded-full animate-spin" />
+                                    </div>
+                                    <p className="text-[14px] font-black tracking-tight text-white">Importing your existing trades…</p>
+                                    <p className="text-[12px] font-medium leading-relaxed text-zinc-500 mt-1.5 max-w-[30ch]">
+                                        Syncing your history from cTrader. This only takes a moment.
+                                    </p>
                                 </div>
                             ) : (
                             <div className="flex flex-col items-center justify-center py-14 px-6 text-center rounded-2xl border border-dashed border-zinc-700/60 bg-zinc-900/20 my-3">
@@ -2156,8 +2184,14 @@ const Journal: React.FC<JournalProps> = ({
                             ) : groupedTrades.length === 0 ? (
                                 ctraderImporting && !searchTerm && !dateRange ? (
                                     <div className="flex flex-col items-center justify-center pt-24 text-center">
-                                        <Loader2 size={28} className="animate-spin text-[#FF4F00]" />
-                                        <p className="text-sm font-medium text-zinc-500 mt-3">Importing…</p>
+                                        <div className="relative mb-6">
+                                            <div className="w-20 h-20 border-4 border-zinc-800 rounded-full" />
+                                            <div className="absolute top-0 left-0 w-20 h-20 border-t-4 border-[#FF4F01] rounded-full animate-spin" />
+                                        </div>
+                                        <p className="text-base font-black tracking-tight text-white">Importing your existing trades…</p>
+                                        <p className="text-xs font-medium text-zinc-500 mt-1.5 max-w-[36ch]">
+                                            Syncing your history from cTrader. This only takes a moment.
+                                        </p>
                                     </div>
                                 ) : (
                                 <EmptyState

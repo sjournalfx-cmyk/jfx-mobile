@@ -24,8 +24,13 @@ export const useData = (userId: string | null, userProfile: UserProfile | null) 
   const [isBridgeOnline, setIsBridgeOnline] = useState(false);
   const [offlineQueue, setOfflineQueue] = useLocalStorage<Trade[]>(`jfx_offline_trades_${userId}`, []);
   const [isSyncing, setIsSyncing] = useState(false);
+  const syncingRef = useRef(false);
   const loadGenerationRef = useRef(0);
   const hadUserRef = useRef<string | null>(null);
+  const userProfileRef = useRef<UserProfile | null>(userProfile);
+  useEffect(() => {
+    userProfileRef.current = userProfile;
+  }, [userProfile]);
   const { addToast } = useToast();
 
   // Native boot: copy durable Preferences copies (overlay, portfolios,
@@ -49,27 +54,37 @@ export const useData = (userId: string | null, userProfile: UserProfile | null) 
   };
 
   const syncOfflineTrades = async () => {
-    if (!userId || offlineQueue.length === 0 || isSyncing) return;
-    
+    if (!userId || offlineQueue.length === 0 || isSyncing || syncingRef.current) return;
+
+    syncingRef.current = true;
     setIsSyncing(true);
     const successfullySynced: string[] = [];
-    
+    const syncedRows: Trade[] = [];
+
     // We use a temporary array to avoid state staleness issues during the loop
     const queueToProcess = [...offlineQueue];
-    
+
     for (const trade of queueToProcess) {
       try {
-        await dataService.addTrade(trade);
-        successfullySynced.push(trade.ticketId || trade.id || Math.random().toString());
+        const saved = await dataService.addTrade(trade);
+        const key = trade.ticketId || trade.id;
+        if (key) successfullySynced.push(key);
+        if (saved) syncedRows.push(saved);
       } catch (error) {
         console.error("Failed to sync offline trade:", error);
         // Stop processing if we hit a network error again
-        break; 
+        break;
       }
     }
 
     if (successfullySynced.length > 0) {
       setOfflineQueue(prev => prev.filter(t => !successfullySynced.includes(t.ticketId || t.id || '')));
+      if (syncedRows.length > 0) {
+        setTrades(prev => {
+          const syncedIds = new Set(syncedRows.map(r => r.id));
+          return [...syncedRows, ...prev.filter(t => !syncedIds.has(t.id))];
+        });
+      }
       addToast({
         type: 'success',
         title: 'Sync Complete',
@@ -77,6 +92,7 @@ export const useData = (userId: string | null, userProfile: UserProfile | null) 
         duration: 5000
       });
     }
+    syncingRef.current = false;
     setIsSyncing(false);
   };
 
@@ -206,7 +222,7 @@ export const useData = (userId: string | null, userProfile: UserProfile | null) 
   useEffect(() => {
     if (userId) {
       hadUserRef.current = userId;
-      void loadInitialData(userId, userProfile);
+      void loadInitialData(userId, userProfileRef.current);
       return;
     }
     // Only clear on a REAL sign-out transition (had a user, now none).
@@ -224,7 +240,7 @@ export const useData = (userId: string | null, userProfile: UserProfile | null) 
       setEditingTrade(null);
       setIsDataLoading(false);
     }
-  }, [userId, userProfile]);
+  }, [userId]);
 
   // Keep the offline last-good snapshot fresh as realtime echoes land.
   // writeTradesCache is internally throttled (5s) so this is cheap.

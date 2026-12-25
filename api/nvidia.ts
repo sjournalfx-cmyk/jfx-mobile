@@ -70,19 +70,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // id could burn quota on expensive models). Mirrors CHAT_MODELS +
   // NVIDIA_CHAT_MODEL_ID/FALLBACK in services/nvidiaAiService.ts.
   const ALLOWED_MODELS = new Set([
-    'nvidia/nemotron-3-super-120b-a12b',
-    'nvidia/nemotron-3-ultra-550b-a55b',
-    'z-ai/glm-5.3-flash',
     'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
-    'meta/llama-3.2-11b-vision-instruct',
-    'big-pickle',
-    'mimo-v2.5-free',
-    'ling-3.0-flash-fin-free',
-    'nemotron-3-ultra-free',
-    'nemotron-3.5-lightning-free',
-    'muse-spark-1.3-contributor-free',
-    'muse-spark-1.2-contributor-free',
-    'nvidia/nemotron-3.5-lightning-30b-a3b',
     'openai/gpt-oss-20b',
   ]);
   if (body.model !== undefined && !ALLOWED_MODELS.has(String(body.model))) {

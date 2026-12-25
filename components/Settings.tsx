@@ -33,6 +33,8 @@ import { normalizeThemePreference } from '../lib/theme';
 import { getDefaultTimezone } from '../lib/timeUtils';
 import { ApiKeysPanel } from './ApiKeysPanel';
 import { APP_BUILD_ID } from '../lib/buildInfo';
+import { apiUrl, openExternalUrl } from '../lib/capacitor';
+import { supabase } from '../lib/supabase';
 import ConfirmationModal from './ConfirmationModal';
 import { DESKTOP_BRIDGE_ENABLED } from '../config/features';
 
@@ -183,6 +185,12 @@ const Settings: React.FC<SettingsProps> = ({
   const [copiedKey, setCopiedKey] = useState(false);
   const [showRegenSyncKeyConfirm, setShowRegenSyncKeyConfirm] = useState(false);
   const [isSubmittingFeedback, setIsSubmittingFeedback] = useState(false);
+  const [showDeleteAccountConfirm, setShowDeleteAccountConfirm] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
+  const [deleteAccountError, setDeleteAccountError] = useState<string | null>(null);
+  const allowBetaPlanSwitch =
+    (import.meta as any)?.env?.VITE_ALLOW_BETA_PLAN_SWITCH === 'true';
   const [feedbackSuccess, setFeedbackSuccess] = useState(false);
   const [feedbackCategory, setFeedbackCategory] = useState('Bug Report');
   const [feedbackSubject, setFeedbackSubject] = useState('');
@@ -273,7 +281,13 @@ const Settings: React.FC<SettingsProps> = ({
   };
 
   const handlePlanSwitch = async (planId: string) => {
-    const nextProfile = { ...formData, plan: normalizePlan(planId) };
+    const normalized = normalizePlan(planId);
+    if (!allowBetaPlanSwitch && normalized !== APP_CONSTANTS.PLANS.FREE && normalized !== normalizePlan(userProfile.plan)) {
+      setSaveStatus('Plan changes require verified billing');
+      setTimeout(() => setSaveStatus(null), 3500);
+      return;
+    }
+    const nextProfile = { ...formData, plan: normalized };
     const previousProfile = formData;
 
     setFormData(nextProfile);
@@ -288,6 +302,40 @@ const Settings: React.FC<SettingsProps> = ({
       setSaveStatus('Save failed');
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleDeleteAccount = async () => {
+    if (deleteConfirmText.trim().toUpperCase() !== 'DELETE') return;
+    setIsDeletingAccount(true);
+    setDeleteAccountError(null);
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData?.session?.access_token;
+      const res = await fetch(apiUrl('/api/account/delete'), {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      });
+      if (!res.ok) {
+        let msg = 'Account deletion service is temporarily unavailable. Use the email request option below and we will delete your account within 48 hours.';
+        try {
+          const body = await res.json();
+          if (body?.error && res.status !== 404 && res.status !== 405) msg = String(body.error);
+        } catch { /* keep fallback message */ }
+        setDeleteAccountError(msg);
+        return;
+      }
+      setShowDeleteAccountConfirm(false);
+      setDeleteConfirmText('');
+      await supabase.auth.signOut().catch(() => {});
+      onLogout?.();
+    } catch {
+      setDeleteAccountError('Could not reach the account deletion service. Check your connection or use the email request option below.');
+    } finally {
+      setIsDeletingAccount(false);
     }
   };
 
@@ -1047,14 +1095,14 @@ const Settings: React.FC<SettingsProps> = ({
                             </div>
                             <button
                             onClick={() => { void handlePlanSwitch(plan.id); }}
-                            disabled={active}
+                            disabled={active || (!allowBetaPlanSwitch && plan.id !== 'FREE TIER (JOURNALER)')}
                             className={`rounded-lg px-2.5 py-1.5 text-[11px] font-black uppercase tracking-[0.16em] transition-all ${
-                              active
-                                  ? 'cursor-default bg-black text-zinc-400'
+                              active || (!allowBetaPlanSwitch && plan.id !== 'FREE TIER (JOURNALER)')
+                                  ? 'cursor-default bg-black text-zinc-400 opacity-60'
                                   : 'bg-[#FF4F01] text-white hover:scale-[1.02]'
                               }`}
                             >
-                              {active ? 'Active' : 'Switch'}
+                              {active ? 'Active' : (!allowBetaPlanSwitch && plan.id !== 'FREE TIER (JOURNALER)' ? 'Unavailable' : 'Switch')}
                             </button>
                           </div>
                         </div>
@@ -1066,7 +1114,82 @@ const Settings: React.FC<SettingsProps> = ({
             )}
 
             {effectiveTab === 'security' && (
-              <div className="space-y-5" />
+              <div className="space-y-5">
+                <section className="rounded-3xl border border-rose-500/25 bg-rose-500/5 p-5">
+                  <div className="flex items-start justify-between gap-4 flex-col sm:flex-row">
+                    <div>
+                      <p className="text-[10px] font-black uppercase tracking-[0.22em] text-rose-400">Danger Zone</p>
+                      <h3 className="mt-1 text-base font-black tracking-tight text-white">Delete Account</h3>
+                      <p className="mt-1.5 text-[13px] leading-relaxed text-zinc-400 max-w-xl">
+                        Permanently delete your JFX Journal account, synced trades, notes, and uploaded media. This action cannot be undone.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeleteAccountError(null);
+                        setDeleteConfirmText('');
+                        setShowDeleteAccountConfirm(true);
+                      }}
+                      className="shrink-0 inline-flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs font-black uppercase tracking-wider text-rose-300 hover:bg-rose-500/20 transition-colors"
+                    >
+                      <Trash2 size={14} /> Delete Account
+                    </button>
+                  </div>
+
+                  {showDeleteAccountConfirm && (
+                    <div className="mt-4 rounded-2xl border border-rose-500/30 bg-black/60 p-4 space-y-3">
+                      <p className="text-xs text-zinc-300">
+                        Type <span className="font-mono font-bold text-rose-400">DELETE</span> below to confirm permanent account deletion.
+                      </p>
+                      <input
+                        type="text"
+                        value={deleteConfirmText}
+                        onChange={(e) => setDeleteConfirmText(e.target.value)}
+                        placeholder="Type DELETE to confirm"
+                        className="w-full rounded-xl border border-white/10 bg-black px-3.5 py-2.5 text-sm font-mono text-white outline-none focus:border-rose-500"
+                      />
+                      {deleteAccountError && (
+                        <div className="space-y-2">
+                          <p className="text-xs text-rose-300">{deleteAccountError}</p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const subject = encodeURIComponent('JFX Journal Account Deletion Request');
+                              const body = encodeURIComponent(`Please permanently delete my JFX Journal account.\n\nAccount email: ${userEmail || 'unknown'}\nUser ID: ${userId || 'unknown'}`);
+                              void openExternalUrl(`mailto:support@jfxjournal.site?subject=${subject}&body=${body}`);
+                            }}
+                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#FF4F01] hover:underline"
+                          >
+                            <Mail size={13} /> Request deletion by email
+                          </button>
+                        </div>
+                      )}
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteAccount()}
+                          disabled={deleteConfirmText.trim().toUpperCase() !== 'DELETE' || isDeletingAccount}
+                          className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-black uppercase tracking-wider text-white disabled:opacity-40 hover:bg-rose-500 transition-colors"
+                        >
+                          {isDeletingAccount ? 'Deleting...' : 'Confirm Delete'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowDeleteAccountConfirm(false);
+                            setDeleteConfirmText('');
+                            setDeleteAccountError(null);
+                          }}
+                          className="rounded-xl border border-white/10 px-4 py-2 text-xs font-bold text-zinc-300 hover:bg-white/5 transition-colors"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </section>
+              </div>
             )}
 
             {effectiveTab === 'developer-tools' && (

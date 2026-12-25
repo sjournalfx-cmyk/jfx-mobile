@@ -1,4 +1,8 @@
 import { supabase } from '../lib/supabase';
+import { isNative } from '../lib/capacitor';
+import { clearDisciplineLocalData } from '../lib/tradingLocks';
+
+const normalizeEmail = (email: string) => email.trim().toLowerCase();
 
 const withAuthTimeout = async <T>(promise: PromiseLike<T>, timeoutMs = 15000): Promise<T> => {
   let timer: any;
@@ -16,10 +20,11 @@ const withAuthTimeout = async <T>(promise: PromiseLike<T>, timeoutMs = 15000): P
 
 export const authService = {
   async signUp(email: string, password: string, name: string) {
+    const cleanEmail = normalizeEmail(email);
     return withAuthTimeout(
       (async () => {
         const { data, error } = await supabase.auth.signUp({
-          email,
+          email: cleanEmail,
           password,
           options: {
             data: {
@@ -34,10 +39,11 @@ export const authService = {
   },
 
   async signIn(email: string, password: string) {
+    const cleanEmail = normalizeEmail(email);
     return withAuthTimeout(
       (async () => {
         const { data, error } = await supabase.auth.signInWithPassword({
-          email,
+          email: cleanEmail,
           password,
         });
         return { data, error };
@@ -52,14 +58,16 @@ export const authService = {
    * skipBrowserRedirect the raw URL is returned for Custom Tab open.
    */
   async signInWithGoogle(redirectTo: string, skipBrowserRedirect = false) {
-    const { data, error } = await supabase.auth.signInWithOAuth({
-      provider: 'google',
-      options: {
-        redirectTo,
-        skipBrowserRedirect,
-      },
-    });
-    return { data, error };
+    return withAuthTimeout(
+      supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo,
+          skipBrowserRedirect,
+        },
+      }),
+      15000
+    );
   },
 
   /**
@@ -68,13 +76,16 @@ export const authService = {
    * redirect; the appUrlOpen listener in App.tsx completes the session.
    */
   async signInWithGoogleNative() {
-    const { data, error } = await supabase.auth.signInWithOAuth({
-      provider: 'google',
-      options: {
-        redirectTo: 'site.jfxjournal.app://auth-callback',
-        skipBrowserRedirect: true,
-      },
-    });
+    const { data, error } = await withAuthTimeout(
+      supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: 'site.jfxjournal.app://auth-callback',
+          skipBrowserRedirect: true,
+        },
+      }),
+      15000
+    );
     if (error || !data?.url) {
       return { data, error: error || new Error('Could not start Google sign-in.') };
     }
@@ -88,11 +99,13 @@ export const authService = {
   },
 
   async verifyOtp(email: string, token: string, type: 'signup' | 'email' | 'recovery' = 'signup') {
+    const cleanEmail = normalizeEmail(email);
+    const cleanToken = token.replace(/\D/g, '');
     return withAuthTimeout(
       (async () => {
         const { data, error } = await supabase.auth.verifyOtp({
-          email,
-          token,
+          email: cleanEmail,
+          token: cleanToken,
           type,
         });
         return { data, error };
@@ -102,11 +115,12 @@ export const authService = {
   },
 
   async resendOtp(email: string, type: 'signup' = 'signup') {
+    const cleanEmail = normalizeEmail(email);
     return withAuthTimeout(
       (async () => {
         const { data, error } = await supabase.auth.resend({
           type,
-          email,
+          email: cleanEmail,
         });
         return { data, error };
       })(),
@@ -115,10 +129,14 @@ export const authService = {
   },
 
   async resetPassword(email: string) {
+    const cleanEmail = normalizeEmail(email);
+    const redirectTo = isNative
+      ? 'site.jfxjournal.app://auth-callback?type=recovery'
+      : `${window.location.origin}/auth/callback?type=recovery`;
     return withAuthTimeout(
       (async () => {
-        const { data, error } = await supabase.auth.resetPasswordForEmail(email, {
-          redirectTo: `${window.location.origin}`,
+        const { data, error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+          redirectTo,
         });
         return { data, error };
       })(),
@@ -140,6 +158,9 @@ export const authService = {
 
   async signOut() {
     const { error } = await supabase.auth.signOut();
+    // Discipline caches are not user-scoped — clear them so the next account
+    // on this browser cannot inherit or re-publish the previous user's rules.
+    try { clearDisciplineLocalData(); } catch { /* storage blocked */ }
     return { error };
   },
 

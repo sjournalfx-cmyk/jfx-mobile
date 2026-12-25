@@ -36,11 +36,16 @@ const digitsForName = (symbolName: string, explicit?: number): number => {
   return 5;
 };
 
-const scaleDown = (raw: unknown, digits: number): number | undefined => {
+const formatLevel = (raw: unknown): number | undefined => {
   if (raw === undefined || raw === null || raw === '') return undefined;
   const n = Number(raw);
-  if (!Number.isFinite(n) || n === 0) return undefined;
-  return n / Math.pow(10, digits);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+};
+
+const sanitizeDecimal = (raw: string): string => {
+  const cleaned = raw.replace(/[^0-9.]/g, '');
+  const dot = cleaned.indexOf('.');
+  return dot === -1 ? cleaned : cleaned.slice(0, dot + 1) + cleaned.slice(dot + 1).replace(/\./g, '');
 };
 
 /**
@@ -101,8 +106,8 @@ export const CtraderPositionRow: React.FC<CtraderPositionRowProps> = ({
   }, [currentPrice]);
 
   const openEditor = () => {
-    const sl = scaleDown(p.stopLoss, digits);
-    const tp = scaleDown(p.takeProfit, digits);
+    const sl = formatLevel(p.stopLoss);
+    const tp = formatLevel(p.takeProfit);
     setSlInput(sl !== undefined ? String(sl) : '');
     setTpInput(tp !== undefined ? String(tp) : '');
     setIsEditing(true);
@@ -137,14 +142,20 @@ export const CtraderPositionRow: React.FC<CtraderPositionRowProps> = ({
   };
 
   const handleSave = async () => {
-    const sl = slInput.trim() === '' ? undefined : Number(slInput);
-    const tp = tpInput.trim() === '' ? undefined : Number(tpInput);
-    if (sl !== undefined && !Number.isFinite(sl)) {
-      addToast({ type: 'error', title: 'Invalid stop loss', message: 'Stop loss must be a valid price.', duration: 5000 });
+    const hadSl = formatLevel(p.stopLoss) !== undefined;
+    const hadTp = formatLevel(p.takeProfit) !== undefined;
+    const slTrim = slInput.trim();
+    const tpTrim = tpInput.trim();
+    // Clearing a previously set level sends 0 (remove on cTrader); leaving an
+    // unset field blank sends undefined (keep unchanged).
+    const sl = slTrim === '' ? (hadSl ? 0 : undefined) : Number(slTrim);
+    const tp = tpTrim === '' ? (hadTp ? 0 : undefined) : Number(tpTrim);
+    if (sl !== undefined && (!Number.isFinite(sl) || sl < 0)) {
+      addToast({ type: 'error', title: 'Invalid stop loss', message: 'Stop loss must be a valid non-negative price.', duration: 5000 });
       return;
     }
-    if (tp !== undefined && !Number.isFinite(tp)) {
-      addToast({ type: 'error', title: 'Invalid take profit', message: 'Take profit must be a valid price.', duration: 5000 });
+    if (tp !== undefined && (!Number.isFinite(tp) || tp < 0)) {
+      addToast({ type: 'error', title: 'Invalid take profit', message: 'Take profit must be a valid non-negative price.', duration: 5000 });
       return;
     }
     setIsBusy(true);
@@ -288,10 +299,10 @@ export const CtraderPositionRow: React.FC<CtraderPositionRowProps> = ({
               }>
                 {formattedCurrentPrice}
               </span>
-              {(scaleDown(p.stopLoss, digits) !== undefined || scaleDown(p.takeProfit, digits) !== undefined) && (
+              {(formatLevel(p.stopLoss) !== undefined || formatLevel(p.takeProfit) !== undefined) && (
                 <span className="text-[10px] text-zinc-500 ml-1">
-                  {scaleDown(p.stopLoss, digits) !== undefined && `sl: ${scaleDown(p.stopLoss, digits)} `}
-                  {scaleDown(p.takeProfit, digits) !== undefined && `tp: ${scaleDown(p.takeProfit, digits)}`}
+                  {formatLevel(p.stopLoss) !== undefined && `sl: ${formatLevel(p.stopLoss)} `}
+                  {formatLevel(p.takeProfit) !== undefined && `tp: ${formatLevel(p.takeProfit)}`}
                 </span>
               )}
             </div>
@@ -313,9 +324,9 @@ export const CtraderPositionRow: React.FC<CtraderPositionRowProps> = ({
                 <label className="block text-[9px] font-bold uppercase tracking-widest text-zinc-500 mb-1">Stop loss</label>
                 <input
                   value={slInput}
-                  onChange={(e) => setSlInput(e.target.value.replace(/[^0-9.]/g, ''))}
+                  onChange={(e) => setSlInput(sanitizeDecimal(e.target.value))}
                   inputMode="decimal"
-                  placeholder="Empty = keep"
+                  placeholder="Empty = remove/keep"
                   aria-label="Stop loss price"
                   className="w-full h-10 rounded-lg border bg-[#000000] border-[#27272a] px-2.5 text-[12px] tabular-nums text-white placeholder:text-zinc-600 outline-none focus:border-[#FF4F01]"
                 />
@@ -324,9 +335,9 @@ export const CtraderPositionRow: React.FC<CtraderPositionRowProps> = ({
                 <label className="block text-[10px] font-bold uppercase tracking-widest text-zinc-500 mb-1">Take profit</label>
                 <input
                   value={tpInput}
-                  onChange={(e) => setTpInput(e.target.value.replace(/[^0-9.]/g, ''))}
+                  onChange={(e) => setTpInput(sanitizeDecimal(e.target.value))}
                   inputMode="decimal"
-                  placeholder="Empty = keep"
+                  placeholder="Empty = remove/keep"
                   aria-label="Take profit price"
                   className="w-full h-10 rounded-lg border bg-[#000000] border-[#27272a] px-2.5 text-[12px] tabular-nums text-white placeholder:text-zinc-600 outline-none focus:border-[#FF4F01]"
                 />

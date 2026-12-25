@@ -3,11 +3,17 @@ import React, { useState, useRef, useEffect } from 'react';
 import { User, DollarSign, Zap, ChevronRight, CheckCircle2, ArrowRight, ArrowLeft, Terminal, Shield, Check, Wallet, Lock } from 'lucide-react';
 import { UserProfile } from '../types';
 import { dataService } from '../services/dataService';
+import { NoConnectionState } from './log-trade/NoConnectionState';
+
+export type OnboardingNextAction =
+  | { type: 'dashboard' }
+  | { type: 'connect-ctrader' }
+  | { type: 'manual-log' }
+  | { type: 'import-csv'; csvText: string };
 
 interface OnboardingProps {
   isDarkMode: boolean;
-  onComplete: (profile: UserProfile) => void;
-  onExploreDemo: () => void;
+  onComplete: (profile: UserProfile, nextAction?: OnboardingNextAction) => void;
 }
 
 const CURRENCIES = [
@@ -65,9 +71,10 @@ const premiumAvatars = [
   'https://api.dicebear.com/7.x/adventurer/svg?seed=3&backgroundColor=c7d2fe',
 ];
 
-const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExploreDemo }) => {
+const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete }) => {
   const [step, setStep] = useState(1);
   const [agreedToTerms, setAgreedToTerms] = useState(false);
+  const [showAccountConfig, setShowAccountConfig] = useState(false);
 
   const [formData, setFormData] = useState<Partial<UserProfile>>({
     name: '',
@@ -104,12 +111,16 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
   };
 
   const prevStep = () => {
+    if (showAccountConfig) {
+      setShowAccountConfig(false);
+      return;
+    }
     setStep(s => Math.max(s - 1, 1));
   };
 
-  const handleFinish = () => {
-    if (formData.name && formData.country && formData.accountName) {
-      onComplete(formData as UserProfile);
+  const handleFinish = (nextAction: OnboardingNextAction = { type: 'dashboard' }) => {
+    if (formData.name && formData.country) {
+      onComplete(formData as UserProfile, nextAction);
     }
   };
 
@@ -137,11 +148,11 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
 
   return (
     <div className={`fixed inset-0 z-[200] flex flex-col items-center justify-start overflow-y-auto ${containerBg} ${textColor} font-sans`}>
-      <div className="w-full max-w-6xl px-6 py-12 lg:py-20 flex flex-col min-h-full">
+      <div className="w-full max-w-6xl px-6 pt-[max(2.75rem,env(safe-area-inset-top))] pb-[max(5.5rem,calc(env(safe-area-inset-bottom)+4.5rem))] lg:py-20 flex flex-col min-h-full">
 
         {/* Header Navigation */}
-        <div className="flex items-center justify-between mb-12">
-          <div className="flex gap-1.5 items-center">
+        <div className="flex items-center justify-between gap-2 mb-6 lg:mb-12">
+          <div className="flex gap-1.5 items-center shrink-0">
             {[1, 2, 3, 4, 5].map((s) => (
               <div
                 key={s}
@@ -150,15 +161,17 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
               />
             ))}
           </div>
-            <p className="text-[11px] font-bold uppercase tracking-widest opacity-50">{stepsLeftLabel}</p>
-          <div className="flex items-center gap-4">
-            {step === 5 && (
+          {step !== 5 && (
+            <p className="text-[11px] font-bold uppercase tracking-widest opacity-50 whitespace-nowrap">{stepsLeftLabel}</p>
+          )}
+          <div className="flex items-center gap-2 sm:gap-4 shrink-0">
+            {step === 5 && !showAccountConfig && (
               <div className="flex gap-2">
-                <span className="border border-[#FF4F01] text-[10px] font-bold px-2 py-1 rounded text-[#FF4F01] uppercase tracking-widest animate-pulse">Final Step</span>
+                <span className="border border-[#FF4F01] text-[10px] font-bold px-2 py-1 rounded text-[#FF4F01] uppercase tracking-widest animate-pulse whitespace-nowrap">Final Step</span>
               </div>
             )}
-            <div className="bg-zinc-100 dark:bg-black px-3 py-1.5 rounded-md text-[11px] font-bold text-zinc-500 uppercase tracking-widest border border-zinc-200 dark:border-zinc-800">
-              Step {step} of {totalStepsUI}
+            <div className="bg-zinc-100 dark:bg-black px-3 py-1.5 rounded-md text-[11px] font-bold text-zinc-500 uppercase tracking-widest border border-zinc-200 dark:border-zinc-800 whitespace-nowrap">
+              {showAccountConfig ? 'Account Setup' : `Step ${step} of ${totalStepsUI}`}
             </div>
           </div>
         </div>
@@ -196,23 +209,23 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
 
           {step === 2 && (
             <div className="animate-in fade-in slide-in-from-bottom-4 duration-500 max-w-4xl">
-              <h1 className="text-5xl font-bold tracking-tight mb-4">Trading Persona</h1>
-              <p className={`text-lg mb-12 ${subTextColor}`}>Help us understand your trading background and style.</p>
+              <h1 className="text-3xl sm:text-5xl font-bold tracking-tight mb-2 sm:mb-4">Trading Persona</h1>
+              <p className={`text-sm sm:text-lg mb-5 sm:mb-12 ${subTextColor}`}>Help us understand your trading background and style.</p>
 
-              <div className="space-y-12">
+              <div className="space-y-5 sm:space-y-12">
                 <div>
-                  <label className="text-[11px] font-black uppercase tracking-[0.2em] mb-6 block opacity-60">Experience Level</label>
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                  <label className="text-[11px] font-black uppercase tracking-[0.2em] mb-2.5 sm:mb-6 block opacity-60">Experience Level</label>
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 sm:gap-4">
                     {['Beginner', 'Intermediate', 'Advanced', 'Pro'].map((lvl) => (
                       <button
                         key={lvl}
                         onClick={() => setFormData({ ...formData, experienceLevel: lvl as any })}
-                        className={`p-6 rounded-xl border-2 text-left transition-all relative ${formData.experienceLevel === lvl
+                        className={`p-3.5 sm:p-6 rounded-xl border-2 text-left transition-all relative ${formData.experienceLevel === lvl
                             ? 'border-[#FF4F01] bg-[#FF4F01]/5'
                             : isDarkMode ? 'border-zinc-800 bg-[#111]' : 'border-zinc-100 bg-white shadow-sm'
                           }`}
                       >
-                        <div className="font-bold text-sm mb-1">{lvl}</div>
+                        <div className="font-bold text-sm mb-0.5">{lvl}</div>
                         {formData.experienceLevel === lvl && <div className="absolute top-3 right-3 text-[#FF4F01]"><Check size={14} /></div>}
                       </button>
                     ))}
@@ -220,20 +233,20 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
                 </div>
 
                 <div>
-                  <label className="text-[11px] font-black uppercase tracking-[0.2em] mb-6 block opacity-60">Select your strategy profile</label>
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                  <label className="text-[11px] font-black uppercase tracking-[0.2em] mb-2.5 sm:mb-6 block opacity-60">Select your strategy profile</label>
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 sm:gap-4">
                     {STRATEGY_PROFILES.map((profile) => {
                       const isActive = activeStrategy === profile;
                       return (
                         <button
                           key={profile}
                           onClick={() => selectStrategyProfile(profile)}
-                          className={`p-6 rounded-xl border-2 text-left transition-all relative ${isActive
+                          className={`p-3.5 sm:p-6 rounded-xl border-2 text-left transition-all relative ${isActive
                               ? 'border-[#FF4F01] bg-[#FF4F01]/5'
                               : isDarkMode ? 'border-zinc-800 bg-[#111]' : 'border-zinc-100 bg-white shadow-sm'
                             }`}
                         >
-                          <div className="font-bold text-sm mb-1">{profile}</div>
+                          <div className="font-bold text-sm mb-0.5">{profile}</div>
                           {isActive && <div className="absolute top-3 right-3 text-[#FF4F01]"><Check size={14} /></div>}
                         </button>
                       );
@@ -242,13 +255,13 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
                 </div>
 
                 <div>
-                  <label className="text-[11px] font-black uppercase tracking-[0.2em] mb-6 block opacity-60">Trading Style</label>
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                  <label className="text-[11px] font-black uppercase tracking-[0.2em] mb-2.5 sm:mb-6 block opacity-60">Trading Style</label>
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 sm:gap-4">
                     {['Scalper', 'Day Trader', 'Swing Trader', 'Investor'].map((style) => (
                       <button
                         key={style}
                         onClick={() => setFormData({ ...formData, tradingStyle: style as any })}
-                        className={`p-6 rounded-xl border-2 text-left transition-all relative ${formData.tradingStyle === style
+                        className={`p-3.5 sm:p-6 rounded-xl border-2 text-left transition-all relative ${formData.tradingStyle === style
                             ? 'border-[#FF4F01] bg-[#FF4F01]/5'
                             : isDarkMode ? 'border-zinc-800 bg-[#111]' : 'border-zinc-100 bg-white shadow-sm'
                           }`}
@@ -323,62 +336,6 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
 
           {step === 4 && (
             <div className="animate-in fade-in slide-in-from-bottom-4 duration-500 max-w-4xl">
-              <h1 className="text-5xl font-bold tracking-tight mb-4">Account Configuration</h1>
-              <p className={`text-lg mb-12 ${subTextColor}`}>Define your primary trading account details and base currency.</p>
-
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-12 mb-10">
-                <div className="space-y-8">
-                  <div className="group">
-                    <label className="text-[11px] font-black uppercase tracking-[0.2em] mb-3 block opacity-60">Account Name</label>
-                    <div className="relative">
-                      <Wallet className="absolute left-0 top-1/2 -translate-y-1/2 text-[#FF4F01]" size={20} />
-                      <input
-                        value={formData.accountName}
-                        onChange={(e) => setFormData({ ...formData, accountName: e.target.value })}
-                        placeholder="e.g. IC Markets Live"
-                        className={`w-full bg-transparent border-b-2 pl-8 py-4 text-xl font-bold outline-none transition-all ${isDarkMode ? 'border-zinc-800 focus:border-[#FF4F01]' : 'border-zinc-200 focus:border-[#FF4F01]'}`}
-                      />
-                    </div>
-                  </div>
-                  <div className="group">
-                    <label className="text-[11px] font-black uppercase tracking-[0.2em] mb-3 block opacity-60">Initial Balance</label>
-                    <div className="relative">
-                      <span className="absolute left-0 top-1/2 -translate-y-1/2 text-[#FF4F01] font-bold text-xl">{formData.currencySymbol}</span>
-                      <input
-                        type="number"
-                        value={formData.initialBalance}
-                        onChange={(e) => setFormData({ ...formData, initialBalance: parseFloat(e.target.value) })}
-                        className={`w-full bg-transparent border-b-2 pl-8 py-4 text-xl font-mono font-bold outline-none transition-all ${isDarkMode ? 'border-zinc-800 focus:border-[#FF4F01]' : 'border-zinc-200 focus:border-[#FF4F01]'}`}
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="text-[11px] font-black uppercase tracking-[0.2em] mb-6 block opacity-60 ml-1">Base Currency</label>
-                  <div className="grid grid-cols-2 gap-4">
-                    {CURRENCIES.map((c) => (
-                      <button
-                        key={c.code}
-                        onClick={() => setFormData({ ...formData, currency: c.code, currencySymbol: c.symbol })}
-                        className={`p-6 rounded-xl border-2 text-left transition-all relative group ${formData.currency === c.code
-                            ? 'border-[#FF4F01] bg-[#FF4F01]/5'
-                            : isDarkMode ? 'border-zinc-800 bg-[#111]' : 'border-zinc-100 bg-white shadow-sm'
-                          }`}
-                      >
-                        <div className="font-black text-lg mb-1">{c.code}</div>
-                        <div className="text-[10px] opacity-40 uppercase font-black tracking-widest">{c.name}</div>
-                        {formData.currency === c.code && <div className="absolute top-4 right-4 text-[#FF4F01]"><CheckCircle2 size={20} /></div>}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {step === 5 && (
-            <div className="animate-in fade-in slide-in-from-bottom-4 duration-500 max-w-4xl">
               <h1 className="text-5xl font-bold tracking-tight mb-4">Choose Your Avatar</h1>
               <p className={`text-lg mb-8 ${subTextColor}`}>Select a persona that represents your trading style.</p>
 
@@ -430,13 +387,79 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
               </div>
             </div>
           )}
+
+          {step === 5 && !showAccountConfig && (
+            <div className="-mx-6 sm:mx-0 w-[calc(100%+3rem)] sm:w-full flex-1 min-h-0">
+              <NoConnectionState
+                onConnect={() => handleFinish({ type: 'connect-ctrader' })}
+                onManualLog={() => setShowAccountConfig(true)}
+                onImportFile={(csvText) => handleFinish({ type: 'import-csv', csvText })}
+              />
+            </div>
+          )}
+
+          {step === 5 && showAccountConfig && (
+            <div className="animate-in fade-in slide-in-from-bottom-4 duration-500 max-w-4xl">
+              <h1 className="text-3xl sm:text-5xl font-bold tracking-tight mb-2 sm:mb-4">Account Configuration</h1>
+              <p className={`text-sm sm:text-lg mb-6 sm:mb-12 ${subTextColor}`}>Define your primary trading account details and base currency.</p>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 lg:gap-12 mb-4 sm:mb-10">
+                <div className="space-y-5 sm:space-y-8">
+                  <div className="group">
+                    <label className="text-[11px] font-black uppercase tracking-[0.2em] mb-3 block opacity-60">Account Name</label>
+                    <div className="relative">
+                      <Wallet className="absolute left-0 top-1/2 -translate-y-1/2 text-[#FF4F01]" size={20} />
+                      <input
+                        value={formData.accountName}
+                        onChange={(e) => setFormData({ ...formData, accountName: e.target.value })}
+                        placeholder="e.g. IC Markets Live"
+                        className={`w-full bg-transparent border-b-2 pl-8 py-4 text-xl font-bold outline-none transition-all ${isDarkMode ? 'border-zinc-800 focus:border-[#FF4F01]' : 'border-zinc-200 focus:border-[#FF4F01]'}`}
+                      />
+                    </div>
+                  </div>
+                  <div className="group">
+                    <label className="text-[11px] font-black uppercase tracking-[0.2em] mb-3 block opacity-60">Initial Balance</label>
+                    <div className="relative">
+                      <span className="absolute left-0 top-1/2 -translate-y-1/2 text-[#FF4F01] font-bold text-xl">{formData.currencySymbol}</span>
+                      <input
+                        type="number"
+                        value={formData.initialBalance}
+                        onChange={(e) => setFormData({ ...formData, initialBalance: parseFloat(e.target.value) })}
+                        className={`w-full bg-transparent border-b-2 pl-8 py-4 text-xl font-mono font-bold outline-none transition-all ${isDarkMode ? 'border-zinc-800 focus:border-[#FF4F01]' : 'border-zinc-200 focus:border-[#FF4F01]'}`}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-black uppercase tracking-[0.2em] mb-3 sm:mb-6 block opacity-60 ml-1">Base Currency</label>
+                  <div className="grid grid-cols-2 gap-3 sm:gap-4">
+                    {CURRENCIES.map((c) => (
+                      <button
+                        key={c.code}
+                        onClick={() => setFormData({ ...formData, currency: c.code, currencySymbol: c.symbol })}
+                        className={`p-4 sm:p-6 rounded-xl border-2 text-left transition-all relative group ${formData.currency === c.code
+                            ? 'border-[#FF4F01] bg-[#FF4F01]/5'
+                            : isDarkMode ? 'border-zinc-800 bg-[#111]' : 'border-zinc-100 bg-white shadow-sm'
+                          }`}
+                      >
+                        <div className="font-black text-lg mb-1">{c.code}</div>
+                        <div className="text-[10px] opacity-40 uppercase font-black tracking-widest">{c.name}</div>
+                        {formData.currency === c.code && <div className="absolute top-4 right-4 text-[#FF4F01]"><CheckCircle2 size={20} /></div>}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Sticky Footer */}
-        <div className="mt-8 lg:mt-16 pt-8 border-t border-zinc-100 dark:border-zinc-900 flex items-center justify-between">
+        <div className="mt-6 lg:mt-16 pt-4 sm:pt-8 pb-2 border-t border-zinc-100 dark:border-zinc-900 flex items-center justify-between">
           <button
             onClick={prevStep}
-            className={`flex items-center gap-2 px-8 py-3 rounded-xl font-bold text-sm transition-all border ${step === 1 ? 'opacity-0 pointer-events-none' : isDarkMode ? 'border-zinc-800 hover:bg-black text-zinc-400' : 'border-zinc-200 hover:bg-zinc-100 text-zinc-600'
+            className={`flex items-center gap-2 px-6 sm:px-8 py-3 rounded-xl font-bold text-sm transition-all border ${step === 1 ? 'opacity-0 pointer-events-none' : isDarkMode ? 'border-zinc-800 hover:bg-black text-zinc-400' : 'border-zinc-200 hover:bg-zinc-100 text-zinc-600'
               }`}
           >
             <ArrowLeft size={18} /> Back
@@ -449,7 +472,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
                   <button
                     onClick={nextStep}
                     disabled={(step === 1 && (!formData.name || !formData.country)) || (step === 3 && !agreedToTerms)}
-                    className="flex items-center gap-3 px-12 py-4 bg-[#FF4F01] hover:bg-[#e64601] text-white rounded-xl font-black text-sm shadow-xl shadow-[#FF4F01]/20 disabled:opacity-30 transition-all hover:translate-x-1"
+                    className="flex items-center gap-3 px-8 sm:px-12 py-3.5 sm:py-4 bg-[#FF4F01] hover:bg-[#e64601] text-white rounded-xl font-black text-sm shadow-xl shadow-[#FF4F01]/20 disabled:opacity-30 transition-all hover:translate-x-1"
                   >
                     Continue <ArrowRight size={20} />
                   </button>
@@ -458,10 +481,15 @@ const Onboarding: React.FC<OnboardingProps> = ({ isDarkMode, onComplete, onExplo
             ) : (
               <div className="flex items-center gap-4">
                 <button
-                  onClick={handleFinish}
-                  className="flex items-center gap-3 px-12 py-4 bg-[#FF4F01] hover:bg-[#e64601] text-white rounded-xl font-black text-sm shadow-xl shadow-[#FF4F01]/20 transition-all hover:scale-[1.05]"
+                  onClick={() => handleFinish({ type: showAccountConfig ? 'manual-log' : 'dashboard' })}
+                  disabled={showAccountConfig && !formData.accountName?.trim()}
+                  className="flex items-center gap-3 px-8 sm:px-12 py-3.5 sm:py-4 bg-[#FF4F01] hover:bg-[#e64601] text-white rounded-xl font-black text-sm shadow-xl shadow-[#FF4F01]/20 disabled:opacity-30 transition-all hover:scale-[1.05]"
                 >
-                  Get Started
+                  {showAccountConfig ? (
+                    <>Start Logging <ArrowRight size={20} /></>
+                  ) : (
+                    'Get Started'
+                  )}
                 </button>
               </div>
             )}

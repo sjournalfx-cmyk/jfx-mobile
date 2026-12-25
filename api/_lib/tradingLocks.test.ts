@@ -122,4 +122,24 @@ describe('server pendingChange semantics', () => {
     expect(evaluateLocks(locks as any, { symbolId: null, volumeLots: 1, fillsToday: 1 }, now).allowed).toBe(true);
     expect(evaluateLocks(locks as any, { symbolId: null, volumeLots: 1, fillsToday: 2 }, now).allowed).toBe(false);
   });
+
+  it('evaluateLocks blocks count_unavailable when fillsToday is null (Rust parity)', () => {
+    const locks = { maxTrades: { enabled: true, maxPerDay: 2 } };
+    const verdict = evaluateLocks(locks as any, { symbolId: null, volumeLots: 1, fillsToday: null }, now);
+    expect(verdict.allowed).toBe(false);
+    if (verdict.allowed === false) expect(verdict.reason).toBe('count_unavailable');
+    // Inactive rule does not block on unknown count.
+    const off = { maxTrades: { enabled: false, maxPerDay: 2 } };
+    expect(evaluateLocks(off as any, { symbolId: null, volumeLots: 1, fillsToday: null }, now).allowed).toBe(true);
+  });
+
+  it('evaluateLocks blocks an invalid lot range (min above max)', () => {
+    const locks = { lotGuard: { enabled: true, minLots: 0.5, maxLots: 0.1 } };
+    const verdict = evaluateLocks(locks as any, { symbolId: null, volumeLots: 0.2, fillsToday: 0 }, now);
+    expect(verdict.allowed).toBe(false);
+    if (verdict.allowed === false) {
+      expect(verdict.rule).toBe('lotGuard');
+      expect(verdict.message).toMatch(/min above max/);
+    }
+  });
 });
