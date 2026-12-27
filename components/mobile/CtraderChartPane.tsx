@@ -5,6 +5,7 @@ import { DrawingLayer } from '../backtest/DrawingLayer';
 import { useLiveCandles } from '../../hooks/useLiveCandles';
 import { haptic } from '../../lib/haptics';
 import { LIVE_TIMEFRAMES, type SplitPaneId } from '../../lib/chartSplit';
+import { filterTradesForReplay } from '../../lib/tradeMarkers';
 import type { Candle, Drawing, ToolType } from '../../types';
 
 export interface ChartPaneContext {
@@ -169,6 +170,14 @@ export const CtraderChartPane: React.FC<CtraderChartPaneProps> = ({
     return bars.slice(0, Math.min(bars.length, replayCutIndex + 1));
   }, [bars, isReplayActive, replayCutIndex]);
 
+  // During bar replay, markers must respect the cut: hide entries that happen
+  // after the cut bar and strip exits until their bar is revealed, otherwise
+  // the chart leaks future trade outcomes.
+  const visibleTrades = useMemo(() => {
+    if (!isReplayActive || replayCutIndex === null || replayCutIndex < 0) return trades;
+    return filterTradesForReplay(trades, displayBars);
+  }, [trades, displayBars, isReplayActive, replayCutIndex]);
+
   const loadOlderAnchored = useCallback(async () => {
     const added = await loadOlderBars();
     if (added > 0) onOlderBarsAdded(paneId, added);
@@ -277,7 +286,7 @@ export const CtraderChartPane: React.FC<CtraderChartPaneProps> = ({
   ctx.scrollToRealtime = scrollToRealtime;
   ctx.loadOlderBars = loadOlderBars;
 
-  const paneActive = isActive && !isReplayActive ? true : isActive;
+  const paneActive = isActive;
 
   return (
     <div className="relative min-h-0 min-w-0 overflow-hidden bg-[#000000]">
@@ -291,7 +300,7 @@ export const CtraderChartPane: React.FC<CtraderChartPaneProps> = ({
         {displayBars.length > 0 && (
           <CustomChart
             data={displayBars}
-            trades={trades as any}
+            trades={visibleTrades as any}
             drawings={drawings}
             isDarkMode
             showGrid

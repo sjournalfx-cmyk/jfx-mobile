@@ -30,6 +30,12 @@ import CustomChart, { PADDING_RIGHT } from './CustomChart';
 import Drawer from './ui/Drawer';
 import { DrawingToolbarV2 } from './backtest/DrawingToolbarV2';
 import { DrawingLayer } from './backtest/DrawingLayer';
+import { useLocalStorage } from '../hooks/useLocalStorage';
+import {
+  getReplayStartIndex,
+  getTradeMarkerIndices,
+  stripTradeExitFields,
+} from '../lib/tradeMarkers';
 
 // ─── Props ────────────────────────────────────────────────────────────────────
 
@@ -81,59 +87,6 @@ const stripLogicalAnchors = (drawings: Drawing[]): Drawing[] =>
     p1: { time: d.p1.time, price: d.p1.price },
     p2: d.p2 ? { time: d.p2.time, price: d.p2.price } : undefined,
   }));
-
-const parseTradeTimeSec = (value: unknown): number | null => {
-  if (value === null || value === undefined) return null;
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value) || value <= 0) return null;
-    return value > 1e11 ? Math.floor(value / 1000) : Math.floor(value);
-  }
-  if (typeof value === 'string') {
-    const t = value.trim();
-    if (!t) return null;
-    const ms = Date.parse(t);
-    if (Number.isFinite(ms)) return Math.floor(ms / 1000);
-    const alt = Date.parse(t.replace(/\./g, '/'));
-    return Number.isFinite(alt) ? Math.floor(alt / 1000) : null;
-  }
-  return null;
-};
-
-const findClosestCandleIndex = (candles: Candle[], targetSec: number | null, toleranceMultiple: number | null = null): number => {
-  if (targetSec === null || candles.length === 0) return -1;
-  let best = -1;
-  let minDiff = Infinity;
-  for (let i = 0; i < candles.length; i++) {
-    const t = candles[i].time;
-    if (!Number.isFinite(t)) continue;
-    const diff = Math.abs(t - targetSec);
-    if (diff < minDiff) { minDiff = diff; best = i; }
-  }
-  // Optional tolerance: reject a match that is implausibly far away (trade
-  // outside the loaded range) so a marker is never pinned to a wrong bar.
-  // Mirrors the guard CustomChart uses when it places the arrows, which keeps
-  // reveal and marker placement on the same bar.
-  if (toleranceMultiple !== null && best >= 0 && candles.length >= 2) {
-    const avgInterval = Math.abs(candles[candles.length - 1].time - candles[0].time) / (candles.length - 1);
-    if (avgInterval > 0 && minDiff > avgInterval * toleranceMultiple) return -1;
-  }
-  return best;
-};
-
-// Start the replay with context before the entry so the user actually has
-// bars to step through (starting at the last bar makes Play/Step dead).
-const getReplayStartIndex = (candles: Candle[], trade: Trade): number => {
-  if (!candles || candles.length === 0) return 0;
-  const entrySec = parseTradeTimeSec((trade as any).openTime ?? (trade as any).open_time);
-  const entryIdx = findClosestCandleIndex(candles, entrySec);
-  if (entryIdx >= 0) {
-    // ~50 bars of context before entry, clamped. If the entry is near the
-    // start, begin at 0 so the full run-up is visible.
-    return Math.max(0, Math.min(candles.length - 1, entryIdx - 50));
-  }
-  // No usable entry time: mirror BacktestLab and start near the beginning.
-  return Math.min(candles.length - 1, 50);
-};
 
 const TIMEFRAMES = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'];
 
@@ -230,11 +183,11 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
   const [isLocked, setIsLocked] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [hoveredDrawingId, setHoveredDrawingId] = useState<string | null>(null);
-  const [stickyMode, setStickyMode] = useState(false);
+  const [stickyMode, setStickyMode] = useLocalStorage<boolean>('jfx_trade_replay_tool_sticky', false);
   const [currentColor, setCurrentColor] = useState('#2962ff');
   const [currentStrokeWidth, setCurrentStrokeWidth] = useState(1);
   const [currentStrokeStyle, setCurrentStrokeStyle] = useState<'solid' | 'dashed' | 'dotted'>('solid');
-  const [toolbarOrientation, setToolbarOrientation] = useState<'horizontal' | 'vertical'>('vertical');
+  const [toolbarOrientation, setToolbarOrientation] = useLocalStorage<'horizontal' | 'vertical'>('jfx_trade_replay_toolbar_orientation', 'vertical');
   const [snapIndicator, setSnapIndicator] = useState<{ x: number; y: number } | null>(null);
   const [clipboard, setClipboard] = useState<Drawing | null>(null);
 
@@ -350,25 +303,14 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
     return candles.slice(0, validIdx + 1);
   }, [candles, currentIndex]);
 
-  // Bar indices for entry/exit, resolved once against the FULL candle set with
-  // the same parser + tolerance CustomChart uses to place its arrows.  Gating
-  // on indices (not on wall-clock time) is what keeps the reveal and the marker
-  // on the same bar — the old `new Date(openTime)` compare silently NaN'd on
-  // SAST/epoch timestamps and flipped one or more bars off.
+  // Bar indices for entry/exit, resolved against the FULL candle set with the
+  // same shared helpers CustomChart uses to place its arrows (containing-bar
+  // lookup + all timestamp aliases). Gating on indices (not wall-clock time)
+  // keeps the reveal and the marker on the same bar.
   const { entryBarIdx, exitBarIdx } = useMemo(() => {
     if (!trade || candles.length === 0) return { entryBarIdx: -1, exitBarIdx: -1 };
-    return {
-      entryBarIdx: findClosestCandleIndex(
-        candles,
-        parseTradeTimeSec((trade as any).openTime ?? (trade as any).open_time),
-        50
-      ),
-      exitBarIdx: findClosestCandleIndex(
-        candles,
-        parseTradeTimeSec((trade as any).closeTime ?? (trade as any).close_time),
-        50
-      ),
-    };
+    const { entryIdx, exitIdx } = getTradeMarkerIndices(candles, trade);
+    return { entryBarIdx: entryIdx, exitBarIdx: exitIdx };
   }, [trade, candles]);
 
   // Trade with entry/exit markers appearing realistically as replay advances.
@@ -377,8 +319,7 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
   const activeTradeForReplay = useMemo(() => {
     if (!trade || candles.length === 0) return null;
     // Entry time not resolvable within the loaded range: CustomChart cannot
-    // place a trustworthy arrow either (it would pin one to the newest bar and
-    // drag it along the edge), so show nothing rather than a wrong marker.
+    // place a trustworthy arrow either, so show nothing rather than a wrong marker.
     if (entryBarIdx < 0) return null;
     const currentBar = Math.min(Math.max(0, currentIndex), candles.length - 1);
     // Before entry: hide arrows
@@ -386,12 +327,10 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
     // Exit time unresolvable (open trade, or outside the range): never invent an
     // exit marker, so the entry-only form is the truthful state.
     if (exitBarIdx >= 0 && currentBar >= exitBarIdx) return trade;
-    // After entry, before exit: show entry arrow only
-    return {
-      ...trade,
-      closeTime: undefined,
-      exitPrice: undefined,
-    };
+    // After entry, before exit: show entry arrow only. Strip every exit alias
+    // (closeTime, close_time, exit_time, exitPrice, exit) so no renderer can
+    // leak the future exit.
+    return stripTradeExitFields(trade);
   }, [trade, candles.length, currentIndex, entryBarIdx, exitBarIdx]);
 
   // Y-domain anchors: reserve the entry/exit price range from the very first
@@ -618,6 +557,10 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
 
   // ── Drawing interaction handlers (mouse) ─────────────────────────────────
   const placingOneClickRef = useRef<'horizontal' | 'vertical' | null>(null);
+  // Touch hold-drag placement (one gesture): remembers the aim start point
+  // so a drag-release draws start→release (live chart parity).
+  const aimGestureRef = useRef<{ start: { time: number; price: number; logical: number }; hadDrawing: boolean } | null>(null);
+  const aimProvisionalRef = useRef(false);
   const selectBarMouseDownRef = useRef<{ x: number; y: number } | null>(null);
 
   const handleMouseUpdate = useCallback((x: number, y: number, coords: { time: number; price: number; logical: number } | null) => {
@@ -1167,6 +1110,8 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
     if (e.touches.length === 2 && (currentDrawing || aimPhaseRef.current !== 'idle')) {
       setCurrentDrawing(null);
       placingOneClickRef.current = null;
+      aimGestureRef.current = null;
+      aimProvisionalRef.current = false;
       setSnapIndicator(null);
       resetAim();
       clearLongPress();
@@ -1175,7 +1120,14 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
       hapticTick(10);
       return;
     }
-    if (e.touches.length !== 1) { clearLongPress(); setDragState(null); setDragStartPos(null); return; }
+    if (e.touches.length !== 1) {
+      clearLongPress();
+      aimGestureRef.current = null;
+      aimProvisionalRef.current = false;
+      setDragState(null);
+      setDragStartPos(null);
+      return;
+    }
     const touch = e.touches[0];
     const coords = getTouchCoords(touch);
     if (!coords) return;
@@ -1227,14 +1179,19 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
       return;
     }
     if (aimPlacement && !dragState) {
-      // Tap-tap model (touch): touch-down only seeds the aim cursor. The
-      // first tap arms p1 on lift (commitAimTap), the second tap finalizes
-      // p2; drags only move the cursor, nothing arms here. One-click/text
-      // tools only seed the cursor here — their tap commits on lift via
-      // commitAimTap.
+      // Aim model: a tap arms p1 (tap-tap), while a hold-drag draws
+      // start→release in one gesture. Seed a provisional preview stub for
+      // two-point tools so the ghost/boxes follow the finger from touch-down.
       snapHapticOnRef.current = false;
       const ac = beginAim(touch.identifier, coords.x, coords.y);
       if (ac) {
+        const hadDrawing = !!currentDrawing;
+        const start = { time: ac.time, price: ac.price, logical: ac.logical };
+        aimGestureRef.current = { start, hadDrawing };
+        if (!hadDrawing && activeTool !== 'horizontal' && activeTool !== 'vertical' && activeTool !== 'text') {
+          setCurrentDrawing(makeDrawingProps(start));
+          aimProvisionalRef.current = true;
+        }
         setMousePos({ x: ac.x, y: ac.y });
         noteAimSnap(ac);
       }
@@ -1284,7 +1241,14 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
   }, [getTouchCoords, getChartCoordinates, snapPoint, activeTool, currentDrawing, drawings, isSelectBarMode, candles.length, isLocked, selectedDrawingId, selectedIds, selectBarIndex, toolDefaults, currentColor, visibleCandles, pushUndo, updateDrawings, clearLongPress, finishToolAfterDraw, hapticTick, aimPlacement, dragState, beginAim, noteAimSnap, makeDrawingProps, aimPhaseRef, resetAim]);
 
   const onTouchMove = useCallback((e: React.TouchEvent) => {
-    if (e.touches.length !== 1) { setDragState(null); setDragStartPos(null); return; }
+    if (e.touches.length !== 1) {
+      aimGestureRef.current = null;
+      if (aimProvisionalRef.current) {
+        aimProvisionalRef.current = false;
+        setCurrentDrawing(null);
+      }
+      setDragState(null); setDragStartPos(null); return;
+    }
     const touch = e.touches[0];
     const coords = getTouchCoords(touch);
     if (!coords) return;
@@ -1305,12 +1269,28 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
     }
     if (aimPlacement && !dragState) {
       // Aim drag: move the decoupled cursor (magnet applied inside the
-      // resolver). Tap-tap model: nothing arms or commits on move; the
-      // first tap's lift arms p1 and the ghost follows after that.
+      // resolver). Update an armed/provisional preview's second point and
+      // Long/Short TP/SL so hold-drag previews the committed result.
       const mc = moveAim(touch.identifier, coords.x, coords.y);
       if (mc) {
         setMousePos({ x: mc.x, y: mc.y });
         noteAimSnap(mc);
+        if (currentDrawing) {
+          const pt: any = { time: mc.time, price: mc.price, logical: mc.logical };
+          if (currentDrawing.type === 'long' || currentDrawing.type === 'short') {
+            const isLong = currentDrawing.type === 'long';
+            const entryPrice = (currentDrawing as any).entry ?? currentDrawing.p1.price;
+            const mousePriceDist = Math.abs(mc.price - entryPrice);
+            const defaults = (toolDefaults as any)[currentDrawing.type] || {};
+            const rrRatio = defaults.rr2 || 2;
+            const vis = visibleCandles.slice(Math.max(0, visibleCandles.length - 20));
+            const avgRange = vis.length > 0 ? vis.reduce((s, c) => s + (c.high - c.low), 0) / vis.length : entryPrice * 0.005;
+            const risk = mousePriceDist > 0 ? mousePriceDist : (avgRange || entryPrice * 0.005);
+            setCurrentDrawing(prev => prev ? { ...prev, p2: pt, target: isLong ? entryPrice + (risk * rrRatio) : entryPrice - (risk * rrRatio), stop: isLong ? entryPrice - risk : entryPrice + risk } as any : null);
+          } else if (aimProvisionalRef.current) {
+            setCurrentDrawing(prev => prev ? { ...prev, p2: pt } as any : null);
+          }
+        }
       }
       queueTick();
       return;
@@ -1424,7 +1404,54 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
       const lift = e.changedTouches[0];
       const liftCoords = lift ? getTouchCoords(lift) : null;
       const kind = lift && liftCoords ? endAim(lift.identifier, liftCoords.x, liftCoords.y) : null;
+      const gesture = aimGestureRef.current;
+      const isSingleTapTool = activeTool === 'horizontal' || activeTool === 'vertical' || activeTool === 'text';
+      // Hold-and-drag-release (first gesture): draw anchor -> release in one
+      // motion for two-point tools; Long/Short risk comes from the drag.
+      if (kind === 'drag' && gesture && !gesture.hadDrawing && !isSingleTapTool && e.touches.length === 0) {
+        const c = aimCursorRef.current;
+        if (c) {
+          const pt: any = { time: c.time, price: c.price, logical: c.logical };
+          const base: any = currentDrawing && aimProvisionalRef.current
+            ? currentDrawing
+            : makeDrawingProps(gesture.start);
+          let finalized: any = { ...base, p2: pt };
+          if (base.type === 'long' || base.type === 'short') {
+            const isLong = base.type === 'long';
+            const entryPrice = base.entry ?? base.p1.price;
+            const mousePriceDist = Math.abs(c.price - entryPrice);
+            const defaults = (toolDefaults as any)[base.type] || {};
+            const rrRatio = defaults.rr2 || 2;
+            const vis = visibleCandles.slice(Math.max(0, visibleCandles.length - 20));
+            const avgRange = vis.length > 0 ? vis.reduce((s, cc) => s + (cc.high - cc.low), 0) / vis.length : entryPrice * 0.005;
+            const risk = mousePriceDist > 0 ? mousePriceDist : (avgRange || entryPrice * 0.005);
+            finalized = {
+              ...base,
+              p2: pt,
+              target: isLong ? entryPrice + (risk * rrRatio) : entryPrice - (risk * rrRatio),
+              stop: isLong ? entryPrice - risk : entryPrice + risk,
+            };
+          }
+          pushUndo(drawings);
+          updateDrawings(prev => [...prev, finalized]);
+          setSelectedIds([finalized.id]);
+          setCurrentDrawing(null);
+          setSnapIndicator(null);
+          snapHapticOnRef.current = false;
+          hapticTick(8);
+          finishToolAfterDraw();
+          if (stickyMode) setAimPhase('aim-p1'); else resetAim();
+          aimGestureRef.current = null;
+          aimProvisionalRef.current = false;
+          longPressTriggeredRef.current = false;
+          setDragState(null);
+          setDragStartPos(null);
+          return;
+        }
+      }
       if (kind && e.touches.length === 0) commitAimTap();
+      aimGestureRef.current = null;
+      aimProvisionalRef.current = false;
       longPressTriggeredRef.current = false;
       setDragState(null);
       setDragStartPos(null);
@@ -1507,7 +1534,7 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
     setDragStartPos(null);
     setSnapIndicator(null);
     snapHapticOnRef.current = false;
-  }, [clearLongPress, dragState, drawings, currentDrawing, mousePos, pushUndo, updateDrawings, finishToolAfterDraw, isSelectBarMode, selectBarIndex, isAutoFollow, activeTool, hapticTick, getTouchCoords, getChartCoordinates, snapPoint, trade.id, aimPlacement, endAim, commitAimTap]);
+  }, [clearLongPress, dragState, drawings, currentDrawing, mousePos, pushUndo, updateDrawings, finishToolAfterDraw, isSelectBarMode, selectBarIndex, isAutoFollow, activeTool, hapticTick, getTouchCoords, getChartCoordinates, snapPoint, trade.id, aimPlacement, endAim, commitAimTap, aimCursorRef, setAimPhase, resetAim, stickyMode, toolDefaults, visibleCandles]);
 
   // ── Drawing CRUD ─────────────────────────────────────────────────────────
   const clearDrawings = useCallback(() => {
@@ -1879,6 +1906,7 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
               drawingsCount={drawings.length}
               stickyMode={stickyMode}
               toggleStickyMode={toggleStickyMode}
+              surfaceId="replay"
             />
           </div>
         )}
@@ -2093,6 +2121,7 @@ const TradeReplayOverlay: React.FC<TradeReplayOverlayProps> = ({
             drawingsCount={drawings.length}
             stickyMode={stickyMode}
             toggleStickyMode={toggleStickyMode}
+            surfaceId="replay"
           />
         </div>
       )}

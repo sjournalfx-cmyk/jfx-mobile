@@ -8,12 +8,21 @@ import { haptic } from '../../lib/haptics';
 interface ChecklistBuilderProps {
   isDarkMode?: boolean;
   helpSignal?: number;
+  /** Called once the incoming helpSignal has opened the help drawer, so the parent can reset it. */
+  onHelpHandled?: () => void;
 }
 
 const PHASE_SHORT: Record<ChecklistPhase, string> = {
   'pre-entry': 'Before',
   'in-trade': 'In',
   'post-trade': 'After',
+};
+
+/** Accordion section headings (2+ words); chips keep PHASE_SHORT for tight space. */
+const PHASE_HEADING: Record<ChecklistPhase, string> = {
+  'pre-entry': 'Before Entry',
+  'in-trade': 'During Trade',
+  'post-trade': 'After Exit',
 };
 
 const PHASE_ORDER: ChecklistPhase[] = ['pre-entry', 'in-trade', 'post-trade'];
@@ -24,10 +33,9 @@ const PHASE_BADGE: Record<ChecklistPhase, string> = {
   'post-trade': 'text-amber-400',
 };
 
-type Filter = 'all' | ChecklistPhase;
-
 /**
- * Rule card: phase badge + text + visible edit button.
+ * Rule card: text + visible edit button. The phase is conveyed by the
+ * accordion section the card sits in, so no per-card phase badge is shown.
  * Tap card or pencil to expand inline editor (input + phase chips + save/delete).
  */
 const RuleCard: React.FC<{
@@ -106,9 +114,6 @@ const RuleCard: React.FC<{
       onClick={() => { try { haptic.selection(); } catch {} onBeginEdit(); }}
       className={`rounded-xl border-0 p-3 flex items-center gap-3 cursor-pointer active:scale-[0.99] transition-transform ${cardBg}`}
     >
-      <span className={`shrink-0 px-2 py-1 rounded-md text-[9px] font-black uppercase tracking-widest ${PHASE_BADGE[item.phase]}`}>
-        {PHASE_SHORT[item.phase]}
-      </span>
       <p className={`flex-1 min-w-0 text-[13px] leading-snug ${isDarkMode ? 'text-zinc-200' : 'text-slate-800'}`}>
         {item.text}
       </p>
@@ -119,7 +124,7 @@ const RuleCard: React.FC<{
   );
 };
 
-export const ChecklistBuilder: React.FC<ChecklistBuilderProps> = ({ isDarkMode = true, helpSignal = 0 }) => {
+export const ChecklistBuilder: React.FC<ChecklistBuilderProps> = ({ isDarkMode = true, helpSignal = 0, onHelpHandled }) => {
   const {
     activeTemplate,
     addItem,
@@ -141,8 +146,11 @@ export const ChecklistBuilder: React.FC<ChecklistBuilderProps> = ({ isDarkMode =
   const [helpOpen, setHelpOpen] = useState(false);
 
   useEffect(() => {
-    if (helpSignal > 0) setHelpOpen(true);
-  }, [helpSignal]);
+    if (helpSignal > 0) {
+      setHelpOpen(true);
+      onHelpHandled?.();
+    }
+  }, [helpSignal, onHelpHandled]);
 
   const togglePhaseAccordion = (phaseId: ChecklistPhase) => {
     try { haptic.selection(); } catch {}
@@ -171,6 +179,8 @@ export const ChecklistBuilder: React.FC<ChecklistBuilderProps> = ({ isDarkMode =
     if (!newText.trim()) return;
     try { haptic.medium(); } catch {}
     addItem(newText, newPhase);
+    // Reveal the card the new rule landed in, otherwise it looks like nothing happened.
+    setOpenPhases((prev) => ({ ...prev, [newPhase]: true }));
     closeComposer();
   };
 
@@ -200,7 +210,7 @@ export const ChecklistBuilder: React.FC<ChecklistBuilderProps> = ({ isDarkMode =
         </div>
       )}
 
-      {/* 3 phase accordion cards: Before, In, After */}
+      {/* 3 phase accordion cards: Before Entry, During Trade, After Exit */}
       {PHASE_ORDER.map((phaseId) => {
         const items = activeTemplate.items.filter((i) => i.phase === phaseId);
         const isOpen = openPhases[phaseId];
@@ -216,7 +226,7 @@ export const ChecklistBuilder: React.FC<ChecklistBuilderProps> = ({ isDarkMode =
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 <span className={`text-[12px] font-black uppercase tracking-widest ${PHASE_BADGE[phaseId]}`}>
-                  {PHASE_SHORT[phaseId]}
+                  {PHASE_HEADING[phaseId]}
                 </span>
                 <span className={`text-[11px] font-bold ${isDarkMode ? 'text-zinc-500' : 'text-slate-400'}`}>
                   {items.length}
@@ -248,7 +258,11 @@ export const ChecklistBuilder: React.FC<ChecklistBuilderProps> = ({ isDarkMode =
                       onBeginEdit={() => { setEditingId(item.id); setEditText(item.text); }}
                       onCommitEdit={commitEdit}
                       onCancelEdit={cancelEdit}
-                      onPhase={(p) => updateItem(item.id, { phase: p })}
+                      onPhase={(p) => {
+                        updateItem(item.id, { phase: p });
+                        // Keep the editor visible after the move by expanding the destination card.
+                        setOpenPhases((prev) => ({ ...prev, [p]: true }));
+                      }}
                       onDelete={() => removeItem(item.id)}
                     />
                   ))

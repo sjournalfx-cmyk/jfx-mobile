@@ -11,6 +11,10 @@ import {
 } from '../services/ctraderService';
 import CustomChart from './CustomChart';
 import { Drawing } from './backtest/types';
+import {
+  findContainingCandleIndex,
+  resolveTradeTimes,
+} from '../lib/tradeMarkers';
 
 const TradeReplayOverlay = lazy(() => import('./TradeReplayOverlay'));
 
@@ -231,34 +235,9 @@ const TradeChartView: React.FC<TradeChartViewProps> = ({
   // (e.g. wrong per-symbol scaling from the feed).
   const markerInfo = useMemo(() => {
     if (candles.length < 2) return null;
-    const parseSec = (v: unknown): number | null => {
-      if (v === null || v === undefined) return null;
-      if (typeof v === 'number') {
-        if (!Number.isFinite(v) || v <= 0) return null;
-        return v > 1e11 ? Math.floor(v / 1000) : Math.floor(v);
-      }
-      if (typeof v === 'string') {
-        const t = v.trim();
-        if (!t) return null;
-        const ms = Date.parse(t);
-        if (Number.isFinite(ms)) return Math.floor(ms / 1000);
-        const alt = Date.parse(t.replace(/\./g, '/'));
-        return Number.isFinite(alt) ? Math.floor(alt / 1000) : null;
-      }
-      return null;
-    };
-    const closest = (sec: number | null): number => {
-      if (sec === null) return -1;
-      let best = -1;
-      let min = Infinity;
-      for (let i = 0; i < candles.length; i++) {
-        const d = Math.abs(candles[i].time - sec);
-        if (d < min) { min = d; best = i; }
-      }
-      return best;
-    };
-    const entryIdx = closest(parseSec(trade.openTime));
-    const exitIdx = closest(parseSec(trade.closeTime));
+    const { entrySec, exitSec } = resolveTradeTimes(trade);
+    const entryIdx = findContainingCandleIndex(candles, entrySec);
+    const exitIdx = findContainingCandleIndex(candles, exitSec);
     const hasEntryPrice = Number.isFinite(Number(trade.entryPrice)) && Number(trade.entryPrice) > 0;
     const hasExitPrice = Number.isFinite(Number(trade.exitPrice)) && Number(trade.exitPrice) > 0;
     let lo = Infinity;
@@ -268,23 +247,25 @@ const TradeChartView: React.FC<TradeChartViewProps> = ({
       if (Number.isFinite(c.high) && c.high > 0 && c.high > hi) hi = c.high;
     }
     const span = hi - lo;
+    // Same 0.5-span allowance as CustomChart's priceOnScale.
     const offScale = (p: number) =>
       Number.isFinite(p) && p > 0 && Number.isFinite(lo) && Number.isFinite(span) && span > 0 &&
-      (p < lo - span * 0.25 || p > hi + span * 0.25);
+      (p < lo - span * 0.5 || p > hi + span * 0.5);
     const entryOff = hasEntryPrice && offScale(Number(trade.entryPrice));
     const exitOff = hasExitPrice && offScale(Number(trade.exitPrice));
 
     if (entryIdx < 0 && exitIdx < 0) {
+      const noTimes = entrySec === null && exitSec === null;
       return {
         ok: false,
-        label: 'No timestamps',
-        detail: `Trade has no usable open/close time (openTime=${String(trade.openTime)}, closeTime=${String(trade.closeTime)}). Add timestamps to place markers.`,
+        label: noTimes ? 'No timestamps' : 'Outside candle range',
+        detail: `Trade has no usable open/close time inside the loaded candles (openTime=${String(trade.openTime)}, closeTime=${String(trade.closeTime)}, candles ${candles.length}).`,
       };
     }
     const problems: string[] = [];
-    if (entryIdx < 0) problems.push('entry: no usable time');
+    if (entryIdx < 0) problems.push(entrySec === null ? 'entry: no usable time' : 'entry: outside candle range');
     else if (entryOff) problems.push(`entry price ${trade.entryPrice} is far outside candle range ${lo}–${hi}`);
-    if (exitIdx < 0) problems.push('exit: no usable time');
+    if (exitIdx < 0) problems.push(exitSec === null ? 'exit: no usable time' : 'exit: outside candle range');
     else if (exitOff) problems.push(`exit price ${trade.exitPrice} is far outside candle range ${lo}–${hi}`);
     if (problems.length === 0) {
       return {
@@ -294,10 +275,10 @@ const TradeChartView: React.FC<TradeChartViewProps> = ({
       };
     }
     return { ok: false, label: `⚠ ${problems.join(' · ')}`, detail: problems.join('; ') };
-  }, [candles, trade.openTime, trade.closeTime, trade.entryPrice, trade.exitPrice]);
+  }, [candles, trade]);
 
   useEffect(() => {
-    if (status === 'done' && markerInfo) {
+    if (status === 'done' && markerInfo && import.meta.env.DEV) {
       console.debug('[TradeChartView] marker state', {
         tradeId: trade.id,
         pair: trade.pair,

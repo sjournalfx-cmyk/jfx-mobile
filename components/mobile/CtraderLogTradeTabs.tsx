@@ -158,6 +158,7 @@ export const CtraderLogTradeTabs: React.FC<CtraderLogTradeTabsProps> = ({
           ctidAccountId={ctidAccountId}
           isDemo={isDemo}
           portfolioId={portfolioId}
+          selectedSymbolId={sheetId ?? symbolId}
         />
         {sheetSymbol !== null && sheetId !== null && (
           <CtraderQuoteSheet

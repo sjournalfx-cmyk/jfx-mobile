@@ -136,7 +136,7 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
             </button>
           </div>
 
-          {/* Strategy Rules & Checklists (Discipline Engine) */}
+          {/* Rules & Trading Locks (Discipline Engine) */}
           <div>
             <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 mb-0.5">Discipline</p>
             <button

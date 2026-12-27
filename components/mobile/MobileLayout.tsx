@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useRef, Suspense } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback, Suspense } from 'react';
 import { Trade, UserProfile, DailyBias, EASession, Note, Goal, Portfolio, CashTransaction, MAX_PORTFOLIOS } from '../../types';
 import { useToast } from '../ui/Toast';
 import { type PsychologyInsightsEntry } from '../../lib/psychologyInsights';
@@ -175,6 +175,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   const [homeSubTab, setHomeSubTab] = useState<HomeSubTab>('dashboard');
   const [disciplineTab, setDisciplineTab] = useState<'rules' | 'locks'>('rules');
   const [disciplineHelpSignal, setDisciplineHelpSignal] = useState(0);
+  const handleDisciplineHelpHandled = useCallback(() => setDisciplineHelpSignal(0), []);
 
   // Apply/announce elapsed 24h loosening for every portfolio app-wide.
   const lockPortfolioIds = useMemo(() => (portfolios || []).map((p) => p.id), [portfolios]);
@@ -784,7 +785,11 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               </div>
               {disciplineTab === 'rules' ? (
                 <div role="tabpanel" id="discipline-panel-rules" aria-labelledby="discipline-tab-rules">
-                  <ChecklistBuilder isDarkMode={true} helpSignal={disciplineHelpSignal} />
+                  <ChecklistBuilder
+                    isDarkMode={true}
+                    helpSignal={disciplineHelpSignal}
+                    onHelpHandled={handleDisciplineHelpHandled}
+                  />
                 </div>
               ) : (
                 <div role="tabpanel" id="discipline-panel-locks" aria-labelledby="discipline-tab-locks">
@@ -796,6 +801,8 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
                     }
                     timezone={userProfile?.timezone}
                     onGoConnect={() => onViewChange('ea-setup')}
+                    helpSignal={disciplineHelpSignal}
+                    onHelpHandled={handleDisciplineHelpHandled}
                   />
                 </div>
               )}

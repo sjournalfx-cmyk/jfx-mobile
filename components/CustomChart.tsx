@@ -3,6 +3,7 @@ import React, { useEffect, useRef, useLayoutEffect, useCallback, useState, useMe
 import { ArrowRightToLine } from 'lucide-react';
 import { Candle, Trade, Drawing, Point } from '../types';
 import { getRayCoordinates, extendSegmentToBounds, timeToLogicalIndex, positionToolMinWidth } from './backtest/utils';
+import { getTradeMarkerIndices, isLongTrade } from '../lib/tradeMarkers';
 
 interface CustomChartProps {
   data: Candle[];
@@ -96,55 +97,13 @@ const formatTimeLabel = (time: number, intervalSec: number, prevTime?: number): 
     return `${hh}:${mm}`;
 };
 
-/** Parse trade timestamps (ISO strings, epoch seconds/ms, Date) to seconds. Null when missing/invalid. */
-const parseTradeTimeSec = (value: unknown): number | null => {
-    if (value === null || value === undefined) return null;
-    if (typeof value === 'number') {
-        if (!Number.isFinite(value) || value <= 0) return null;
-        return value > 1e11 ? Math.floor(value / 1000) : Math.floor(value);
-    }
-    if (value instanceof Date) {
-        const ms = value.getTime();
-        return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
-    }
-    if (typeof value === 'string') {
-        const trimmed = value.trim();
-        if (!trimmed) return null;
-        const ms = Date.parse(trimmed);
-        if (Number.isFinite(ms)) return Math.floor(ms / 1000);
-        const alt = Date.parse(trimmed.replace(/\./g, '/'));
-        if (!Number.isFinite(alt)) return null;
-        return Math.floor(alt / 1000);
-    }
-    return null;
-};
-
-const findClosestCandleIndex = (candles: { time: number }[], targetSec: number | null): number => {
-    if (targetSec === null || candles.length === 0) return -1;
-    let best = -1;
-    let minDiff = Infinity;
-    for (let i = 0; i < candles.length; i++) {
-        const t = candles[i].time;
-        if (!Number.isFinite(t)) continue;
-        const diff = Math.abs(t - targetSec);
-        if (diff < minDiff) {
-            minDiff = diff;
-            best = i;
-        }
-    }
-    // Guard: if the closest candle is too far from the target time, the trade
-    // probably falls outside the loaded data range.  Use 50× the average bar
-    // interval as the tolerance so we don't place an arrow on a wrong bar.
-    if (best >= 0 && candles.length >= 2) {
-        const avgInterval = Math.abs(candles[candles.length - 1].time - candles[0].time) / (candles.length - 1);
-        if (avgInterval > 0 && minDiff > avgInterval * 50) return -1;
-    }
-    return best;
-};
+/** Minimum vertical space reserved for an arrow plus its Entry/Exit label. */
+const MARKER_MARGIN_Y = 26;
 
 const clampY = (y: number, chartHeight: number): number => {
     if (!Number.isFinite(y)) return chartHeight / 2;
-    return Math.max(18, Math.min(chartHeight - 22, y));
+    if (chartHeight <= MARKER_MARGIN_Y * 2) return chartHeight / 2;
+    return Math.max(MARKER_MARGIN_Y, Math.min(chartHeight - MARKER_MARGIN_Y, y));
 };
 
 const CustomChart: React.FC<CustomChartProps> = ({
@@ -444,8 +403,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
         let maxIdx = -Infinity;
         for (const t of trades) {
           if (!t) continue;
-          const ei = findClosestCandleIndex(data, parseTradeTimeSec((t as any).openTime ?? (t as any).open_time ?? (t as any).time ?? (t as any).entry_time));
-          const xi = findClosestCandleIndex(data, parseTradeTimeSec((t as any).closeTime ?? (t as any).close_time ?? (t as any).exit_time));
+          const { entryIdx: ei, exitIdx: xi } = getTradeMarkerIndices(data, t);
           if (ei >= 0) { minIdx = Math.min(minIdx, ei); maxIdx = Math.max(maxIdx, ei); }
           if (xi >= 0) { minIdx = Math.min(minIdx, xi); maxIdx = Math.max(maxIdx, xi); }
         }
@@ -795,14 +753,20 @@ const CustomChart: React.FC<CustomChartProps> = ({
         ctx.lineTo(x2, y2);
         ctx.stroke();
         ctx.restore();
-        const mP1 = (d.p1.logical !== undefined ? data[Math.round(d.p1.logical)] : null) || null;
-        void mP1;
         const priceA = d.p1.price;
         const priceB = d.p2 ? d.p2.price : d.p1.price;
         const pts = priceB - priceA;
         const pct = priceA !== 0 ? (pts / Math.abs(priceA)) * 100 : 0;
-        const bars = d.p2 && d.p1.logical !== undefined && d.p2.logical !== undefined
-          ? Math.abs(Math.round(d.p2.logical) - Math.round(d.p1.logical)) : 0;
+        let bars = 0;
+        if (d.p2) {
+          if (d.p1.logical !== undefined && d.p2.logical !== undefined) {
+            bars = Math.abs(Math.round(d.p2.logical) - Math.round(d.p1.logical));
+          } else if (Number.isFinite(d.p1.time) && Number.isFinite(d.p2.time) && intervalSec > 0) {
+            // Logical anchors are stripped on timeframe switch; fall back to
+            // timestamps so the bar count never drops to 0 on reload.
+            bars = Math.round(Math.abs(d.p2.time - d.p1.time) / intervalSec);
+          }
+        }
         const sign = pts > 0 ? '+' : '';
         const mLabel = `${sign}${Number(pts.toFixed(5))} (${sign}${pct.toFixed(2)}%) · ${bars} bars`;
         ctx.font = 'bold 10px sans-serif';
@@ -900,12 +864,18 @@ const CustomChart: React.FC<CustomChartProps> = ({
           ctx.moveTo(fMinX, fy);
           ctx.lineTo(fMaxX, fy);
           ctx.stroke();
-          // Level label
+          // Level label (flip left / clamp inside the plot when the right
+          // anchor sits too close to the price scale).
+          const fibLabel = `${(level * 100).toFixed(1)}%`;
           ctx.fillStyle = fibColors[i % fibColors.length];
           ctx.font = 'bold 10px sans-serif';
           ctx.textAlign = 'left';
           ctx.textBaseline = 'middle';
-          ctx.fillText(`${(level * 100).toFixed(1)}%`, fMaxX + 5, fy);
+          const fibLabelW = ctx.measureText(fibLabel).width;
+          let fibLabelX = fMaxX + 5;
+          if (fibLabelX + fibLabelW > chartWidth - 2) fibLabelX = fMinX - fibLabelW - 5;
+          if (fibLabelX < 2) fibLabelX = Math.max(2, chartWidth - fibLabelW - 2);
+          ctx.fillText(fibLabel, fibLabelX, fy);
         });
         // Background tint
         ctx.fillStyle = drawColor;
@@ -1090,6 +1060,51 @@ const CustomChart: React.FC<CustomChartProps> = ({
       else if (pv.type === 'vertical') { ctx.moveTo(pvX2, 0); ctx.lineTo(pvX2, chartHeight); }
       else if (pv.type === 'rect') {
         ctx.strokeRect(Math.min(pvP1, pvX2), Math.min(pvY1, pvY2), Math.abs(pvX2 - pvP1), Math.abs(pvY2 - pvY1));
+      } else if (pv.type === 'long' || pv.type === 'short') {
+        // Position tool ghost: mirror the committed profit/loss boxes and
+        // entry line so the preview matches the final shape.
+        const isLong = pv.type === 'long';
+        const entryP = pv.entry ?? pv.p1.price;
+        const targetP = pv.target ?? (isLong ? entryP * 1.02 : entryP * 0.98);
+        const stopP = pv.stop ?? (isLong ? entryP * 0.99 : entryP * 1.01);
+        const entryY = getY(entryP);
+        const targetY = getY(targetP);
+        const stopY = getY(stopP);
+        const w = Math.max(Math.abs(pvX2 - pvP1), positionToolMinWidth(typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches));
+        const left = Math.min(pvP1, pvX2);
+        const right = left + w;
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 0.16;
+        ctx.fillStyle = '#26a69a';
+        ctx.fillRect(left, Math.min(entryY, targetY), w, Math.max(Math.abs(targetY - entryY), 1));
+        ctx.fillStyle = '#ef5350';
+        ctx.fillRect(left, Math.min(entryY, stopY), w, Math.max(Math.abs(stopY - entryY), 1));
+        ctx.globalAlpha = 0.85;
+        ctx.strokeStyle = pvColor;
+        ctx.beginPath();
+        ctx.moveTo(left, entryY);
+        ctx.lineTo(right, entryY);
+        ctx.stroke();
+        ctx.beginPath();
+      } else if (pv.type === 'channel') {
+        // Parallel band preview (offset matches the committed channel).
+        const dx = pvX2 - pvP1;
+        const dy = pvY2 - pvY1;
+        const perp = Math.atan2(dy, dx) + Math.PI / 2;
+        const ox = Math.cos(perp) * 50;
+        const oy = Math.sin(perp) * 50;
+        ctx.beginPath();
+        ctx.moveTo(pvP1, pvY1);
+        ctx.lineTo(pvX2, pvY2);
+        ctx.lineTo(pvX2 + ox, pvY2 + oy);
+        ctx.lineTo(pvP1 + ox, pvY1 + oy);
+        ctx.closePath();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(pvP1 + ox, pvY1 + oy);
+        ctx.lineTo(pvX2 + ox, pvY2 + oy);
+        ctx.moveTo(pvP1, pvY1);
+        ctx.lineTo(pvX2, pvY2);
       } else if (pv.type === 'ray') {
         // Match the committed ray's projection so the single ghost preview
         // doesn't jump shape when the drawing is finalised.
@@ -1162,7 +1177,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
       const MT5_SELL = '#F23645';
       ctx.save();
       ctx.beginPath();
-      ctx.rect(0, 0, chartWidth, height);
+      ctx.rect(0, 0, chartWidth, chartHeight);
       ctx.clip();
       // MT5-style solid arrow pointing UP: tip at (centerX, tipY), body below it.
       const drawUpArrow = (centerX: number, tipY: number, color: string) => {
@@ -1202,21 +1217,11 @@ const CustomChart: React.FC<CustomChartProps> = ({
 
       trades.forEach(trade => {
         if (!trade) return;
-        const isBuy = trade.direction
-          ? trade.direction === 'Long'
-          : ((trade as any).type === 'BUY' || (trade as any).tradeSide === 'buy');
+        const isBuy = isLongTrade(trade);
         const entryPrice = trade.entryPrice ?? (trade as any).entry ?? (trade as any).price;
         const exitPrice = trade.exitPrice ?? (trade as any).exit;
 
-        const entrySec = parseTradeTimeSec(
-          (trade as any).openTime ?? (trade as any).open_time ?? (trade as any).time ?? (trade as any).entry_time
-        );
-        const exitSec = parseTradeTimeSec(
-          (trade as any).closeTime ?? (trade as any).close_time ?? (trade as any).exit_time
-        );
-
-        const entryIdx = findClosestCandleIndex(data, entrySec);
-        const exitIdx = findClosestCandleIndex(data, exitSec);
+        const { entryIdx, exitIdx } = getTradeMarkerIndices(data, trade);
 
         const hasEntryPrice = Number.isFinite(Number(entryPrice)) && Number(entryPrice) > 0;
         const hasExitPrice = Number.isFinite(Number(exitPrice)) && Number(exitPrice) > 0;
@@ -1231,13 +1236,17 @@ const CustomChart: React.FC<CustomChartProps> = ({
         const useEntryPrice = hasEntryPrice && priceOnScale(Number(entryPrice));
         const useExitPrice  = hasExitPrice  && priceOnScale(Number(exitPrice));
 
+        // Same-bar markers split horizontally; scale the gap with zoom so the
+        // pair stays attached to their candle instead of drifting by bars.
+        const sameBar = entryIdx >= 0 && exitIdx >= 0 && entryIdx === exitIdx;
+        const sameBarGap = sameBar ? Math.max(4, Math.min(11, scaleX * 0.4)) : 0;
+
         // MT5 entry arrow, tipped at the fill price when known, otherwise just
         // outside the wick so it never hides inside the candle body.
         let entryTip: { x: number; y: number; up: boolean; color: string } | null = null;
         if (entryIdx >= 0) {
           const candle = data[entryIdx];
-          const sameBar = entryIdx === exitIdx && exitIdx >= 0;
-          const candleX = getX(entryIdx) + (sameBar ? -7 : 0);
+          const candleX = getX(entryIdx) + (sameBar ? -sameBarGap : 0);
 
           if (isBuy) {
             // Long entry (buy) -> blue arrow pointing UP
@@ -1254,8 +1263,7 @@ const CustomChart: React.FC<CustomChartProps> = ({
         let exitTip: { x: number; y: number; up: boolean; color: string } | null = null;
         if (exitIdx >= 0) {
           const candle = data[exitIdx];
-          const sameBar = entryIdx === exitIdx && entryIdx >= 0;
-          const exitX = getX(exitIdx) + (sameBar ? 7 : 0);
+          const exitX = getX(exitIdx) + (sameBar ? sameBarGap : 0);
 
           if (isBuy) {
             // Long exit (sell) -> red arrow pointing DOWN
@@ -1279,10 +1287,17 @@ const CustomChart: React.FC<CustomChartProps> = ({
           ctx.stroke();
           ctx.restore();
         }
-        const drawMarkerLabel = (text: string, x: number, tipY: number, isUp: boolean, color: string) => {
+        const drawMarkerLabel = (
+          text: string,
+          x: number,
+          tipY: number,
+          isUp: boolean,
+          color: string,
+          align: CanvasTextAlign = 'center',
+        ) => {
           ctx.save();
           ctx.font = 'bold 9px system-ui, -apple-system, BlinkMacSystemFont, sans-serif';
-          ctx.textAlign = 'center';
+          ctx.textAlign = align;
           // Up-pointing arrow: tip is at tipY, base extends down to tipY + 11. Text goes below base.
           // Down-pointing arrow: tip is at tipY, base extends up to tipY - 11. Text goes above base.
           const textY = isUp ? tipY + 14 : tipY - 14;
@@ -1302,12 +1317,13 @@ const CustomChart: React.FC<CustomChartProps> = ({
         if (entryTip) {
           if (entryTip.up) drawUpArrow(entryTip.x, entryTip.y, entryTip.color);
           else drawDownArrow(entryTip.x, entryTip.y, entryTip.color);
-          drawMarkerLabel('Entry', entryTip.x, entryTip.y, entryTip.up, entryTip.color);
+          // On a shared bar the labels point outward so they never overlap.
+          drawMarkerLabel('Entry', entryTip.x, entryTip.y, entryTip.up, entryTip.color, sameBar ? 'right' : 'center');
         }
         if (exitTip) {
           if (exitTip.up) drawUpArrow(exitTip.x, exitTip.y, exitTip.color);
           else drawDownArrow(exitTip.x, exitTip.y, exitTip.color);
-          drawMarkerLabel('Exit', exitTip.x, exitTip.y, exitTip.up, exitTip.color);
+          drawMarkerLabel('Exit', exitTip.x, exitTip.y, exitTip.up, exitTip.color, sameBar ? 'left' : 'center');
         }
       });
       ctx.restore(); // End trade-marker plot clip.

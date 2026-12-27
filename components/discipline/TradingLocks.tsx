@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Lock, Search, X } from 'lucide-react';
 import ConfirmationModal from '../ConfirmationModal';
+import { WidgetHelpDrawer } from '../ui/WidgetHelpDrawer';
 import { useCtraderSymbols } from '../../hooks/useCtraderSymbols';
 import { useToast } from '../ui/Toast';
 import { haptic } from '../../lib/haptics';
@@ -36,6 +37,9 @@ interface TradingLocksProps {
   resolveCtraderAccountId: (portfolioId: string) => string | null;
   timezone?: string;
   onGoConnect?: () => void;
+  helpSignal?: number;
+  /** Called once the incoming helpSignal has opened the help drawer, so the parent can reset it. */
+  onHelpHandled?: () => void;
 }
 
 type RuleKey = 'pairWhitelist' | 'maxTrades' | 'lotGuard';
@@ -166,7 +170,17 @@ export const TradingLocks: React.FC<TradingLocksProps> = ({
   resolveCtraderAccountId,
   timezone,
   onGoConnect,
+  helpSignal = 0,
+  onHelpHandled,
 }) => {
+  const [helpOpen, setHelpOpen] = useState(false);
+  useEffect(() => {
+    if (helpSignal > 0) {
+      setHelpOpen(true);
+      onHelpHandled?.();
+    }
+  }, [helpSignal, onHelpHandled]);
+
   const options = useMemo(() => ctraderPortfolios(portfolios), [portfolios]);
   const [selectedPid, setSelectedPid] = useState<string | null>(activePortfolioId ?? options[0]?.id ?? null);
   useEffect(() => {
@@ -524,6 +538,12 @@ export const TradingLocks: React.FC<TradingLocksProps> = ({
             Connect cTrader
           </button>
         </div>
+        <WidgetHelpDrawer
+          isOpen={helpOpen}
+          widgetId="tradingLocks"
+          onClose={() => setHelpOpen(false)}
+          isDarkMode={true}
+        />
       </div>
     );
   }
@@ -895,6 +915,13 @@ export const TradingLocks: React.FC<TradingLocksProps> = ({
         variant="warning"
         onConfirm={applyConfirm}
         onCancel={() => setConfirm(null)}
+        isDarkMode={true}
+      />
+
+      <WidgetHelpDrawer
+        isOpen={helpOpen}
+        widgetId="tradingLocks"
+        onClose={() => setHelpOpen(false)}
         isDarkMode={true}
       />
     </div>

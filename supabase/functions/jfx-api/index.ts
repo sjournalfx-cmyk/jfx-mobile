@@ -764,7 +764,7 @@ Deno.serve(async (req) => {
       void touch(); return respond({ data })
     }
 
-    // --- Strategy Rules & Checklists (single document row per user) --------
+    // --- Rules & Trading Locks (single document row per user) --------
     const checklistMatch = path.match(/^\/v1\/checklists(?:\/([^/]+))?(?:\/items(?:\/([^/]+))?)?$/)
     if (checklistMatch) {
       const templateId = checklistMatch[1]

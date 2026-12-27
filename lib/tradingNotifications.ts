@@ -586,7 +586,7 @@ const formatLots = (value: number | null): string => (value === null ? '…' : S
 export const buildLockBlockContent = (input: LockBlockInput): TradingNotificationContent => {
   const title = `Trade blocked by ${lockRuleLabel(input.rule)}`;
   const rawMessage = input.message && input.message.trim() ? input.message.trim() : '';
-  let message = rawMessage || 'Blocked by your trading lock. Adjust in Rules & Checklists.';
+  let message = rawMessage || 'Blocked by your trading lock. Adjust in Trading Locks.';
 
   if (input.rule === 'pairWhitelist') {
     const pair = input.symbolName?.trim();

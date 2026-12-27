@@ -1,19 +1,13 @@
 import { useEffect, useState } from 'react';
+import {
+  applyDailySeed,
+  dailySeedFromCandle,
+  mergeSpotTick,
+  type CtraderSpotTick,
+  type CtraderSpotsMap,
+} from '../lib/ctraderQuotes';
 
-export interface CtraderSpotTick {
-  /** Raw wire values (scaled integers — divide by 10^digits to display). */
-  bid?: number;
-  /** Raw wire values (scaled integers — divide by 10^digits to display). */
-  ask?: number;
-  /** Tick direction off ask: 'up' | 'down', null until the second tick. */
-  dir: 'up' | 'down' | null;
-  /** Session-observed extremes (raw wire values) for the MT5-style L/H line. */
-  lo?: number;
-  hi?: number;
-  time: number;
-}
-
-export type CtraderSpotsMap = Record<string, CtraderSpotTick>;
+export type { CtraderSpotTick, CtraderSpotsMap } from '../lib/ctraderQuotes';
 
 const spotCache = new Map<string, CtraderSpotsMap>();
 const spotKey = (accountId: number, isDemo: boolean) => `${accountId}:${isDemo ? 1 : 0}`;
@@ -28,17 +22,15 @@ if (typeof window !== 'undefined') {
   });
 }
 
-const CTRADER_PRICE_SCALE = 100000;
-const SEED_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
+const D1_PERIOD = 12;
+const SEED_LOOKBACK_MS = 14 * 24 * 60 * 60 * 1000;
 
 /**
- * Live spot prices for a batch of symbols. Subscribes to the given ids,
- * tracks bid/ask + tick direction per symbol, and unsubscribes the previous
- * set whenever ids/account/env change or on unmount.
- *
- * cTrader's SUBSCRIBE_SPOTS_REQ does not return an initial snapshot, so on
- * quiet/closed markets (weekends, holidays) we also seed missing symbols from
- * the latest trendbar close until a real SPOT_EVENT arrives.
+ * Live spot prices for a batch of symbols. Subscribes to the given ids and
+ * tracks bid and ask independently per symbol. cTrader's SUBSCRIBE_SPOTS_REQ
+ * has no initial snapshot, so for quiet markets we seed the latest D1 OHLC
+ * (daily L/H + open only — never a synthetic bid/ask pair) until a real
+ * SPOT_EVENT arrives.
  */
 export const useCtraderSpots = (
   ctidAccountId: string | number | null | undefined,
@@ -75,14 +67,12 @@ export const useCtraderSpots = (
     let release: (() => void) | null = null;
     const cacheKey = spotKey(validAccountId, isDemo);
 
-    // Seed any symbols that don't yet have a cached bid/ask from the latest
-    // trendbar close so rows never sit stuck on "—" when no tick has arrived.
+    // Seed D1 OHLC metadata for symbols that have not been seeded yet. This
+    // only fills daily L/H/open — bid and ask stay undefined until a real
+    // spot event arrives, so the two sides are never fabricated as equal.
     const existingCache = spotCache.get(cacheKey) ?? {};
-    const missingIds = ids.filter((id) => {
-      const entry = existingCache[String(id)];
-      return !entry || (entry.bid === undefined && entry.ask === undefined);
-    });
-    if (missingIds.length > 0) {
+    const missingDailyIds = ids.filter((id) => existingCache[String(id)]?.daily !== true);
+    if (missingDailyIds.length > 0) {
       void (async () => {
         try {
           const svc = await import('../services/ctraderService');
@@ -90,33 +80,19 @@ export const useCtraderSpots = (
           const now = Date.now();
           const from = now - SEED_LOOKBACK_MS;
           await Promise.allSettled(
-            missingIds.map(async (sid) => {
-              let bars = await svc.getTrendbars(validAccountId, sid, 1, from, now, 1, 5, isDemo).catch(() => []);
-              if (!bars.length) {
-                bars = await svc.getTrendbars(validAccountId, sid, 9, from, now, 1, 5, isDemo).catch(() => []);
-              }
+            missingDailyIds.map(async (sid) => {
+              const bars = await svc
+                .getTrendbars(validAccountId, sid, D1_PERIOD, from, now, 2, 5, isDemo)
+                .catch(() => []);
               if (!alive || !bars.length) return;
               const last = bars[bars.length - 1];
-              const rawClose = Math.round(Number(last.close) * CTRADER_PRICE_SCALE);
-              if (!Number.isFinite(rawClose) || rawClose <= 0) return;
-              const rawLow = Number.isFinite(Number(last.low)) ? Math.round(Number(last.low) * CTRADER_PRICE_SCALE) : undefined;
-              const rawHigh = Number.isFinite(Number(last.high)) ? Math.round(Number(last.high) * CTRADER_PRICE_SCALE) : undefined;
+              const seed = dailySeedFromCandle(last);
+              if (!seed) return;
               const key = String(sid);
               setTicks((prev) => {
-                const existing = prev[key];
-                if (existing && (existing.bid !== undefined || existing.ask !== undefined)) {
-                  return prev;
-                }
                 const next = {
                   ...prev,
-                  [key]: {
-                    bid: rawClose,
-                    ask: rawClose,
-                    dir: null,
-                    lo: rawLow,
-                    hi: rawHigh,
-                    time: Date.now(),
-                  },
+                  [key]: applyDailySeed(prev[key], seed),
                 };
                 spotCache.set(cacheKey, next);
                 return next;
@@ -135,38 +111,23 @@ export const useCtraderSpots = (
       try {
         const { acquireSpots } = await import('../lib/spotBus');
         if (!alive) return;
-        const handle = await acquireSpots(validAccountId, isDemo, ids, (sid, { bid: rawBid, ask: rawAsk }) => {
-          if (!alive) return;
-          const key = String(sid);
-          const bid = rawBid !== undefined && rawBid !== null && rawBid !== '' ? Number(rawBid) : NaN;
-          const ask = rawAsk !== undefined && rawAsk !== null && rawAsk !== '' ? Number(rawAsk) : NaN;
-          setTicks((prev) => {
-            const prevTick = prev[key];
-            const prevAsk = prevTick?.ask;
-            let dir = prevTick?.dir ?? null;
-            if (Number.isFinite(ask) && Number.isFinite(prevAsk) && ask !== prevAsk) {
-              dir = ask > (prevAsk as number) ? 'up' : 'down';
-            }
-            // Session L/H off bid (both raw wire values).
-            const prevLo = prevTick?.lo;
-            const prevHi = prevTick?.hi;
-            const lo = Number.isFinite(bid) ? (prevLo === undefined ? bid : Math.min(prevLo, bid)) : prevLo;
-            const hi = Number.isFinite(bid) ? (prevHi === undefined ? bid : Math.max(prevHi, bid)) : prevHi;
-            const next = {
-              ...prev,
-              [key]: {
-                bid: Number.isFinite(bid) ? bid : prevTick?.bid,
-                ask: Number.isFinite(ask) ? ask : prevTick?.ask,
-                dir,
-                lo,
-                hi,
-                time: Date.now(),
-              },
-            };
-            spotCache.set(cacheKey, next);
-            return next;
-          });
-        });
+        const handle = await acquireSpots(
+          validAccountId,
+          isDemo,
+          ids,
+          (sid, { bid, ask, timestamp }) => {
+            if (!alive) return;
+            const key = String(sid);
+            const receivedAt = Date.now();
+            setTicks((prev) => {
+              const nextTick = mergeSpotTick(prev[key], { bid, ask, timestamp, now: receivedAt });
+              if (!nextTick) return prev;
+              const next = { ...prev, [key]: nextTick };
+              spotCache.set(cacheKey, next);
+              return next;
+            });
+          }
+        );
         if (!alive) handle.release();
         else release = handle.release;
       } catch {

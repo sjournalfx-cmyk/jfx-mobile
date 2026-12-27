@@ -741,7 +741,7 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
             <p className="text-[11px] font-bold text-amber-200 leading-snug">
               {lockVerdict.reason === 'count_unavailable'
                 ? lockVerdict.message
-                : `Locked: ${lockVerdict.message} Adjust in Rules & Checklists.`}
+                : `Locked: ${lockVerdict.message} Adjust in Trading Locks.`}
             </p>
             {lockVerdict.reason === 'count_unavailable' && (
               <button

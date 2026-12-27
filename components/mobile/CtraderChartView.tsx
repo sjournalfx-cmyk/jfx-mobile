@@ -4,8 +4,12 @@ import {
   ArrowUpDown,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Copy,
   FlaskConical,
+  Type as TextIcon,
   List,
   Lock,
   Minus,
@@ -59,6 +63,8 @@ import {
   writeSplitRatio,
   type SplitPaneId,
 } from '../../lib/chartSplit';
+
+import { sessionMarkerToChartTrade } from '../../lib/tradeMarkers';
 
 interface CtraderChartViewProps {
   ctidAccountId?: string | null;
@@ -136,14 +142,40 @@ const digitsFor = (symbolName: string, digits?: number): number => {
 };
 
 const readLiveDrawings = (): Drawing[] => {
+  let raw: string | null = null;
   try {
-    const raw = localStorage.getItem(LIVE_DRAWINGS_KEY);
+    raw = localStorage.getItem(LIVE_DRAWINGS_KEY);
     const arr = raw ? JSON.parse(raw) : [];
     if (!Array.isArray(arr)) return [];
     return arr.filter((d: any) => d && typeof d.id === 'string' && d.p1 && Number.isFinite(Number(d.p1.time)));
   } catch {
+    // Keep a copy of corrupt data so the next save cannot silently erase it.
+    try {
+      if (raw) localStorage.setItem(`${DRAWINGS_BACKUP_KEY_PREFIX}corrupt_${Date.now()}`, raw);
+    } catch { /* storage blocked */ }
     return [];
   }
+};
+
+const LIVE_DRAWINGS_PER_SYMBOL_CAP = 200;
+const symbolKeyOf = (d: Drawing): string =>
+  (d.originKey || '').replace(/_(M1|M5|M15|M30|H1|H4|D1|W1)$/, '') || 'unknown';
+
+/** Keep the newest 200 drawings per symbol instead of silently dropping the
+ *  oldest drawings of other symbols. */
+const capDrawings = (list: Drawing[]): Drawing[] => {
+  const bySymbol = new Map<string, Drawing[]>();
+  for (const d of list) {
+    const key = symbolKeyOf(d);
+    const bucket = bySymbol.get(key);
+    if (bucket) bucket.push(d);
+    else bySymbol.set(key, [d]);
+  }
+  const kept = new Set<Drawing>();
+  for (const bucket of bySymbol.values()) {
+    for (const d of bucket.slice(-LIVE_DRAWINGS_PER_SYMBOL_CAP)) kept.add(d);
+  }
+  return list.filter((d) => kept.has(d));
 };
 
 interface TapPoint {
@@ -159,6 +191,7 @@ interface DragState {
   handle: 'p1' | 'p2' | 'move' | 'target' | 'stop' | 'entry';
   startTime: number;
   startPrice: number;
+  startLogical?: number;
   p1: Point;
   p2?: Point;
   initialEntry?: number;
@@ -526,6 +559,8 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
     exitPrice?: number; // set once resolved from closing deals
     closeTime?: string; // set once resolved from closing deals
     closed: boolean;
+    /** True for a partial-close clone: render only its exit, never a duplicate entry. */
+    exitOnly?: boolean;
   };
   const { positions, error: positionsError } = useCtraderOpenPositions(ctidAccountId, isDemo);
   // Floating P&L for the chart's symbol (all open positions on that pair).
@@ -625,12 +660,14 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
             resolved[id] = { ...snap, exitPrice: d.price, closeTime: d.closeTimestamp, closed: true };
           } else {
             // Partial exits: single entry point, one exit arrow per deal.
-            resolved[`${id}x${matches[0].dealId}`] = { ...snap, exitPrice: matches[0].price, closeTime: matches[0].closeTimestamp, closed: true };
+            // Clones are exit-only so the base entry marker below is not
+            // duplicated once per partial close.
+            resolved[`${id}x${matches[0].dealId}`] = { ...snap, exitPrice: matches[0].price, closeTime: matches[0].closeTimestamp, closed: true, exitOnly: true };
             used.add(matches[0].dealId);
             for (let i = 1; i < matches.length; i++) {
               const d = matches[i];
               used.add(d.dealId);
-              resolved[`${id}x${d.dealId}`] = { ...snap, exitPrice: d.price, closeTime: d.closeTimestamp, closed: true };
+              resolved[`${id}x${d.dealId}`] = { ...snap, exitPrice: d.price, closeTime: d.closeTimestamp, closed: true, exitOnly: true };
             }
             // Replace the vanished (now fully closed) position marker key.
             resolved[id] = { ...snap, closed: true };
@@ -713,14 +750,7 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
     return Object.entries(sessionMarkers)
       .filter(([, m]) => m.symbolId === symbolId)
       .sort(([, a], [, b]) => Date.parse(a.openTime) - Date.parse(b.openTime))
-      .map(([key, m]) => ({
-        id: `live_${key}`,
-        direction: m.direction,
-        entryPrice: m.entryPrice,
-        openTime: m.openTime,
-        exitPrice: m.exitPrice,
-        closeTime: m.closeTime,
-      }));
+      .map(([key, m]) => sessionMarkerToChartTrade(key, m));
   }, [sessionMarkers, symbolId]);
 
   // ── Select-bar tap-to-cut (host-owned, BacktestLab parity) ────────────────
@@ -762,11 +792,21 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
 
   // --- Drawings ------------------------------------------------------------
   const originKey = `${symbolName}_${activeTimeframe}`;
-  const [drawings, setDrawings] = useState<Drawing[]>(() => readLiveDrawings());
+  const initialDrawingsRef = useRef<Drawing[] | null>(null);
+  if (initialDrawingsRef.current === null) initialDrawingsRef.current = readLiveDrawings();
+  const [drawings, setDrawings] = useState<Drawing[]>(() => initialDrawingsRef.current as Drawing[]);
   const drawingsRef = useRef(drawings);
   drawingsRef.current = drawings;
   const [activeTool, setActiveTool] = useState<ToolType>('cursor');
-  const [pendingTap, setPendingTap] = useState<TapPoint | null>(null);
+  const [pendingTap, setPendingTapState] = useState<TapPoint | null>(null);
+  // Keep a synchronous mirror of the first anchor: pointer/touch handlers
+  // read it between events (e.g. drag-start provisional anchor -> release)
+  // where React state may not have committed yet.
+  const pendingTapRef = useRef<TapPoint | null>(null);
+  const setPendingTap = useCallback((pt: TapPoint | null) => {
+    pendingTapRef.current = pt;
+    setPendingTapState(pt);
+  }, []);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
@@ -792,8 +832,8 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
     rect: { color: '#2962ff', strokeWidth: 2, strokeStyle: 'solid' },
     vertical: { color: '#2962ff', strokeWidth: 2, strokeStyle: 'solid' },
     horizontal: { color: '#2962ff', strokeWidth: 2, strokeStyle: 'solid' },
-    long: { color: '#10b981', strokeWidth: 2, strokeStyle: 'solid' },
-    short: { color: '#ef4444', strokeWidth: 2, strokeStyle: 'solid' },
+    long: { color: '#10b981', strokeWidth: 2, strokeStyle: 'solid', rr2: 2 },
+    short: { color: '#ef4444', strokeWidth: 2, strokeStyle: 'solid', rr2: 2 },
     fib: { color: '#2962ff', strokeWidth: 2, strokeStyle: 'solid' },
     channel: { color: '#2962ff', strokeWidth: 2, strokeStyle: 'solid' },
     text: { color: '#2962ff', fontSize: 14 },
@@ -805,30 +845,74 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
   );
   // Selection edit menu (Backtest Lab parity): which style bottom-sheet is open.
   const [styleDrawer, setStyleDrawer] = useState<'color' | 'width' | 'style' | null>(null);
+  // Assigned after closeStyleDrawer is defined (below); lets earlier callbacks
+  // close the drawer while committing a coalesced live style edit.
+  const closeStyleDrawerRef = useRef<() => void>(() => setStyleDrawer(null));
+  // Snapshot taken before a live style edit (ColorDrawer swatch/slider) so
+  // the whole gesture collapses into ONE undo step when the drawer closes.
+  const styleLiveBaseRef = useRef<Drawing[] | null>(null);
 
   // Undo/redo history (in-memory snapshots, same pattern as Backtest Lab).
-  const [historyStates, setHistoryStates] = useState<Drawing[][]>([]);
-  const [historyPointer, setHistoryPointer] = useState(-1);
-  const historyStatesRef = useRef<Drawing[][]>([]);
-  const historyPointerRef = useRef(-1);
+  // Seeded with the initial drawing set so the very first action is undoable.
+  const [historyStates, setHistoryStates] = useState<Drawing[][]>(() => [cloneDrawings(initialDrawingsRef.current as Drawing[])]);
+  const [historyPointer, setHistoryPointer] = useState(0);
+  const historyStatesRef = useRef<Drawing[][]>(historyStates);
+  const historyPointerRef = useRef(0);
   historyStatesRef.current = historyStates;
   historyPointerRef.current = historyPointer;
 
   const symbolPrefix = `${symbolName}_`;
-  const visibleDrawings = drawings.filter((d) => {
+  const visibleDrawings = useMemo(() => drawings.filter((d) => {
     const key = d.originKey || originKey;
     if (!key.startsWith(symbolPrefix)) return false;
     if (d.syncAllTimeframes === false) return key === originKey;
     return true;
-  });
+  }), [drawings, originKey, symbolPrefix]);
 
+  // Debounced localStorage persistence: drag pointermove / opacity-slider ticks
+  // update React state without paying for a synchronous stringify+setItem on
+  // every event. Flushed on unmount.
+  const pendingPersistRef = useRef<Drawing[] | null>(null);
+  const persistTimerRef = useRef<number | null>(null);
+  const storageWarnedRef = useRef(false);
+  const capWarnedRef = useRef(false);
+  const flushPersist = useCallback(() => {
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+    const next = pendingPersistRef.current;
+    if (!next) return;
+    pendingPersistRef.current = null;
+    const capped = capDrawings(next);
+    try {
+      localStorage.setItem(LIVE_DRAWINGS_KEY, JSON.stringify(capped));
+      storageWarnedRef.current = false;
+      if (capped.length < next.length && !capWarnedRef.current) {
+        capWarnedRef.current = true;
+        setToast(`Only the latest ${LIVE_DRAWINGS_PER_SYMBOL_CAP} drawings per symbol are saved`);
+      }
+    } catch {
+      if (!storageWarnedRef.current) {
+        storageWarnedRef.current = true;
+        setToast('Could not save drawings — device storage is full or unavailable');
+      }
+    }
+  }, []);
+  useEffect(() => () => { flushPersist(); }, [flushPersist]);
   const persistOnly = useCallback((next: Drawing[]) => {
     setDrawings(next);
-    try {
-      localStorage.setItem(LIVE_DRAWINGS_KEY, JSON.stringify(next.slice(-200)));
-    } catch {
-      /* storage blocked */
-    }
+    pendingPersistRef.current = next;
+    if (persistTimerRef.current !== null) window.clearTimeout(persistTimerRef.current);
+    persistTimerRef.current = window.setTimeout(() => { flushPersist(); }, 120);
+  }, [flushPersist]);
+
+  const resetHistory = useCallback((snapshot: Drawing[]) => {
+    const cloned = cloneDrawings(snapshot);
+    historyStatesRef.current = [cloned];
+    historyPointerRef.current = 0;
+    setHistoryStates([cloned]);
+    setHistoryPointer(0);
   }, []);
 
   // One-time migration: drawings used to be keyed per symbol+timeframe. Split
@@ -848,15 +932,18 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       /* storage blocked */
     }
     persistOnly(next);
-  }, [persistOnly]);
+    resetHistory(next);
+  }, [persistOnly, resetHistory]);
 
   useEffect(() => {
     const hasLogical = drawingsRef.current.some(
       (d) => d.p1?.logical !== undefined || d.p2?.logical !== undefined
     );
     if (!hasLogical) return;
-    persistOnly(stripLogicalAnchors(drawingsRef.current));
-  }, [activeTimeframe, symbolName, persistOnly]);
+    const next = stripLogicalAnchors(drawingsRef.current);
+    persistOnly(next);
+    resetHistory(next);
+  }, [activeTimeframe, symbolName, persistOnly, resetHistory]);
 
   const pushToHistory = useCallback((snapshot: Drawing[]) => {
     const cloned = cloneDrawings(snapshot);
@@ -884,24 +971,19 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
     () => visibleDrawings.find((d) => d.id === selectedId) || null,
     [visibleDrawings, selectedId]
   );
-  const currentStrokeWidth =
-    (selectedDrawing as any)?.strokeWidth || (toolDefaults as any)[activeTool]?.strokeWidth || 2;
-  const currentStrokeStyle =
-    (selectedDrawing as any)?.strokeStyle || (toolDefaults as any)[activeTool]?.strokeStyle || 'solid';
-  const currentToolbarColor =
-    (selectedDrawing as any)?.color || currentColor || (toolDefaults as any)[activeTool]?.color || '#2962ff';
 
-  const toolbarLocked = isLocked || visibleDrawings.some((d) => d.isLocked);
-
-  // Locked drawings are click-through: drop them from selection.
+  // Locked drawings are click-through: a global lock drops the selection. An
+  // individually locked drawing keeps its selection pill so its Lock toggle
+  // can unlock it again.
   useEffect(() => {
     if (!selectedId) return;
     if (isLocked) {
       setSelectedId(null);
+      setStyleDrawer(null);
       return;
     }
     const d = drawingsRef.current.find((x) => x.id === selectedId);
-    if (d?.isLocked) setSelectedId(null);
+    if (!d) setSelectedId(null);
   }, [isLocked, drawings, selectedId]);
 
   const isCoarsePointer = useMemo(
@@ -917,10 +999,14 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
   const snapPoint = useCallback(
     (sx: number, sy: number, time: number, price: number, logical?: number): { point: Point; snapped: boolean; snapY?: number } => {
       const ctx = getActiveCtx();
-      const bars = ctx.bars;
+      const bars = ctx.displayBars.length > 0 ? ctx.displayBars : ctx.bars;
       if (!magnetMode || bars.length === 0) return { point: { time, price, logical }, snapped: false };
+      if (logical === undefined || !Number.isFinite(logical)) {
+        return { point: { time, price, logical }, snapped: false };
+      }
       const series = ctx.series;
-      const idx = Math.max(0, Math.min(bars.length - 1, Math.round(logical ?? 0)));
+      const idx = Math.round(logical);
+      if (idx < 0 || idx >= bars.length) return { point: { time, price, logical }, snapped: false };
       const candle = bars[idx];
       if (!candle || !series) return { point: { time, price, logical }, snapped: false };
       const levels = [candle.open, candle.high, candle.low, candle.close].filter((v) => Number.isFinite(v));
@@ -956,8 +1042,21 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
   }, []);
 
   const [mousePos, setMousePos] = useState<{ x: number; y: number } | null>(null);
-  const pointerStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
-  const lastDrawCommitRef = useRef<number>(0);
+  const pointerStartRef = useRef<{
+    clientX: number;
+    clientY: number;
+    time: number;
+    startPoint: TapPoint & { logical?: number };
+    hadPending: boolean;
+    provisional: boolean;
+    moved: boolean;
+  } | null>(null);
+  const touchStartRef = useRef<{
+    point: TapPoint & { logical?: number };
+    hadPending: boolean;
+    provisional: boolean;
+  } | null>(null);
+  const mouseSnapHapticRef = useRef(false);
 
   const coordsAt = useCallback(
     (clientX: number, clientY: number): (TapPoint & { logical?: number }) | null => {
@@ -986,6 +1085,25 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
     },
     [getActiveCtx]
   );
+
+  /** Snap a client position into a placeable point (magnet-aware). */
+  const pointAtClient = useCallback(
+    (clientX: number, clientY: number): (TapPoint & { logical?: number }) | null => {
+      const c = coordsAt(clientX, clientY);
+      if (!c) return null;
+      const r = snapPoint(c.x, c.y, c.time, c.price, c.logical);
+      return {
+        x: c.x,
+        y: c.y,
+        time: r.point.time,
+        price: r.point.price,
+        logical: (r.point as any).logical ?? c.logical,
+      };
+    },
+    [coordsAt, snapPoint]
+  );
+
+  const isSingleTapTool = activeTool === 'horizontal' || activeTool === 'vertical' || activeTool === 'text';
 
   // ── Placement cursor (TradingView-mobile aim model) ─────────────────────────
   const resolvePlacementCursor = useCallback(
@@ -1052,11 +1170,19 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
     return null;
   }, [activeTool, aimCursor, mousePos, coordsAt, snapPoint, getActiveCtx]);
 
+  const avgBarRange = useCallback(() => {
+    const bars = getActiveCtx().bars;
+    if (!bars.length) return 0;
+    const recent = bars.slice(Math.max(0, bars.length - 20));
+    const avg = recent.reduce((s, c) => s + (c.high - c.low), 0) / Math.max(1, recent.length);
+    return Number.isFinite(avg) && avg > 0 ? avg : 0;
+  }, [getActiveCtx]);
+
   const previewDrawing = useMemo(() => {
     if (!pendingTap || activeTool === 'cursor') return null;
     const toolStyle = (toolDefaults as any)[activeTool] || {};
     const cur = activePlacementCursor;
-    return {
+    const base: any = {
       id: 'preview',
       type: activeTool,
       p1: { time: pendingTap.time, price: pendingTap.price, logical: (pendingTap as any).logical },
@@ -1064,15 +1190,40 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       color: toolStyle.color || currentColor || '#2962ff',
       strokeWidth: toolStyle.strokeWidth ?? 2,
       strokeStyle: toolStyle.strokeStyle || 'solid',
-    } as Drawing;
-  }, [pendingTap, activeTool, toolDefaults, currentColor, activePlacementCursor]);
+    };
+    if (activeTool === 'long' || activeTool === 'short') {
+      const isLong = activeTool === 'long';
+      const entry = pendingTap.price;
+      const rrRatio = toolStyle.rr2 || 2;
+      // Vertical drag distance from the entry sets risk (TradingView/Backtest
+      // parity): dragging up for a Long (down for a Short) expands TP to
+      // rrRatio × the drag distance and SL to 1 × the drag distance.
+      const dragDist = cur ? Math.abs(cur.price - entry) : 0;
+      const risk = dragDist > 0 ? dragDist : (avgBarRange() || Math.abs(entry) * 0.005 || 1);
+      base.entry = entry;
+      base.target = isLong ? entry + risk * rrRatio : entry - risk * rrRatio;
+      base.stop = isLong ? entry - risk : entry + risk;
+    }
+    return base as Drawing;
+  }, [pendingTap, activeTool, toolDefaults, currentColor, activePlacementCursor, avgBarRange]);
 
-  const disarm = useCallback(() => {
-    setActiveTool('cursor');
+  /** Single entry point for changing the armed tool: clears stale aim state
+   *  and refuses to arm a drawing tool while a global lock is active. */
+  const selectTool = useCallback((t: ToolType) => {
+    if (t !== 'cursor' && isLocked) return;
+    closeStyleDrawerRef.current();
+    setSelectedId(null);
+    setActiveTool(t);
     setPendingTap(null);
     setSnapIndicator(null);
+    setMousePos(null);
+    setHoveredId(null);
+    pointerStartRef.current = null;
+    touchStartRef.current = null;
     resetAim();
-  }, [resetAim]);
+  }, [isLocked, resetAim, setPendingTap]);
+
+  const disarm = useCallback(() => selectTool('cursor'), [selectTool]);
 
   // Switching panes must not carry a half-placed drawing onto the other chart.
   useEffect(() => {
@@ -1084,26 +1235,15 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
   }, [activePane, resetAim]);
 
   const finishToolAfterDraw = useCallback(() => {
-    if (!stickyMode) {
-      setActiveTool('cursor');
-      resetAim();
-    } else {
-      setAimPhase('aim-p1');
-    }
     setPendingTap(null);
     setSnapIndicator(null);
-  }, [stickyMode, resetAim, setAimPhase]);
-
-  const avgBarRange = useCallback(() => {
-    const bars = getActiveCtx().bars;
-    if (!bars.length) return 0;
-    const recent = bars.slice(Math.max(0, bars.length - 20));
-    const avg = recent.reduce((s, c) => s + (c.high - c.low), 0) / Math.max(1, recent.length);
-    return Number.isFinite(avg) && avg > 0 ? avg : 0;
-  }, [getActiveCtx]);
+    setMousePos(null);
+    resetAim();
+    if (!stickyMode) setActiveTool('cursor');
+  }, [stickyMode, resetAim]);
 
   const createDrawing = useCallback(
-    (a: TapPoint & { logical?: number }, b: TapPoint & { logical?: number }) => {
+    (a: TapPoint & { logical?: number }, b: TapPoint & { logical?: number }, textOverride?: string) => {
       const type = activeTool;
       if (type === 'cursor') return;
       if (isLocked) return;
@@ -1117,7 +1257,7 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       if (type === 'horizontal') p2 = { time: sb.time, price: sa.price, logical: sb.logical ?? b.logical };
       else if (type === 'vertical') p2 = { time: sa.time, price: sb.price, logical: sa.logical ?? a.logical };
       const drawing: Drawing = {
-        id: `live_${Date.now()}`,
+        id: `live_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         type,
         p1,
         p2,
@@ -1130,13 +1270,17 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       if (type === 'long' || type === 'short') {
         const isLong = type === 'long';
         const entryPrice = sa.price;
-        const risk = avgBarRange() || Math.abs(entryPrice) * 0.005 || 1;
+        const rrRatio = toolStyle.rr2 || 2;
+        // Second point's vertical distance from entry sets risk at release
+        // (matches the live preview ghost and Backtest Lab).
+        const dragDist = Math.abs(sb.price - entryPrice);
+        const risk = dragDist > 0 ? dragDist : (avgBarRange() || Math.abs(entryPrice) * 0.005 || 1);
         (drawing as any).entry = entryPrice;
-        (drawing as any).target = isLong ? entryPrice + risk * 2 : entryPrice - risk * 2;
+        (drawing as any).target = isLong ? entryPrice + risk * rrRatio : entryPrice - risk * rrRatio;
         (drawing as any).stop = isLong ? entryPrice - risk : entryPrice + risk;
       }
       if (type === 'text') {
-        (drawing as any).text = (drawing as any).text || 'Text';
+        (drawing as any).text = textOverride || (drawing as any).text || 'Text';
         (drawing as any).fontSize = toolStyle.fontSize || 14;
       }
       const next = [...drawingsRef.current, drawing];
@@ -1152,10 +1296,23 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
     (c: TapPoint & { logical?: number }) => {
       const type = activeTool;
       if (type !== 'horizontal' && type !== 'vertical' && type !== 'text') return false;
-      createDrawing(c, c);
+      if (type === 'text') {
+        let value = 'Text';
+        try {
+          const input = typeof window !== 'undefined' ? window.prompt('Text', 'Text') : 'Text';
+          if (input === null) {
+            finishToolAfterDraw();
+            return true;
+          }
+          value = input.trim() || 'Text';
+        } catch { /* prompt unavailable */ }
+        createDrawing(c, c, value);
+      } else {
+        createDrawing(c, c);
+      }
       return true;
     },
-    [activeTool, createDrawing]
+    [activeTool, createDrawing, finishToolAfterDraw]
   );
 
   // Mobile touch handlers with TV aim model
@@ -1163,7 +1320,12 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
     (e: React.TouchEvent) => {
       if (activeTool === 'cursor' || isLocked) return;
       if (e.touches.length === 2) {
-        disarm();
+        // Pinch only cancels the in-progress aim gesture; the tool stays armed.
+        touchStartRef.current = null;
+        resetAim();
+        setSnapIndicator(null);
+        setMousePos(null);
+        setPendingTap(null);
         try { haptic.selection(); } catch {}
         return;
       }
@@ -1175,14 +1337,29 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       const x = touch.clientX - rect.left;
       const y = touch.clientY - rect.top;
       snapHapticOnRef.current = false;
+      touchStartRef.current = null;
       const ac = beginAim(touch.identifier, x, y);
       if (ac) {
+        const pt: TapPoint & { logical?: number } = {
+          x: ac.x,
+          y: ac.y,
+          time: ac.time,
+          price: ac.price,
+          logical: ac.logical,
+        };
+        const hadPending = !!pendingTapRef.current;
+        // Provisional first anchor: makes the ghost/preview follow the finger
+        // from touch-down (so hold-drag draws in one gesture). A plain tap
+        // keeps this anchor armed for the second tap.
+        const provisional = !hadPending && !isSingleTapTool;
+        touchStartRef.current = { point: pt, hadPending, provisional };
+        if (provisional) setPendingTap(pt);
         setMousePos({ x: ac.x, y: ac.y });
         setSnapIndicator(ac.snapped ? { x: ac.x, y: ac.y } : null);
         noteAimSnap(ac);
       }
     },
-    [activeTool, isLocked, disarm, beginAim, noteAimSnap, getActiveCtx]
+    [activeTool, isLocked, isSingleTapTool, resetAim, beginAim, noteAimSnap, getActiveCtx, setPendingTap]
   );
 
   const handleTouchMove = useCallback(
@@ -1215,9 +1392,13 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       const x = lift.clientX - rect.left;
       const y = lift.clientY - rect.top;
       const kind = endAim(lift.identifier, x, y);
+      if (!kind) return;
 
-      // Only commit if this was a tap (not a drag-aim) and all fingers lifted
-      if (kind && e.touches.length === 0) {
+      // Commit on tap OR drag-release (aim cursor parked at the lift point),
+      // only once every finger has lifted so pinch/multi-touch never commits.
+      if (e.touches.length === 0) {
+        const gesture = touchStartRef.current;
+        touchStartRef.current = null;
         let cur = aimCursorRef.current;
         if (!cur) {
           // The aim cursor could not be resolved on touch-down (chart API not
@@ -1249,33 +1430,60 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
           return;
         }
 
-        if (!pendingTap) {
-          setPendingTap(pt);
-          setAimPhase('aim-p2');
-        } else {
-          createDrawing(pendingTap, pt);
+        // Second gesture (tap-tap OR tap-then-drag): finalize from the armed
+        // first anchor to the lift point, so drag-length drives Long/Short TP.
+        if (gesture?.hadPending) {
+          const anchor = pendingTapRef.current ?? gesture.point;
+          createDrawing(anchor, pt);
           setSnapIndicator(null);
           finishToolAfterDraw();
+          return;
         }
+
+        // First gesture was a hold-and-drag: draw start -> release in one go.
+        if (kind === 'drag' && gesture?.point) {
+          createDrawing(gesture.point, pt);
+          setSnapIndicator(null);
+          finishToolAfterDraw();
+          return;
+        }
+
+        // Plain tap: keep the first anchor armed for point 2.
+        if (!pendingTapRef.current) setPendingTap(pt);
+        setAimPhase('aim-p2');
       }
     },
-    [activeTool, isLocked, endAim, aimCursorRef, setAimCursor, resolvePlacementCursor, getActiveCtx, createSingleTapDrawing, pendingTap, createDrawing, finishToolAfterDraw, setAimPhase]
+    [activeTool, isLocked, endAim, aimCursorRef, setAimCursor, resolvePlacementCursor, getActiveCtx, createSingleTapDrawing, createDrawing, finishToolAfterDraw, setAimPhase, setPendingTap]
   );
 
   // Desktop mouse handlers
   const handlePointerDown = useCallback(
     (e: React.PointerEvent) => {
       if (e.pointerType === 'touch') return;
+      if (e.button !== 0) return;
       if (activeTool === 'cursor' || isLocked) return;
-      const el = getActiveCtx().surfaceEl;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
-      setMousePos({ x, y });
-      pointerStartRef.current = { x: e.clientX, y: e.clientY, time: Date.now() };
+      const pt = pointAtClient(e.clientX, e.clientY);
+      if (!pt) return;
+      setMousePos({ x: pt.x, y: pt.y });
+      const hadPending = !!pendingTapRef.current;
+      // Provisional anchor so press-drag draws a live ghost from the start
+      // point; a plain click keeps it armed for click-click placement.
+      const provisional = !hadPending && !isSingleTapTool;
+      if (provisional) setPendingTap(pt);
+      // Capture the pointer so hold-drag keeps streaming coordinates (and
+      // receives pointerup) even if the cursor leaves the chart bounds.
+      try { (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId); } catch {}
+      pointerStartRef.current = {
+        clientX: e.clientX,
+        clientY: e.clientY,
+        time: Date.now(),
+        startPoint: pt,
+        hadPending,
+        provisional,
+        moved: false,
+      };
     },
-    [activeTool, isLocked, getActiveCtx]
+    [activeTool, isLocked, isSingleTapTool, pointAtClient, setPendingTap]
   );
 
   const handlePointerMove = useCallback(
@@ -1287,13 +1495,20 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       const rect = el.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
+      const start = pointerStartRef.current;
+      if (start && !start.moved && Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY) > 6) {
+        start.moved = true;
+      }
       setMousePos({ x, y });
       const c = coordsAt(e.clientX, e.clientY);
       if (c) {
         const r = snapPoint(x, y, c.time, c.price, c.logical);
         setSnapIndicator(r.snapped && r.snapY !== undefined ? { x, y: r.snapY } : null);
-        if (r.snapped) {
+        if (r.snapped && !mouseSnapHapticRef.current) {
+          mouseSnapHapticRef.current = true;
           try { haptic.selection(); } catch {}
+        } else if (!r.snapped) {
+          mouseSnapHapticRef.current = false;
         }
       }
     },
@@ -1303,31 +1518,77 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
   const handlePointerUp = useCallback(
     (e: React.PointerEvent) => {
       if (e.pointerType === 'touch') return;
-      if (activeTool === 'cursor' || isLocked) return;
-      const currentCoords = coordsAt(e.clientX, e.clientY);
-      if (!currentCoords) return;
+      if (e.button !== 0) return;
+      // Only a pointer-up that belongs to a pointer-down on the chart can
+      // place a point. Releases after dragging a toolbar button or the grip,
+      // or a stray right-click, must not draw.
+      const start = pointerStartRef.current;
+      if (!start) return;
+      pointerStartRef.current = null;
+      if (activeTool === 'cursor' || isLocked) {
+        if (start.provisional) setPendingTap(null);
+        return;
+      }
+      const currentPoint = pointAtClient(e.clientX, e.clientY);
+      if (!currentPoint) {
+        if (start.provisional && !start.hadPending) setPendingTap(null);
+        return;
+      }
 
       try { haptic.selection(); } catch {}
 
-      if (createSingleTapDrawing(currentCoords)) {
+      if (createSingleTapDrawing(currentPoint)) {
         setSnapIndicator(null);
         finishToolAfterDraw();
         return;
       }
 
-      if (!pendingTap) {
-        setPendingTap(currentCoords);
-      } else {
-        createDrawing(pendingTap, currentCoords);
-        setSnapIndicator(null);
-        finishToolAfterDraw();
+      const moved = start.moved || Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY) > 6;
+
+      if (!start.hadPending) {
+        if (moved) {
+          // Hold-drag-release draws the 2-point tool in one gesture.
+          createDrawing(start.startPoint, currentPoint);
+          setSnapIndicator(null);
+          finishToolAfterDraw();
+          return;
+        }
+        // Plain click: the provisional anchor set on pointerdown stays armed
+        // for the second click.
+        setAimPhase('aim-p2');
+        return;
       }
+
+      // Second click/drag: finalize from the armed anchor to the release point.
+      const anchor = pendingTapRef.current ?? start.startPoint;
+      createDrawing(anchor, currentPoint);
+      setSnapIndicator(null);
+      finishToolAfterDraw();
     },
-    [activeTool, isLocked, coordsAt, createSingleTapDrawing, pendingTap, createDrawing, finishToolAfterDraw]
+    [activeTool, isLocked, pointAtClient, createSingleTapDrawing, createDrawing, finishToolAfterDraw, setAimPhase, setPendingTap]
   );
+
+  const handlePointerCancel = useCallback(() => {
+    const start = pointerStartRef.current;
+    pointerStartRef.current = null;
+    if (start?.provisional) setPendingTap(null);
+    setSnapIndicator(null);
+  }, [setPendingTap]);
+
+  const handleTouchCancel = useCallback(() => {
+    const gesture = touchStartRef.current;
+    touchStartRef.current = null;
+    if (gesture?.provisional) setPendingTap(null);
+    resetAim();
+    setSnapIndicator(null);
+    setMousePos(null);
+  }, [resetAim, setPendingTap]);
 
   const deleteSelected = useCallback(() => {
     if (!selectedId) return;
+    const target = drawingsRef.current.find((d) => d.id === selectedId);
+    // A per-drawing lock protects it from deletion until unlocked from the pill.
+    if (!target || target.isLocked) return;
     const next = drawingsRef.current.filter((d) => d.id !== selectedId);
     applyDrawings(next);
     setSelectedId(null);
@@ -1341,41 +1602,41 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
     setSelectedId(null);
   }, [visibleDrawings, applyDrawings]);
 
+  const restoreHistory = useCallback((step: number) => {
+    const restored = cloneDrawings(historyStatesRef.current[step]);
+    historyPointerRef.current = step;
+    setHistoryPointer(step);
+    persistOnly(restored);
+    setSelectedId((prev) => (prev && restored.some((d) => d.id === prev) ? prev : null));
+    // Drop any uncommitted live style gesture — the restored snapshot is the
+    // source of truth for this history step.
+    styleLiveBaseRef.current = null;
+    setStyleDrawer(null);
+    setPendingTap(null);
+    setSnapIndicator(null);
+    resetAim();
+  }, [persistOnly, resetAim]);
+
   const handleUndo = useCallback(() => {
-    if (historyPointerRef.current > 0) {
-      const nextStep = historyPointerRef.current - 1;
-      historyPointerRef.current = nextStep;
-      setHistoryPointer(nextStep);
-      persistOnly(cloneDrawings(historyStatesRef.current[nextStep]));
-    } else if (historyPointerRef.current === 0) {
-      historyPointerRef.current = -1;
-      setHistoryPointer(-1);
-      persistOnly([]);
-      setSelectedId(null);
-    }
-  }, [persistOnly]);
+    if (historyPointerRef.current > 0) restoreHistory(historyPointerRef.current - 1);
+  }, [restoreHistory]);
 
   const handleRedo = useCallback(() => {
     if (historyPointerRef.current < historyStatesRef.current.length - 1) {
-      const nextStep = historyPointerRef.current + 1;
-      historyPointerRef.current = nextStep;
-      setHistoryPointer(nextStep);
-      persistOnly(cloneDrawings(historyStatesRef.current[nextStep]));
+      restoreHistory(historyPointerRef.current + 1);
     }
-  }, [persistOnly]);
+  }, [restoreHistory]);
 
   const updateDrawingProperty = useCallback(
     (id: string, updates: Partial<Drawing>) => {
-      let drawingType: string | undefined;
-      const next = drawingsRef.current.map((d) => {
-        if (d.id === id) {
-          drawingType = d.type;
-          return { ...d, ...updates };
-        }
-        return d;
-      });
+      const target = drawingsRef.current.find((d) => d.id === id);
+      if (!target) return;
+      const changed = Object.entries(updates).some(([k, v]) => (target as any)[k] !== v);
+      if (!changed) return;
+      const drawingType = target.type;
+      const next = drawingsRef.current.map((d) => (d.id === id ? { ...d, ...updates } : d));
       applyDrawings(next);
-      if (drawingType && ((updates as any).color || (updates as any).strokeWidth || (updates as any).strokeStyle)) {
+      if ((updates as any).color || (updates as any).strokeWidth || (updates as any).strokeStyle) {
         setToolDefaults((prev: any) => ({
           ...prev,
           [drawingType as string]: {
@@ -1391,62 +1652,34 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
     [applyDrawings, setToolDefaults, setCurrentColor]
   );
 
-  const handleToolbarColorChange = useCallback(
-    (color: string) => {
-      if (selectedId) {
-        updateDrawingProperty(selectedId, { color } as Partial<Drawing>);
-        return;
-      }
-      setCurrentColor(color);
-      if (activeTool !== 'cursor') {
-        setToolDefaults((prev: any) => ({
-          ...prev,
-          [activeTool]: { ...(prev?.[activeTool] || {}), color },
-        }));
-      }
-    },
-    [selectedId, updateDrawingProperty, setCurrentColor, setToolDefaults, activeTool]
-  );
-
-  const handleToolbarStrokeWidthChange = useCallback(
-    (strokeWidth: number) => {
-      if (selectedId) {
-        updateDrawingProperty(selectedId, { strokeWidth } as Partial<Drawing>);
-        return;
-      }
-      if (activeTool === 'cursor') return;
-      setToolDefaults((prev: any) => ({
-        ...prev,
-        [activeTool]: { ...(prev?.[activeTool] || {}), strokeWidth },
-      }));
-    },
-    [selectedId, updateDrawingProperty, setToolDefaults, activeTool]
-  );
-
-  const handleToolbarStrokeStyleChange = useCallback(
-    (strokeStyle: 'solid' | 'dashed' | 'dotted') => {
-      if (selectedId) {
-        updateDrawingProperty(selectedId, { strokeStyle } as Partial<Drawing>);
-        return;
-      }
-      if (activeTool === 'cursor') return;
-      setToolDefaults((prev: any) => ({
-        ...prev,
-        [activeTool]: { ...(prev?.[activeTool] || {}), strokeStyle },
-      }));
-    },
-    [selectedId, updateDrawingProperty, setToolDefaults, activeTool]
-  );
+  const commitLiveStyleHistory = useCallback(() => {
+    const base = styleLiveBaseRef.current;
+    styleLiveBaseRef.current = null;
+    if (!base) return;
+    if (JSON.stringify(base) !== JSON.stringify(drawingsRef.current)) {
+      pushToHistory(drawingsRef.current);
+    }
+  }, [pushToHistory]);
+  const closeStyleDrawer = useCallback(() => {
+    commitLiveStyleHistory();
+    setStyleDrawer(null);
+  }, [commitLiveStyleHistory]);
+  closeStyleDrawerRef.current = closeStyleDrawer;
 
   // Batch style edit for the style drawers: applies to the selection with a
   // SINGLE history entry (Backtest Lab parity). Mirrors toolDefaults fan-out.
   const applyStyleToSelection = useCallback(
-    (updates: { color?: string; strokeWidth?: number; strokeStyle?: LineStyleKey }) => {
+    (updates: { color?: string; strokeWidth?: number; strokeStyle?: LineStyleKey }, opts?: { live?: boolean }) => {
       if (!selectedId) return;
       const target = drawingsRef.current.find((d) => d.id === selectedId);
       if (!target) return;
       const next = drawingsRef.current.map((d) => (d.id === selectedId ? { ...d, ...updates } : d));
-      applyDrawings(next);
+      if (opts?.live) {
+        if (!styleLiveBaseRef.current) styleLiveBaseRef.current = cloneDrawings(drawingsRef.current);
+        persistOnly(next);
+      } else {
+        applyDrawings(next);
+      }
       if (updates.color || updates.strokeWidth || updates.strokeStyle) {
         setToolDefaults((prev: any) => ({
           ...prev,
@@ -1455,8 +1688,38 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       }
       if (typeof updates.color === 'string') setCurrentColor(updates.color);
     },
-    [selectedId, applyDrawings, setToolDefaults, setCurrentColor]
+    [selectedId, applyDrawings, persistOnly, setToolDefaults, setCurrentColor]
   );
+
+  const moveDrawingOrder = useCallback((id: string, dir: 1 | -1) => {
+    const list = drawingsRef.current;
+    const idx = list.findIndex((d) => d.id === id);
+    if (idx < 0) return;
+    const nextIdx = idx + dir;
+    if (nextIdx < 0 || nextIdx >= list.length) return;
+    const next = [...list];
+    [next[idx], next[nextIdx]] = [next[nextIdx], next[idx]];
+    applyDrawings(next);
+  }, [applyDrawings]);
+
+  const editSelectedText = useCallback(() => {
+    if (!selectedDrawing || selectedDrawing.type !== 'text') return;
+    try {
+      const input = typeof window !== 'undefined'
+        ? window.prompt('Edit text', selectedDrawing.text || 'Text')
+        : null;
+      if (input === null) return;
+      updateDrawingProperty(selectedDrawing.id, { text: input.trim() || 'Text' } as Partial<Drawing>);
+    } catch { /* prompt unavailable */ }
+  }, [selectedDrawing, updateDrawingProperty]);
+
+  const cycleSelectedFontSize = useCallback(() => {
+    if (!selectedDrawing || selectedDrawing.type !== 'text') return;
+    const sizes = [10, 12, 14, 18, 24, 32];
+    const cur = selectedDrawing.fontSize || 14;
+    const next = sizes.find((s) => s > cur) ?? sizes[0];
+    updateDrawingProperty(selectedDrawing.id, { fontSize: next } as Partial<Drawing>);
+  }, [selectedDrawing, updateDrawingProperty]);
 
   const duplicateSelected = useCallback(() => {
     if (!selectedId) return;
@@ -1464,7 +1727,7 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
     if (!src) return;
     const copy: Drawing = {
       ...cloneDrawing(src),
-      id: `live_${Date.now()}`,
+      id: `live_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       isLocked: false,
     };
     const next = [...drawingsRef.current, copy];
@@ -1483,40 +1746,41 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
   useEffect(() => {
     if (!styleDrawer) return;
     if (isLocked || !selectedId) {
-      setStyleDrawer(null);
+      closeStyleDrawer();
       return;
     }
     const d = drawingsRef.current.find((x) => x.id === selectedId);
-    if (!d || d.isLocked) setStyleDrawer(null);
-  }, [isLocked, drawings, selectedId, styleDrawer]);
+    if (!d || d.isLocked) closeStyleDrawer();
+  }, [isLocked, drawings, selectedId, styleDrawer, closeStyleDrawer]);
 
   const toggleMagnetModeCb = useCallback(() => setMagnetMode((v: boolean) => !v), [setMagnetMode]);
+  const toggleStickyModeCb = useCallback(() => setStickyMode((v: boolean) => !v), [setStickyMode]);
+  // The rail padlock is the global lock: it disables every drawing tool and
+  // clears per-drawing locks when released (so a previously locked drawing
+  // can be edited again). Individual drawings are unlocked from their pill.
   const toggleLockedCb = useCallback(() => {
     if (isLocked) {
-      const next = drawingsRef.current.map((d) => (d.isLocked ? { ...d, isLocked: false } : d));
-      persistOnly(next);
-      pushToHistory(next);
-      setSelectedId(null);
+      const hasPerDrawingLocks = drawingsRef.current.some((d) => d.isLocked);
+      if (hasPerDrawingLocks) {
+        const next = drawingsRef.current.map((d) => (d.isLocked ? { ...d, isLocked: false } : d));
+        persistOnly(next);
+        pushToHistory(next);
+        setSelectedId(null);
+      }
       setIsLocked(false);
       try { haptic.success(); } catch {}
-    } else if (drawingsRef.current.some((d) => d.isLocked)) {
-      const next = drawingsRef.current.map((d) => (d.isLocked ? { ...d, isLocked: false } : d));
-      persistOnly(next);
-      pushToHistory(next);
-      setSelectedId(null);
     } else {
+      closeStyleDrawer();
       setSelectedId(null);
       setIsLocked(true);
       // Locking must not leave a half-armed tool behind: while the lock is
       // on, no drawing can be created, so an armed tool would silently do
       // nothing (this state is persisted, so it used to survive app restarts
       // and kill drawing until the user found the padlock).
-      setActiveTool('cursor');
-      setPendingTap(null);
-      resetAim();
+      selectTool('cursor');
       try { haptic.notification('warning'); } catch {}
     }
-  }, [isLocked, persistOnly, pushToHistory, setIsLocked, resetAim]);
+  }, [isLocked, persistOnly, pushToHistory, setIsLocked, closeStyleDrawer, selectTool]);
   const toggleToolbarOrientationCb = useCallback(
     () => setToolbarOrientation((prev) => (prev === 'horizontal' ? 'vertical' : 'horizontal')),
     [setToolbarOrientation]
@@ -1550,28 +1814,63 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       const startedOnControl = target?.closest?.('button, input, select, textarea, [role="button"], [data-sheet]');
       if (startedOnDrawing || startedOnToolbar || startedOnControl) return;
       if (selectedId) {
+        closeStyleDrawer();
         setSelectedId(null);
-        setStyleDrawer(null);
       }
     },
-    [activeTool, selectedId]
+    [activeTool, selectedId, closeStyleDrawer]
   );
 
+  // Keyboard shortcuts (desktop): tool keys, undo/redo, delete, Escape.
   useEffect(() => {
+    const TOOL_KEYS: Record<string, ToolType> = {
+      v: 'cursor', t: 'trendline', r: 'ray', a: 'arrow', h: 'horizontal',
+      n: 'vertical', b: 'rect', l: 'long', s: 'short', f: 'fib',
+      w: 'text', u: 'measure',
+    };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setSelectedId(null);
-        setStyleDrawer(null);
-        if (activeTool !== 'cursor') {
-          setActiveTool('cursor');
-          setPendingTap(null);
-          resetAim();
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return;
+      }
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (mod) {
+        if (key === 'z' && !e.shiftKey) {
+          e.preventDefault();
+          handleUndo();
+        } else if (key === 'y' || (key === 'z' && e.shiftKey)) {
+          e.preventDefault();
+          handleRedo();
         }
+        return;
+      }
+      if (e.altKey) return;
+      if (e.key === 'Escape') {
+        closeStyleDrawer();
+        setSelectedId(null);
+        setPendingTap(null);
+        setSnapIndicator(null);
+        if (activeTool !== 'cursor') selectTool('cursor');
+        return;
+      }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (selectedId) {
+          e.preventDefault();
+          deleteSelected();
+        }
+        return;
+      }
+      const tool = TOOL_KEYS[key];
+      if (tool) {
+        e.preventDefault();
+        selectTool(tool);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeTool, resetAim]);
+  }, [activeTool, selectedId, handleUndo, handleRedo, deleteSelected, closeStyleDrawer, selectTool]);
 
   // Endpoint / body dragging (mouse + touch via synthesized events).
   const handleMouseDownHandle = useCallback(
@@ -1591,6 +1890,7 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
         handle,
         startTime: c.time,
         startPrice: c.price,
+        startLogical: c.logical,
         p1: { ...d.p1 },
         p2: d.p2 ? { ...d.p2 } : undefined,
         initialEntry: (d as any).entry,
@@ -1622,9 +1922,11 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       if (x < 0 || y < 0 || x > rect.width - PADDING_RIGHT || y > rect.height - PADDING_BOTTOM) return;
       let time: number;
       let price: number;
+      let logical: number | undefined;
       try {
         const timeScale = typeof chart.timeScale === 'function' ? chart.timeScale() : chart;
         time = typeof timeScale.coordinateToTime === 'function' ? timeScale.coordinateToTime(x) : chart.coordinateToTime(x);
+        logical = typeof timeScale.coordinateToLogical === 'function' ? timeScale.coordinateToLogical(x) : undefined;
         price = series.coordinateToPrice(y);
       } catch {
         return;
@@ -1633,26 +1935,40 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       if (!st.moved && Math.hypot(e.clientX - st.startX, e.clientY - st.startY) < 4) return;
       st.moved = true;
       if (magnetMode) {
-        const sn = snapPoint(x, y, time, price).point;
+        const sn = snapPoint(x, y, time, price, logical).point;
         time = sn.time;
         price = sn.price;
+        if (typeof sn.logical === 'number') logical = sn.logical;
       }
       const dTime = time - st.startTime;
       const dPrice = price - st.startPrice;
+      const dLogical =
+        typeof logical === 'number' && Number.isFinite(logical) &&
+        typeof st.startLogical === 'number' && Number.isFinite(st.startLogical)
+          ? logical - st.startLogical
+          : 0;
+      const shiftLogical = (pt?: Point): number | undefined =>
+        pt && typeof pt.logical === 'number' && Number.isFinite(pt.logical)
+          ? pt.logical + dLogical
+          : undefined;
       const next = drawingsRef.current.map((d) => {
         if (d.id !== st.id) return d;
         const out = { ...d } as any;
         if (st.handle === 'move') {
           const lockTime = d.type === 'horizontal';
           const lockPrice = d.type === 'vertical';
+          const p1Logical = shiftLogical(st.p1);
           out.p1 = {
             time: lockTime ? st.p1.time : st.p1.time + dTime,
             price: lockPrice ? st.p1.price : st.p1.price + dPrice,
+            ...(p1Logical !== undefined ? { logical: p1Logical } : {}),
           };
           if (st.p2) {
+            const p2Logical = shiftLogical(st.p2);
             out.p2 = {
               time: lockTime ? st.p2.time : st.p2.time + dTime,
               price: lockPrice ? st.p2.price : st.p2.price + dPrice,
+              ...(p2Logical !== undefined ? { logical: p2Logical } : {}),
             };
           }
           if (d.type === 'long' || d.type === 'short') {
@@ -1662,8 +1978,8 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
           }
         } else if (st.handle === 'p1') {
           if (d.type === 'horizontal') out.p1 = { ...st.p1, price };
-          else if (d.type === 'vertical') out.p1 = { time, price: st.p1.price };
-          else out.p1 = { time, price };
+          else if (d.type === 'vertical') out.p1 = { time, price: st.p1.price, ...(logical !== undefined ? { logical } : {}) };
+          else out.p1 = { time, price, ...(logical !== undefined ? { logical } : {}) };
           if ((d.type === 'long' || d.type === 'short') && typeof st.initialEntry === 'number') {
             out.entry = price;
           }
@@ -1675,7 +1991,7 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
           out.entry = price;
         } else {
           if (d.type === 'horizontal') out.p2 = st.p2 ? { ...st.p2, price } : { time, price };
-          else out.p2 = { time, price };
+          else out.p2 = { time, price, ...(logical !== undefined ? { logical } : {}) };
         }
         return out;
       });
@@ -1709,6 +2025,13 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
   };
 
   const toolLabel = TOOL_LABELS[activeTool] ?? activeTool;
+  // When the rail is docked to the top, the chip / selection pill must sit
+  // below it instead of overlapping the horizontal bar.
+  const overlayTopClass = toolbarOrientation === 'horizontal' ? 'top-[68px]' : 'top-2';
+  // Leave room for the docked rail so centered chips never cover it.
+  const overlayMaxWidthClass = toolbarOrientation === 'vertical' ? 'max-w-[calc(100%-140px)]' : 'max-w-[calc(100%-16px)]';
+  const pillBtn =
+    'min-w-[44px] min-h-[44px] px-2 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl active:scale-95 touch-manipulation text-zinc-300 hover:bg-white/10';
 
   const paneOverlay = (
     <>
@@ -1716,15 +2039,11 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
         <>
           <DrawingToolbarV2
             activeTool={activeTool}
-            setActiveTool={(t) => {
-              if (t === 'cursor') setSelectedId(null);
-              setActiveTool(t);
-              setPendingTap(null);
-            }}
+            setActiveTool={selectTool}
             clearDrawings={clearDrawings}
             magnetMode={magnetMode}
             toggleMagnetMode={toggleMagnetModeCb}
-            isLocked={toolbarLocked}
+            isLocked={isLocked}
             toggleLocked={toggleLockedCb}
             orientation={toolbarOrientation}
             toggleOrientation={toggleToolbarOrientationCb}
@@ -1733,23 +2052,15 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
             onRedo={handleRedo}
             canUndo={historyPointer > 0}
             canRedo={historyPointer < historyStates.length - 1}
-            currentColor={currentToolbarColor}
-            setCurrentColor={handleToolbarColorChange}
-            currentStrokeWidth={currentStrokeWidth}
-            currentStrokeStyle={currentStrokeStyle}
-            setStrokeWidth={handleToolbarStrokeWidthChange}
-            setStrokeStyle={handleToolbarStrokeStyleChange}
-            selectedDrawingId={selectedId}
-            selectedIds={selectedId ? [selectedId] : []}
-            onDeleteSelected={deleteSelected}
             drawingsCount={visibleDrawings.length}
             stickyMode={stickyMode}
-            toggleStickyMode={() => setStickyMode((v: boolean) => !v)}
+            toggleStickyMode={toggleStickyModeCb}
+            surfaceId="live"
           />
           {/* Armed-tool chip (Backtest Lab parity) */}
           {activeTool !== 'cursor' && (
             <div
-              className={`absolute top-2 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 pl-3 pr-1.5 py-1 rounded-full text-white shadow-lg shadow-black/40 max-w-[calc(100%-120px)] ${
+              className={`absolute ${overlayTopClass} left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 pl-3 pr-1.5 py-1 rounded-full text-white shadow-lg shadow-black/40 ${overlayMaxWidthClass} ${
                 isLocked ? 'bg-amber-500/95' : 'bg-[#2962ff]'
               }`}
             >
@@ -1784,52 +2095,134 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
               onMouseDown={(e) => e.stopPropagation()}
               onTouchStart={(e) => e.stopPropagation()}
               onPointerDown={(e) => e.stopPropagation()}
-              className="absolute top-2 left-1/2 -translate-x-1/2 z-40 flex items-center gap-0.5 p-1 rounded-2xl border shadow-xl backdrop-blur-xl overflow-x-auto no-scrollbar bg-black/85 border-white/10"
+              className={`absolute ${overlayTopClass} left-1/2 -translate-x-1/2 z-40 flex items-center gap-0.5 p-1 rounded-2xl border shadow-xl backdrop-blur-xl overflow-x-auto no-scrollbar bg-black/85 border-white/10 ${overlayMaxWidthClass}`}
             >
-              <button
-                type="button"
-                onClick={tap(() => setStyleDrawer('color'))}
-                title="Line color"
-                aria-label="Line color"
-                className="min-w-[44px] min-h-[44px] px-2 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl active:scale-95 touch-manipulation text-zinc-300 hover:bg-white/10"
-              >
-                <Palette size={16} />
-                <span className="text-[8px] font-bold leading-none">Color</span>
-              </button>
-              {selectedDrawing.type !== 'text' && (
-                <button
-                  type="button"
-                  onClick={tap(() => setStyleDrawer('width'))}
-                  title="Line width"
-                  aria-label="Line width"
-                  className="min-w-[44px] min-h-[44px] px-2 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl active:scale-95 touch-manipulation text-zinc-300 hover:bg-white/10"
-                >
-                  <Minus
-                    size={16}
-                    strokeWidth={Math.min(4, Math.max(1.5, (selectedDrawing as any).strokeWidth || 1))}
-                  />
-                  <span className="text-[8px] font-bold leading-none">Width</span>
-                </button>
-              )}
-              {selectedDrawing.type !== 'text' && (
-                <button
-                  type="button"
-                  onClick={tap(() => setStyleDrawer('style'))}
-                  title="Line style"
-                  aria-label="Line style"
-                  className="min-w-[44px] min-h-[44px] px-2 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl active:scale-95 touch-manipulation text-zinc-300 hover:bg-white/10"
-                >
-                  <span
-                    className={`w-4 border-t-[3px] border-current ${
-                      (selectedDrawing as any).strokeStyle === 'dashed'
-                        ? 'border-dashed'
-                        : (selectedDrawing as any).strokeStyle === 'dotted'
-                          ? 'border-dotted'
-                          : 'border-solid'
-                    }`}
-                  />
-                  <span className="text-[8px] font-bold leading-none">Line</span>
-                </button>
+              {!selectedDrawing.isLocked && (
+                <>
+                  <button
+                    type="button"
+                    onClick={tap(() => setStyleDrawer('color'))}
+                    title="Line color"
+                    aria-label="Line color"
+                    className={pillBtn}
+                  >
+                    <Palette size={16} />
+                    <span className="text-[8px] font-bold leading-none">Color</span>
+                  </button>
+                  {selectedDrawing.type !== 'text' && (
+                    <button
+                      type="button"
+                      onClick={tap(() => setStyleDrawer('width'))}
+                      title="Line width"
+                      aria-label="Line width"
+                      className={pillBtn}
+                    >
+                      <Minus
+                        size={16}
+                        strokeWidth={Math.min(4, Math.max(1.5, (selectedDrawing as any).strokeWidth || 1))}
+                      />
+                      <span className="text-[8px] font-bold leading-none">Width</span>
+                    </button>
+                  )}
+                  {selectedDrawing.type !== 'text' && (
+                    <button
+                      type="button"
+                      onClick={tap(() => setStyleDrawer('style'))}
+                      title="Line style"
+                      aria-label="Line style"
+                      className={pillBtn}
+                    >
+                      <span
+                        className={`w-4 border-t-[3px] border-current ${
+                          (selectedDrawing as any).strokeStyle === 'dashed'
+                            ? 'border-dashed'
+                            : (selectedDrawing as any).strokeStyle === 'dotted'
+                              ? 'border-dotted'
+                              : 'border-solid'
+                        }`}
+                      />
+                      <span className="text-[8px] font-bold leading-none">Line</span>
+                    </button>
+                  )}
+                  {selectedDrawing.type === 'text' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={tap(editSelectedText)}
+                        title="Edit text"
+                        aria-label="Edit text"
+                        className={pillBtn}
+                      >
+                        <TextIcon size={16} />
+                        <span className="text-[8px] font-bold leading-none">Edit</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={tap(cycleSelectedFontSize)}
+                        title={`Font size: ${selectedDrawing.fontSize || 14}px (tap to change)`}
+                        aria-label="Change font size"
+                        className={pillBtn}
+                      >
+                        <span className="text-[13px] font-black leading-none">A</span>
+                        <span className="text-[8px] font-bold leading-none">{selectedDrawing.fontSize || 14}px</span>
+                      </button>
+                    </>
+                  )}
+                  {(selectedDrawing.type === 'trendline' || selectedDrawing.type === 'arrow') && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={tap(() =>
+                          updateDrawingProperty(selectedDrawing.id, {
+                            extendLeft: !selectedDrawing.extendLeft,
+                          } as Partial<Drawing>)
+                        )}
+                        title={selectedDrawing.extendLeft ? 'Disable left extension' : 'Extend left'}
+                        aria-label="Toggle left extension"
+                        aria-pressed={!!selectedDrawing.extendLeft}
+                        className={`${pillBtn} ${selectedDrawing.extendLeft ? 'text-[#2962ff] bg-[#2962ff]/15' : ''}`}
+                      >
+                        <ChevronLeft size={16} />
+                        <span className="text-[8px] font-bold leading-none">Ext L</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={tap(() =>
+                          updateDrawingProperty(selectedDrawing.id, {
+                            extendRight: !selectedDrawing.extendRight,
+                          } as Partial<Drawing>)
+                        )}
+                        title={selectedDrawing.extendRight ? 'Disable right extension' : 'Extend right'}
+                        aria-label="Toggle right extension"
+                        aria-pressed={!!selectedDrawing.extendRight}
+                        className={`${pillBtn} ${selectedDrawing.extendRight ? 'text-[#2962ff] bg-[#2962ff]/15' : ''}`}
+                      >
+                        <ChevronRight size={16} />
+                        <span className="text-[8px] font-bold leading-none">Ext R</span>
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={tap(() => moveDrawingOrder(selectedDrawing.id, 1))}
+                    title="Bring forward"
+                    aria-label="Bring drawing forward"
+                    className={pillBtn}
+                  >
+                    <ChevronUp size={16} />
+                    <span className="text-[8px] font-bold leading-none">Front</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={tap(() => moveDrawingOrder(selectedDrawing.id, -1))}
+                    title="Send backward"
+                    aria-label="Send drawing backward"
+                    className={pillBtn}
+                  >
+                    <ChevronDown size={16} />
+                    <span className="text-[8px] font-bold leading-none">Back</span>
+                  </button>
+                </>
               )}
               <button
                 type="button"
@@ -1840,11 +2233,11 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
                 )}
                 title={selectedDrawing.isLocked ? 'Unlock' : 'Lock'}
                 aria-label={selectedDrawing.isLocked ? 'Unlock' : 'Lock'}
-                className="min-w-[44px] min-h-[44px] px-2 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl active:scale-95 touch-manipulation text-zinc-300 hover:bg-white/10"
+                className={pillBtn}
               >
-                {selectedDrawing.isLocked ? <Lock size={16} /> : <Unlock size={16} />}
+                {selectedDrawing.isLocked ? <Unlock size={16} /> : <Lock size={16} />}
                 <span className="text-[8px] font-bold leading-none">
-                  {selectedDrawing.isLocked ? 'Locked' : 'Lock'}
+                  {selectedDrawing.isLocked ? 'Unlock' : 'Lock'}
                 </span>
               </button>
               <button
@@ -1852,29 +2245,31 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
                 onClick={tap(duplicateSelected)}
                 title="Duplicate"
                 aria-label="Duplicate drawing"
-                className="min-w-[44px] min-h-[44px] px-2 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl active:scale-95 touch-manipulation text-zinc-300 hover:bg-white/10"
+                className={pillBtn}
               >
                 <Copy size={16} />
                 <span className="text-[8px] font-bold leading-none">Copy</span>
               </button>
-              <button
-                type="button"
-                onClick={tap(() => {
-                  deleteSelected();
-                  setStyleDrawer(null);
-                })}
-                title="Delete"
-                aria-label="Delete drawing"
-                className="min-w-[44px] min-h-[44px] px-2 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl text-rose-500 hover:bg-rose-500/10 active:scale-95 touch-manipulation"
-              >
-                <Trash2 size={16} />
-                <span className="text-[8px] font-bold leading-none">Delete</span>
-              </button>
+              {!selectedDrawing.isLocked && (
+                <button
+                  type="button"
+                  onClick={tap(() => {
+                    deleteSelected();
+                    closeStyleDrawer();
+                  })}
+                  title="Delete"
+                  aria-label="Delete drawing"
+                  className="min-w-[44px] min-h-[44px] px-2 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl text-rose-500 hover:bg-rose-500/10 active:scale-95 touch-manipulation"
+                >
+                  <Trash2 size={16} />
+                  <span className="text-[8px] font-bold leading-none">Delete</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={tap(() => {
                   setSelectedId(null);
-                  setStyleDrawer(null);
+                  closeStyleDrawer();
                 })}
                 title="Deselect"
                 aria-label="Deselect drawing"
@@ -1891,14 +2286,17 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       {/* Tap catcher while a tool is armed (creation wins over pan/select). */}
       {activeBars.length > 0 && activeTool !== 'cursor' && !isLocked && (
         <div
-          className="absolute inset-0 z-20 touch-none cursor-crosshair"
+          className="absolute inset-0 z-20 touch-none cursor-crosshair select-none"
           style={{ touchAction: 'none' }}
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}
           onTouchEnd={handleTouchEnd}
+          onTouchCancel={handleTouchCancel}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerCancel}
+          onContextMenu={(e) => e.preventDefault()}
           aria-label={`Tap chart to place ${toolLabel}`}
         />
       )}
@@ -2276,7 +2674,6 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
             stepVolume={activeQuote?.stepVolume}
             portfolioId={portfolioId}
             timezone={timezone}
-            lastBar={activeBars.length > 0 ? activeBars[activeBars.length - 1] : null}
           />
         );
       })()}
@@ -2284,11 +2681,11 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       {/* Selection-pill style drawers (Backtest Lab parity) */}
       <ColorDrawer
         open={styleDrawer === 'color'}
-        onClose={() => setStyleDrawer(null)}
+        onClose={closeStyleDrawer}
         isDarkMode
         subtitle={selectedDrawing ? TOOL_LABELS[selectedDrawing.type] || selectedDrawing.type : undefined}
         value={(selectedDrawing as any)?.color || '#2962ff'}
-        onPick={(color) => applyStyleToSelection({ color })}
+        onPick={(color) => applyStyleToSelection({ color }, { live: true })}
         buzz={() => {
           try {
             haptic.selection();
@@ -2297,13 +2694,13 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       />
       <WidthDrawer
         open={styleDrawer === 'width'}
-        onClose={() => setStyleDrawer(null)}
+        onClose={closeStyleDrawer}
         isDarkMode
         subtitle={selectedDrawing ? TOOL_LABELS[selectedDrawing.type] || selectedDrawing.type : undefined}
         value={(selectedDrawing as any)?.strokeWidth || 2}
         onPick={(strokeWidth) => {
           applyStyleToSelection({ strokeWidth });
-          setStyleDrawer(null);
+          closeStyleDrawer();
           try {
             haptic.selection();
           } catch {}
@@ -2311,13 +2708,13 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       />
       <LineStyleDrawer
         open={styleDrawer === 'style'}
-        onClose={() => setStyleDrawer(null)}
+        onClose={closeStyleDrawer}
         isDarkMode
         subtitle={selectedDrawing ? TOOL_LABELS[selectedDrawing.type] || selectedDrawing.type : undefined}
         value={(selectedDrawing as any)?.strokeStyle || 'solid'}
         onPick={(strokeStyle) => {
           applyStyleToSelection({ strokeStyle });
-          setStyleDrawer(null);
+          closeStyleDrawer();
           try {
             haptic.selection();
           } catch {}

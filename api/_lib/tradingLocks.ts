@@ -2,7 +2,7 @@
  * Server-side mirror of the trading-locks discipline feature
  * (see lib/tradingLocks.ts — client copy).
  *
- * Rules are created in Settings → Rules & Checklists and mirrored to the
+ * Rules are created in Settings → Rules & Trading Locks and mirrored to the
  * `portfolio_locks` table so agent/API order paths cannot bypass them.
  * Closes, SL/TP modifies and cancels are NEVER gated — only new risk.
  */

@@ -12,6 +12,8 @@ export interface BusTick {
   /** Raw wire values — usually scaled ints, occasionally ''/null on gaps. */
   bid?: number | string | null;
   ask?: number | string | null;
+  /** Optional broker timestamp from the spot event (seconds or milliseconds). */
+  timestamp?: number | string | null;
 }
 
 export type BusListener = (tick: BusTick) => void;
@@ -73,7 +75,7 @@ async function ensureGlobalListener(be: SpotBackend): Promise<void> {
     if (payloadType !== be.spotEvent) return;
     const sid = Number(payload?.symbolId);
     if (!Number.isFinite(sid)) return;
-    const tick: BusTick = { bid: payload?.bid, ask: payload?.ask };
+    const tick: BusTick = { bid: payload?.bid, ask: payload?.ask, timestamp: payload?.timestamp };
     for (const [k, set] of listeners) {
       const m = meta.get(k);
       if (!m || m.symbolId !== sid) continue;

@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Loader2, Minus, Plus, X, Check } from 'lucide-react';
 import { useToast } from '../ui/Toast';
 import { haptic } from '../../lib/haptics';
-import type { Candle } from '../../types';
 import {
   notifyElapsedLockChanges,
   notifyLockBlock,
@@ -32,7 +31,6 @@ interface CtraderQuickTradeBarProps {
   stepVolume?: number;
   portfolioId?: string | null;
   timezone?: string;
-  lastBar?: Candle | null;
 }
 
 const CTRADER_PRICE_SCALE = 100000;
@@ -52,7 +50,6 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
   stepVolume,
   portfolioId,
   timezone,
-  lastBar,
 }) => {
   const { addToast } = useToast();
 
@@ -192,25 +189,21 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
   }, [refreshFills]);
 
   // ProtoOASpotEvent bid/ask values are always scaled by 100000 (10^5).
+  // Never fall back to a candle close here: that would display the same value
+  // on both the Sell (bid) and Buy (ask) buttons.
   const sellPriceDisplay = useMemo(() => {
     if (rawBid !== null && Number.isFinite(rawBid)) {
       return (rawBid / CTRADER_PRICE_SCALE).toFixed(digits);
     }
-    if (lastBar && Number.isFinite(lastBar.close)) {
-      return lastBar.close.toFixed(digits);
-    }
     return '—';
-  }, [rawBid, digits, lastBar]);
+  }, [rawBid, digits]);
 
   const buyPriceDisplay = useMemo(() => {
     if (rawAsk !== null && Number.isFinite(rawAsk)) {
       return (rawAsk / CTRADER_PRICE_SCALE).toFixed(digits);
     }
-    if (lastBar && Number.isFinite(lastBar.close)) {
-      return lastBar.close.toFixed(digits);
-    }
     return '—';
-  }, [rawAsk, digits, lastBar]);
+  }, [rawAsk, digits]);
 
   // Market Order Execution
   const executeOrder = useCallback(

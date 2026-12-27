@@ -1896,6 +1896,11 @@ setAllData(validData);
     // hold timer + touchend must not discard it: lifting the finger always
     // places the line at the release point (even after a hold-aim).
     const placingOneClickRef = useRef<'horizontal' | 'vertical' | null>(null);
+    // Touch hold-drag placement (one gesture): remembers where the finger's
+    // aim cursor started so a drag-release can draw start→release, matching
+    // the live chart. Cleared on lift / cancel / two-finger pinch.
+    const aimGestureRef = useRef<{ start: { time: number; price: number; logical: number }; hadDrawing: boolean } | null>(null);
+    const aimProvisionalRef = useRef(false);
     const hapticTick = useCallback((ms: number = 8) => {
         try { (navigator as any)?.vibrate?.(ms); } catch { /* no-op */ }
     }, []);
@@ -2137,6 +2142,8 @@ setAllData(validData);
         if (e.touches.length === 2 && (currentDrawing || aimPhaseRef.current !== 'idle')) {
             setCurrentDrawing(null);
             placingOneClickRef.current = null;
+            aimGestureRef.current = null;
+            aimProvisionalRef.current = false;
             setSnapIndicator(null);
             resetAim();
             clearLongPress();
@@ -2146,7 +2153,14 @@ setAllData(validData);
             return;
         }
         // Multi-touch (pinch zoom) must never start — or keep alive — a drawing drag.
-        if (e.touches.length !== 1) { clearLongPress(); setDragState(null); setDragStartPos(null); return; };
+        if (e.touches.length !== 1) {
+            clearLongPress();
+            aimGestureRef.current = null;
+            aimProvisionalRef.current = false;
+            setDragState(null);
+            setDragStartPos(null);
+            return;
+        }
         const touch = e.touches[0];
         const coords = getTouchCoords(touch);
         if (!coords) return;
@@ -2235,14 +2249,20 @@ setAllData(validData);
             return;
         }
         if (aimPlacement && !dragState) {
-            // Tap-tap model (touch): touch-down only seeds the aim cursor.
-            // The first tap arms p1 on lift (commitAimTap), the second tap
-            // finalizes p2; drags only move the cursor, nothing arms here.
-            // One-click/text tools only seed the cursor here — their tap
-            // commits on lift via commitAimTap.
+            // Aim model: a tap arms p1 (tap-tap), while a hold-drag draws
+            // start→release in one gesture. Seed a provisional preview stub
+            // for two-point tools so the ghost/boxes follow the finger from
+            // touch-down; a plain tap replaces it with the armed stub.
             snapHapticOnRef.current = false;
             const ac = beginAim(touch.identifier, coords.x, coords.y);
             if (ac) {
+                const hadDrawing = !!currentDrawing;
+                const start = { time: ac.time, price: ac.price, logical: ac.logical };
+                aimGestureRef.current = { start, hadDrawing };
+                if (!hadDrawing && activeTool !== 'horizontal' && activeTool !== 'vertical' && activeTool !== 'text') {
+                    setCurrentDrawing(makeDrawingProps(start));
+                    aimProvisionalRef.current = true;
+                }
                 setMousePos({ x: ac.x, y: ac.y });
                 noteAimSnap(ac);
             }
@@ -2304,7 +2324,14 @@ setAllData(validData);
     const onTouchMove = useCallback((e: React.TouchEvent) => {
         // Second finger down mid-gesture (pinch) cancels any drawing drag so
         // zooming never moves a drawing and no stale drag survives the pinch.
-        if (e.touches.length !== 1) { setDragState(null); setDragStartPos(null); return; }
+        if (e.touches.length !== 1) {
+            aimGestureRef.current = null;
+            if (aimProvisionalRef.current) {
+                aimProvisionalRef.current = false;
+                setCurrentDrawing(null);
+            }
+            setDragState(null); setDragStartPos(null); return;
+        }
         const touch = e.touches[0];
         const coords = getTouchCoords(touch);
         if (!coords) return;
@@ -2327,12 +2354,29 @@ setAllData(validData);
         }
         if (aimPlacement && !dragState) {
             // Aim drag: move the decoupled cursor (magnet applied inside the
-            // resolver). Tap-tap model: nothing arms or commits on move; the
-            // first tap's lift arms p1 and the ghost follows after that.
+            // resolver). If a preview stub is armed (provisional first gesture
+            // or committed p1), update its second point + Long/Short TP/SL so
+            // hold-drag previews exactly what release will commit.
             const mc = moveAim(touch.identifier, coords.x, coords.y);
             if (mc) {
                 setMousePos({ x: mc.x, y: mc.y });
                 noteAimSnap(mc);
+                if (currentDrawing) {
+                    const pt: any = { time: mc.time, price: mc.price, logical: mc.logical };
+                    if (currentDrawing.type === 'long' || currentDrawing.type === 'short') {
+                        const isLong = currentDrawing.type === 'long';
+                        const entryPrice = (currentDrawing as any).entry ?? currentDrawing.p1.price;
+                        const mousePriceDist = Math.abs(mc.price - entryPrice);
+                        const defaults = (toolDefaults as any)[currentDrawing.type] || {};
+                        const rrRatio = defaults.rr2 || 2;
+                        const visibleData = allData.slice(Math.max(0, currentIndex - 19), currentIndex + 1);
+                        const avgRange = visibleData.length > 0 ? visibleData.reduce((sum, cc) => sum + (cc.high - cc.low), 0) / visibleData.length : entryPrice * 0.005;
+                        const risk = mousePriceDist > 0 ? mousePriceDist : (avgRange || entryPrice * 0.005);
+                        setCurrentDrawing(prev => prev ? { ...prev, p2: pt, target: isLong ? entryPrice + (risk * rrRatio) : entryPrice - (risk * rrRatio), stop: isLong ? entryPrice - risk : entryPrice + risk } as any : null);
+                    } else if (aimProvisionalRef.current) {
+                        setCurrentDrawing(prev => prev ? { ...prev, p2: pt } as any : null);
+                    }
+                }
             }
             queueTick();
             return;
@@ -2448,11 +2492,60 @@ setAllData(validData);
             const lift = e.changedTouches[0];
             const liftCoords = lift ? getTouchCoords(lift) : null;
             const kind = lift && liftCoords ? endAim(lift.identifier, liftCoords.x, liftCoords.y) : null;
-            // Taps route through commitAimTap (p1 arm / h-v-text / p2
-            // finalize). Skip when another finger is still down —
-            // pinch/multi-touch contaminates the gesture and must never
-            // commit.
+            const gesture = aimGestureRef.current;
+            const isSingleTapTool = activeTool === 'horizontal' || activeTool === 'vertical' || activeTool === 'text';
+            // Hold-and-drag-release (first gesture): draw anchor -> release in
+            // one motion instead of only moving the aim cursor. Works for all
+            // two-point tools; Long/Short risk comes from the vertical drag.
+            if (kind === 'drag' && gesture && !gesture.hadDrawing && !isSingleTapTool && e.touches.length === 0) {
+                const c = aimCursorRef.current;
+                if (c) {
+                    const pt: any = { time: c.time, price: c.price, logical: c.logical };
+                    const base: any = currentDrawing && aimProvisionalRef.current
+                        ? currentDrawing
+                        : makeDrawingProps(gesture.start);
+                    let finalized: any = { ...base, p2: pt };
+                    if (base.type === 'long' || base.type === 'short') {
+                        const isLong = base.type === 'long';
+                        const entryPrice = base.entry ?? base.p1.price;
+                        const mousePriceDist = Math.abs(c.price - entryPrice);
+                        const defaults = (toolDefaults as any)[base.type] || {};
+                        const rrRatio = defaults.rr2 || 2;
+                        const visibleData = allData.slice(Math.max(0, currentIndex - 19), currentIndex + 1);
+                        const avgRange = visibleData.length > 0 ? visibleData.reduce((sum, cc) => sum + (cc.high - cc.low), 0) / visibleData.length : entryPrice * 0.005;
+                        const risk = mousePriceDist > 0 ? mousePriceDist : (avgRange || entryPrice * 0.005);
+                        finalized = {
+                            ...base,
+                            p2: pt,
+                            target: isLong ? entryPrice + (risk * rrRatio) : entryPrice - (risk * rrRatio),
+                            stop: isLong ? entryPrice - risk : entryPrice + risk,
+                        };
+                    }
+                    const next = [...drawings, withOrigin(finalized)];
+                    setDrawings(next);
+                    pushToHistory(next);
+                    setSelectedIds([finalized.id]);
+                    setCurrentDrawing(null);
+                    setSnapIndicator(null);
+                    snapHapticOnRef.current = false;
+                    hapticTick(8);
+                    finishToolAfterDraw();
+                    if (stickyMode) setAimPhase('aim-p1'); else resetAim();
+                    aimGestureRef.current = null;
+                    aimProvisionalRef.current = false;
+                    longPressTriggeredRef.current = false;
+                    setDragState(null);
+                    setDragStartPos(null);
+                    return;
+                }
+            }
+            // Taps (and second-point drags) route through commitAimTap
+            // (p1 arm / h-v-text / p2 finalize). Skip when another finger is
+            // still down — pinch/multi-touch contaminates the gesture and
+            // must never commit.
             if (kind && e.touches.length === 0) commitAimTap();
+            aimGestureRef.current = null;
+            aimProvisionalRef.current = false;
             longPressTriggeredRef.current = false;
             setDragState(null);
             setDragStartPos(null);
@@ -2545,7 +2638,7 @@ setAllData(validData);
         setDragStartPos(null);
         setSnapIndicator(null);
         snapHapticOnRef.current = false;
-    }, [clearLongPress, dragState, drawings, currentDrawing, mousePos, pushToHistory, finishToolAfterDraw, isSelectBarMode, selectBarIndex, activeTool, withOrigin, hapticTick, getTouchCoords, getChartCoordinates, snapPoint, aimPlacement, endAim, commitAimTap]);
+    }, [clearLongPress, dragState, drawings, currentDrawing, mousePos, pushToHistory, finishToolAfterDraw, isSelectBarMode, selectBarIndex, activeTool, withOrigin, hapticTick, getTouchCoords, getChartCoordinates, snapPoint, aimPlacement, endAim, commitAimTap, aimCursorRef, setAimPhase, resetAim, stickyMode, toolDefaults, allData, currentIndex]);
 
     const [tick, setTick] = useState(0);
     const [dimensions, setDimensions] = useState({ width: 0, height: 0 });
@@ -3000,6 +3093,7 @@ setAllData(validData);
                     drawingsCount={drawings.length}
                     stickyMode={stickyMode}
                     toggleStickyMode={() => setStickyMode((v: boolean) => !v)}
+                    surfaceId="backtest"
                 />
                 )}
                     <ChartErrorBoundary>

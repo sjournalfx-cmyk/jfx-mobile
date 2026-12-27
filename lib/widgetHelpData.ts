@@ -631,9 +631,9 @@ export const WIDGET_HELP_DATABASE: Record<string, WidgetHelpArticle> = {
     },
     strategyRulesChecklists: {
         id: 'strategyRulesChecklists',
-        title: 'What are Strategy Rules & Checklists?',
+        title: 'What are Rules & Trading Locks?',
         category: 'Discipline',
-        breadcrumb: 'Help Center / Discipline / Strategy Rules & Checklists',
+        breadcrumb: 'Help Center / Discipline / Rules & Trading Locks',
         definition: 'Your personal rulebook, split into three trade phases. Every rule you add here appears as a checkbox on each trade (Rules tab), and your checks produce an adherence % and an execution grade (A–F) that is completely decoupled from profit and loss.',
         formula: 'Adherence = checked rules ÷ total rules. A = 100%, B = 80–99%, C = 70–79%, D = 60–69%, F = below 60%.',
         formulaExample: 'Example: 4 of 5 rules checked = 80% adherence = Grade B — even if the trade lost money.',
@@ -792,6 +792,51 @@ Object.assign(WIDGET_HELP_DATABASE, {
             { title: '1. Make the plan observable', points: ['Turn every entry rule into a short yes/no checklist.', 'Define invalidation, stop, target, and maximum size before entering.'] },
             { title: '2. Record deviations honestly', points: ['Tag every deviation immediately after the trade.', 'Describe the trigger: impatience, fear, revenge, news, or distraction.'] },
             { title: '3. Build accountability', points: ['Set one adherence target for the week, such as no entries without a checklist.', 'Review the result weekly and adjust one process step at a time.'] },
+        ],
+    },
+    tradingLocks: {
+        id: 'tradingLocks',
+        title: 'What are Trading Locks?',
+        category: 'Discipline',
+        breadcrumb: 'Help Center / Discipline / Trading Locks',
+        definition: 'Trading Locks are hard limits for a cTrader portfolio. When a lock is on, new orders that break the limit are blocked before they reach the broker — closes and stop-loss/take-profit edits always keep working.',
+        formulaExample: 'Example: with Allowed pairs on and only EURUSD ticked, a new GBPUSD order is blocked while EURUSD orders still go through.',
+        whyMisleading: {
+            intro: 'A lock only protects you if it is on before the session starts.',
+            examples: [
+                'Turning a lock on after a trade is already open does not close it — locks only gate new orders.',
+                'Locks are per portfolio: enabling one on Portfolio A does not affect Portfolio B.',
+            ],
+        },
+        howItHelps: [
+            {
+                title: '1. Allowed pairs',
+                points: [
+                    'Only the ticked pairs can be traded while the lock is on.',
+                    'Changes that add pairs or loosen the list wait for a 24h countdown before applying.',
+                ],
+            },
+            {
+                title: '2. Max trades per day',
+                points: [
+                    'Caps the number of new filled trades per calendar day in your configured timezone.',
+                    'Raising the limit waits 24h; lowering it applies immediately.',
+                ],
+            },
+            {
+                title: '3. Lot size limits',
+                points: [
+                    'Blocks orders whose volume is below your min lots or above your max lots.',
+                    'Widening the range waits 24h; tightening it applies immediately.',
+                ],
+            },
+            {
+                title: '4. The 24h cooling countdown',
+                points: [
+                    'Switching a lock off does not release it straight away: it stays enforced for 24 hours so you cannot disable a lock in the heat of the moment.',
+                    'You can cancel the countdown anytime to keep the lock on.',
+                ],
+            },
         ],
     },
 });
