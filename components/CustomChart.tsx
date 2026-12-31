@@ -1060,32 +1060,6 @@ const CustomChart: React.FC<CustomChartProps> = ({
       else if (pv.type === 'vertical') { ctx.moveTo(pvX2, 0); ctx.lineTo(pvX2, chartHeight); }
       else if (pv.type === 'rect') {
         ctx.strokeRect(Math.min(pvP1, pvX2), Math.min(pvY1, pvY2), Math.abs(pvX2 - pvP1), Math.abs(pvY2 - pvY1));
-      } else if (pv.type === 'long' || pv.type === 'short') {
-        // Position tool ghost: mirror the committed profit/loss boxes and
-        // entry line so the preview matches the final shape.
-        const isLong = pv.type === 'long';
-        const entryP = pv.entry ?? pv.p1.price;
-        const targetP = pv.target ?? (isLong ? entryP * 1.02 : entryP * 0.98);
-        const stopP = pv.stop ?? (isLong ? entryP * 0.99 : entryP * 1.01);
-        const entryY = getY(entryP);
-        const targetY = getY(targetP);
-        const stopY = getY(stopP);
-        const w = Math.max(Math.abs(pvX2 - pvP1), positionToolMinWidth(typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches));
-        const left = Math.min(pvP1, pvX2);
-        const right = left + w;
-        ctx.setLineDash([]);
-        ctx.globalAlpha = 0.16;
-        ctx.fillStyle = '#26a69a';
-        ctx.fillRect(left, Math.min(entryY, targetY), w, Math.max(Math.abs(targetY - entryY), 1));
-        ctx.fillStyle = '#ef5350';
-        ctx.fillRect(left, Math.min(entryY, stopY), w, Math.max(Math.abs(stopY - entryY), 1));
-        ctx.globalAlpha = 0.85;
-        ctx.strokeStyle = pvColor;
-        ctx.beginPath();
-        ctx.moveTo(left, entryY);
-        ctx.lineTo(right, entryY);
-        ctx.stroke();
-        ctx.beginPath();
       } else if (pv.type === 'channel') {
         // Parallel band preview (offset matches the committed channel).
         const dx = pvX2 - pvP1;

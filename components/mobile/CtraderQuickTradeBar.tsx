@@ -17,6 +17,12 @@ import {
   evaluateLocks,
   readPortfolioLocks,
 } from '../../lib/tradingLocks';
+import { useCtraderSpots } from '../../hooks/useCtraderSpots';
+import {
+  createOptimisticPosition,
+  optimisticOpenPosition,
+  refreshCtraderLive,
+} from '../../lib/ctraderLiveStore';
 
 interface CtraderQuickTradeBarProps {
   ctidAccountId?: string | number | null;
@@ -110,48 +116,17 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
     [volume, updateVolume]
   );
 
-  // Live spot ticks (wire scaled integers)
-  const [rawBid, setRawBid] = useState<number | null>(null);
-  const [rawAsk, setRawAsk] = useState<number | null>(null);
+  // Live spot ticks (wire scaled integers) from the shared batched/cached
+  // hook so prices survive remounts and never flash back to dashes.
+  const spotIds = useMemo(() => {
+    const n = Number(symbolId);
+    return Number.isFinite(n) && n > 0 ? [n] : [];
+  }, [symbolId]);
+  const spotTicks = useCtraderSpots(numericAccountId, isDemo, spotIds);
+  const spotTick = spotTicks[String(symbolId)];
+  const rawBid = spotTick?.bid ?? null;
+  const rawAsk = spotTick?.ask ?? null;
   const [isPlacing, setIsPlacing] = useState<'buy' | 'sell' | null>(null);
-
-  // Subscribe to live spot feed via shared bus
-  useEffect(() => {
-    if (numericAccountId === null || !Number.isFinite(symbolId)) return;
-    let alive = true;
-    let release: (() => void) | null = null;
-    const target = Number(symbolId);
-
-    void (async () => {
-      try {
-        const { acquireSpot } = await import('../../lib/spotBus');
-        if (!alive) return;
-        const handle = await acquireSpot(numericAccountId, isDemo, target, ({ bid: bRaw, ask: aRaw }) => {
-          if (!alive) return;
-          if (bRaw !== undefined && bRaw !== null && bRaw !== '') {
-            const b = Number(bRaw);
-            if (Number.isFinite(b)) setRawBid(b);
-          }
-          if (aRaw !== undefined && aRaw !== null && aRaw !== '') {
-            const a = Number(aRaw);
-            if (Number.isFinite(a)) setRawAsk(a);
-          }
-        });
-        if (!alive) handle.release();
-        else release = handle.release;
-      } catch {
-        /* offline / spot unavailable */
-      }
-    })();
-
-    setRawBid(null);
-    setRawAsk(null);
-
-    return () => {
-      alive = false;
-      if (release) release();
-    };
-  }, [numericAccountId, symbolId, isDemo]);
 
   // Trading locks & fills today (cloud is source of truth; newest updatedAt wins).
   const [locks, setLocks] = useState(() => readPortfolioLocks(portfolioId));
@@ -270,15 +245,26 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
         });
 
         const priceStr = side === 'buy' ? buyPriceDisplay : sellPriceDisplay;
+        const rawEntry = side === 'buy' ? rawAsk ?? rawBid : rawBid ?? rawAsk;
+        const entryHuman = rawEntry !== null && Number.isFinite(rawEntry)
+          ? rawEntry / CTRADER_PRICE_SCALE
+          : 0;
+        const optimistic = createOptimisticPosition({
+          symbol: symbolName,
+          symbolId: Number(symbolId),
+          tradeSide: side,
+          volume,
+          openPrice: entryHuman,
+          currentPrice: entryHuman,
+        });
+        optimisticOpenPosition(numericAccountId, isDemo, optimistic);
         notifyPositionOpened({
           symbol: symbolName,
           side,
           volume,
           price: priceStr,
         });
-        void import('../../lib/ctraderLiveStore')
-          .then((m) => m.refreshCtraderLive(numericAccountId, isDemo, true))
-          .catch(() => {});
+        void refreshCtraderLive(numericAccountId, isDemo, true).catch(() => {});
         void refreshFills();
       } catch (err: any) {
         if (err?.code === 'locked_by_rule' || err?.data?.error === 'locked_by_rule') {
@@ -313,6 +299,8 @@ export const CtraderQuickTradeBar: React.FC<CtraderQuickTradeBarProps> = ({
       isDemo,
       buyPriceDisplay,
       sellPriceDisplay,
+      rawBid,
+      rawAsk,
       symbolName,
       addToast,
       refreshFills,

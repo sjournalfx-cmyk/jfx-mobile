@@ -1,36 +1,15 @@
 import React from 'react';
-import { act, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { render } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
 import { WatchRow } from './CtraderQuotesTab';
 import type { CtraderQuoteSymbol } from '../../hooks/useCtraderSymbols';
 import type { CtraderSpotTick } from '../../lib/ctraderQuotes';
-
-const MONDAY_NOON = Date.UTC(2026, 11, 28, 12, 0, 0);
-const SUNDAY_NOON = Date.UTC(2026, 11, 27, 12, 0, 0);
 
 const eurusd: CtraderQuoteSymbol = {
   symbolId: 1,
   symbolName: 'EURUSD',
   digits: 5,
 };
-
-const renderRow = (
-  tick: CtraderSpotTick | undefined,
-  options: { now?: number; selected?: boolean } = {}
-) =>
-  render(
-    <WatchRow
-      symbol={eurusd}
-      tick={tick}
-      digits={5}
-      locked={false}
-      status={null}
-      selected={options.selected}
-      now={options.now ?? MONDAY_NOON}
-      onOpen={() => {}}
-      onRemove={() => {}}
-    />
-  );
 
 const liveTick = (overrides: Partial<CtraderSpotTick> = {}): CtraderSpotTick => ({
   bid: 107027,
@@ -39,85 +18,54 @@ const liveTick = (overrides: Partial<CtraderSpotTick> = {}): CtraderSpotTick => 
   lo: 106900,
   hi: 107100,
   open: 107000,
-  time: MONDAY_NOON - 1000,
+  time: Date.now() - 1000,
   live: true,
   daily: true,
   ...overrides,
 });
 
-afterEach(() => {
-  vi.useRealTimers();
-});
+const renderRow = (tick: CtraderSpotTick | undefined) =>
+  render(
+    <WatchRow
+      symbol={eurusd}
+      tick={tick}
+      digits={5}
+      down={false}
+      locked={false}
+      status={null}
+      onOpen={() => {}}
+      onRemove={() => {}}
+    />
+  );
 
 describe('WatchRow quote rendering', () => {
-  it('renders tick bid 1.07027 and ask 1.07030 separately, never as one derived price', () => {
-    renderRow(liveTick());
+  it('renders bid and ask independently with D1 L/H', () => {
+    const { container, getByLabelText } = renderRow(liveTick());
+    const row = getByLabelText('Trade EURUSD');
 
-    const bid = screen.getByLabelText('Bid 1.07027');
-    const ask = screen.getByLabelText('Ask 1.07030');
-    expect(bid).toHaveTextContent('1.07027');
-    expect(ask).toHaveTextContent('1.07030');
-    expect(bid).not.toBe(ask);
-
-    // D1 L/H, spread and daily change are wired from the tick's daily data.
-    const row = screen.getByTestId('watch-row-EURUSD');
+    expect(row).toHaveTextContent('1.07027');
+    expect(row).toHaveTextContent('1.07030');
     expect(row).toHaveTextContent('L: 1.06900');
     expect(row).toHaveTextContent('H: 1.07100');
-    expect(row).toHaveTextContent('Spread 3');
-    expect(row).toHaveTextContent('+0.03% · +27 pts');
-    expect(screen.queryByTestId('market-closed')).toBeNull();
+    expect(container.querySelector('svg')).toBeNull();
   });
 
   it('keeps a missing side as a dash instead of copying the other side', () => {
-    renderRow(liveTick({ ask: undefined }));
+    const { getByLabelText } = renderRow(liveTick({ ask: undefined }));
+    const row = getByLabelText('Trade EURUSD');
 
-    expect(screen.getByLabelText('Bid 1.07027')).toHaveTextContent('1.07027');
-    expect(screen.getByLabelText('Ask —')).toHaveTextContent('—');
-    expect(screen.getByTestId('watch-row-EURUSD')).toHaveTextContent('Spread —');
+    expect(row).toHaveTextContent('1.07027');
+    expect(row).toHaveTextContent('—');
   });
 
-  it('shows Market closed and dimmed dashes on a weekend seed-only row', () => {
-    renderRow(
-      { dir: null, lo: 106900, hi: 107100, open: 107000, time: 0, daily: true },
-      { now: SUNDAY_NOON }
-    );
+  it('keeps the compact previous UI without extra badges or stat lines', () => {
+    const { getByLabelText, container } = renderRow(liveTick());
+    const row = getByLabelText('Trade EURUSD');
 
-    expect(screen.getByTestId('market-closed')).toHaveTextContent('Market closed');
-    const bid = screen.getByLabelText('Bid —');
-    const ask = screen.getByLabelText('Ask —');
-    expect(bid).toHaveTextContent('—');
-    expect(ask).toHaveTextContent('—');
-    expect(bid.className).toContain('text-zinc-700');
-  });
-
-  it('flashes changed digits green/red briefly on a tick and marks the selected row', () => {
-    vi.useFakeTimers();
-    const { rerender } = renderRow(liveTick(), { selected: true });
-
-    const row = screen.getByTestId('watch-row-EURUSD');
-    expect(row).toHaveAttribute('aria-current', 'true');
-    expect(row.className).toContain('border-[#FF4F01]/65');
-
-    rerender(
-      <WatchRow
-        symbol={eurusd}
-        tick={liveTick({ bid: 107028 })}
-        digits={5}
-        locked={false}
-        status={null}
-        selected
-        now={MONDAY_NOON}
-        onOpen={() => {}}
-        onRemove={() => {}}
-      />
-    );
-
-    const bid = screen.getByLabelText('Bid 1.07028');
-    expect(bid.querySelector('.jfx-tick-up')).toBeTruthy();
-
-    act(() => {
-      vi.advanceTimersByTime(700);
-    });
-    expect(screen.getByLabelText('Bid 1.07028').querySelector('.jfx-tick-up')).toBeNull();
+    expect(row).not.toHaveTextContent('Market closed');
+    expect(row).not.toHaveTextContent('Spread');
+    expect(row).not.toHaveTextContent('pts');
+    expect(row).not.toHaveTextContent('·');
+    expect(container.querySelector('.jfx-tick-up, .jfx-tick-down')).toBeNull();
   });
 });

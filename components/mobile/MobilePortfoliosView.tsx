@@ -9,10 +9,13 @@ interface MobilePortfoliosViewProps {
   defaultPortfolioId: string | null;
   canAddPortfolio?: boolean;
   tradeCounts?: Record<string, number>;
+  boundKeyCounts?: Record<string, number>;
   startCreatingSignal?: number;
   onSelectPortfolioId: (id: string) => void;
   onAddPortfolio: (input: { name: string; description?: string; purpose?: Portfolio['purpose']; source?: Portfolio['source']; startingBalance?: number; currency?: string }) => Promise<Portfolio>;
   onRemovePortfolio: (id: string) => Promise<void>;
+  onLinkCtrader?: (portfolio: Portfolio) => void;
+  onLinkPortfolioAccount?: (portfolioId: string, account: { provider: string; externalAccountId?: string }) => Promise<void> | void;
   onBack: () => void;
 }
 
@@ -27,10 +30,13 @@ export const MobilePortfoliosView: React.FC<MobilePortfoliosViewProps> = ({
   defaultPortfolioId,
   canAddPortfolio = true,
   tradeCounts,
+  boundKeyCounts,
   startCreatingSignal,
   onSelectPortfolioId,
   onAddPortfolio,
   onRemovePortfolio,
+  onLinkCtrader,
+  onLinkPortfolioAccount,
   onBack,
 }) => {
   return (
@@ -59,6 +65,7 @@ export const MobilePortfoliosView: React.FC<MobilePortfoliosViewProps> = ({
           canAdd={canAddPortfolio}
           variant="drawer"
           tradeCounts={tradeCounts}
+          boundKeyCounts={boundKeyCounts}
           startCreatingSignal={startCreatingSignal}
           onSelect={(id) => {
             onSelectPortfolioId(id);
@@ -66,6 +73,8 @@ export const MobilePortfoliosView: React.FC<MobilePortfoliosViewProps> = ({
           }}
           onAdd={onAddPortfolio}
           onRemove={onRemovePortfolio}
+          onLinkCtrader={onLinkCtrader}
+          onLinkPortfolioAccount={onLinkPortfolioAccount}
         />
       </div>
     </div>

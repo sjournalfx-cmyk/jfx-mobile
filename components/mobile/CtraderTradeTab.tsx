@@ -12,6 +12,7 @@ import {
   syncNativeLockChangeNotifications,
 } from '../../lib/tradingNotifications';
 import { useCtraderSymbols, type CtraderQuoteSymbol } from '../../hooks/useCtraderSymbols';
+import { useCtraderSpots } from '../../hooks/useCtraderSpots';
 import {
   bumpLockStat,
   countOpensToday,
@@ -20,6 +21,11 @@ import {
   isRuleActive,
   readPortfolioLocks,
 } from '../../lib/tradingLocks';
+import {
+  createOptimisticPosition,
+  optimisticOpenPosition,
+  refreshCtraderLive,
+} from '../../lib/ctraderLiveStore';
 
 interface CtraderTradeTabProps {
   /** Linked/selected cTrader account id (string from localStorage / portfolio link). */
@@ -118,8 +124,6 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
     },
     [onSymbolChange]
   );
-  const [bid, setBid] = useState<number | null>(null);
-  const [ask, setAsk] = useState<number | null>(null);
   const [volume, setVolume] = useState(0.01);
   // Armed side of the ticket — drives the accent, the CTA and the price the
   // stop/target distances are measured from (buy fills at ask, sell at bid).
@@ -219,42 +223,16 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
   const anyLockActive =
     isRuleActive(locks.pairWhitelist) || isRuleActive(locks.maxTrades) || isRuleActive(locks.lotGuard);
 
-  // Live spots for the selected symbol via the shared refcounted bus —
-  // a co-mounted screen (positions, chart) never loses its feed to our
-  // unmount cleanup, and vice versa.
-  useEffect(() => {
-    if (numericAccountId === null || symbolId === null) return;
-    let alive = true;
-    let release: (() => void) | null = null;
-    const target = Number(symbolId);
-    void (async () => {
-      try {
-        const { acquireSpot } = await import('../../lib/spotBus');
-        if (!alive) return;
-        const handle = await acquireSpot(numericAccountId, isDemo, target, ({ bid: bRaw, ask: aRaw }) => {
-          if (!alive) return;
-          if (bRaw !== undefined && bRaw !== null && bRaw !== '') {
-            const b = Number(bRaw);
-            if (Number.isFinite(b)) setBid(b);
-          }
-          if (aRaw !== undefined && aRaw !== null && aRaw !== '') {
-            const a = Number(aRaw);
-            if (Number.isFinite(a)) setAsk(a);
-          }
-        });
-        if (!alive) handle.release();
-        else release = handle.release;
-      } catch {
-        /* offline / expired session: prices stay dashed */
-      }
-    })();
-    setBid(null);
-    setAsk(null);
-    return () => {
-      alive = false;
-      if (release) release();
-    };
-  }, [numericAccountId, symbolId, isDemo]);
+  // Live spots for the selected symbol via the shared batched/cached hook —
+  // the cache seeds synchronously on mount, so prices never reset to dashes.
+  const spotIds = useMemo(() => {
+    const n = Number(symbolId);
+    return symbolId !== null && Number.isFinite(n) && n > 0 ? [n] : [];
+  }, [symbolId]);
+  const spotTicks = useCtraderSpots(numericAccountId, isDemo, spotIds);
+  const activeSpot = symbolId !== null ? spotTicks[String(symbolId)] : undefined;
+  const bid = activeSpot?.bid ?? null;
+  const ask = activeSpot?.ask ?? null;
 
   const setVolumeValue = useCallback((next: number) => {
     const snapped = stepLots > 0 ? Math.round((next - minLots) / stepLots) * stepLots + minLots : next;
@@ -358,6 +336,17 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
         const currentPrice = side === 'buy' ? ask : bid;
         const currentHuman = currentPrice !== null && currentPrice !== undefined && resolvedDigits !== null ? toDisplayPrice(currentPrice, resolvedDigits) : null;
         const currentPriceFormatted = currentHuman !== null && resolvedDigits !== null ? currentHuman.toFixed(resolvedDigits) : undefined;
+        const optimistic = createOptimisticPosition({
+          symbol: activeSymbol?.symbolName ?? `#${symbolId}`,
+          symbolId: Number(activeSymbol?.symbolId ?? symbolId),
+          tradeSide: side,
+          volume,
+          openPrice: currentHuman ?? 0,
+          currentPrice: currentHuman ?? 0,
+          stopLoss: sl,
+          takeProfit: tp,
+        });
+        optimisticOpenPosition(numericAccountId, isDemo, optimistic);
         notifyPositionOpened({
           symbol: activeSymbol?.symbolName ?? `#${symbolId}`,
           side,
@@ -366,9 +355,7 @@ export const CtraderTradeTab: React.FC<CtraderTradeTabProps> = ({
         });
         const msg = `${side === 'buy' ? 'Buy' : 'Sell'} ${volume.toFixed(lotDecimals)} ${activeSymbol?.symbolName ?? ''} placed`;
         setLastResult(msg);
-        void import('../../lib/ctraderLiveStore')
-          .then((m) => m.refreshCtraderLive(numericAccountId, isDemo, true))
-          .catch(() => {});
+        void refreshCtraderLive(numericAccountId, isDemo, true).catch(() => {});
         void refreshFills();
       } catch (e: any) {
         const msg = e?.message || 'Order failed. Check connection and retry.';

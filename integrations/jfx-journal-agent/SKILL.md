@@ -11,6 +11,7 @@ Base URLs:
 - Journal & Analytics API: https://lwlikhjgwazyrahucatl.supabase.co/functions/v1/jfx-api
 - cTrader Execution API: /api/ctrader/trade (or https://jfx8.vercel.app/api/ctrader/trade)
 - cTrader Candles API: /api/ctrader/candles (or https://jfx8.vercel.app/api/ctrader/candles) — GET only
+- Chart Render API: /api/charts/render (or https://jfx8.vercel.app/api/charts/render)
 
 Environment (.env downloaded from Settings → Developer Tools):
 ```
@@ -328,6 +329,47 @@ curl -sS -H "X-API-Key: $JFX_KEY" \
 - Feed quirk: right after a period boundary the first fetch may be empty; the server retries once (`first_fetch_returned_no_bars_retried_ok`). A persistent `no_bars_for_window` means no data in that window.
 
 ---
+
+## 2c. App-style Chart Rendering and Optional Level Monitoring
+
+`POST /api/charts/render` requires `trades:read` and returns a PNG by default.
+Use `style: "app"` for the APK-like dark portrait chart. Supply `drawings`,
+`trades` (alias `executions`) and `events` in the request; these are not saved
+or synced, and the chart endpoint does not watch levels or place orders.
+
+```bash
+curl -sS -H "X-API-Key: $JFX_KEY" -H "Content-Type: application/json" \
+  -d '{"symbol":"EURUSD","timeframe":"M5","style":"app","width":780,"height":1040,
+       "drawings":[{"type":"horizontal","p1":{"time":1736013600,"price":1.0840},
+                    "color":"#f59e0b","strokeStyle":"dashed"}],
+       "events":[{"time":1736013600,"price":1.0840,"text":"FVG touched - 14:05"}]}' \
+  "${JFX_CHARTS_URL:-https://jfx8.vercel.app/api/charts/render}" -o chart.png
+```
+
+The nine drawing tools are `trendline`, `ray`, `arrow`, `rect`, `horizontal`,
+`vertical`, `long`, `short`, and `text`; `channel`, `fib`, and `measure` are
+excluded. Anchors use `{price, time}` or `{price, logical}`. Styling includes
+`color`, `strokeWidth`, `strokeStyle`, `extendLeft`/`extendRight`,
+`fillVisible`, `fontSize`, and position-tool `entry`/`target`/`stop`.
+`events` are timestamped labels; `trades` draws Entry/Exit arrows and a dashed
+connector when entry and exit are both known. `showGrid`, `legend`,
+`watermark`, `timezone`, width and height are request options.
+
+Optional level monitoring stays on the agent/client side:
+
+1. Poll GET `/api/ctrader/candles` at a reasonable interval and track the
+   newest candle time; apply the user's specified touch/close rule yourself.
+2. Stop/report on empty or stale data, API errors, or an ambiguous result.
+3. Only if the user explicitly authorized an order, call
+   `/api/ctrader/trade` (`trades:write`) and use a fresh `Idempotency-Key`
+   for each open. Monitoring/rendering is not trading permission.
+4. Re-render with the drawing, execution and a dated event marker as proof.
+
+Helper: `examples/monitor-level.sh <SYMBOL> <TIMEFRAME> <LEVEL>` polls candles
+and prints a one-per-bar touch/close-cross alert (`TOUCH_MODE=touch|close`,
+`STOP_ON_HIT=1` to exit on first alert). It never places orders.
+
+See `docs/CHARTS-API.md` for schemas, defaults, GET query parameters and errors.
 
 ## 3. Response behavior
 

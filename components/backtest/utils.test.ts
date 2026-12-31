@@ -1,7 +1,18 @@
 import { describe, it, expect } from 'vitest';
-import { getRayCoordinates, extendSegmentToBounds, getDrawingMeasure, formatMeasureLabel, calculateFibLevels } from './utils';
+import { getRayCoordinates, extendSegmentToBounds, getDrawingMeasure, formatMeasureLabel, calculateFibLevels, isLegacyTapTapTool } from './utils';
 
 describe('Backtest Drawing Utils', () => {
+    describe('isLegacyTapTapTool', () => {
+        it('restores tap-tap placement for trendline, rect, arrow, ray, fib, measure, long and short', () => {
+            for (const tool of ['trendline', 'rect', 'arrow', 'ray', 'fib', 'measure', 'long', 'short']) {
+                expect(isLegacyTapTapTool(tool)).toBe(true);
+            }
+            for (const tool of ['horizontal', 'vertical', 'channel', 'text', 'cursor']) {
+                expect(isLegacyTapTapTool(tool)).toBe(false);
+            }
+        });
+    });
+
     describe('getRayCoordinates', () => {
         it('extends at the drag angle (TradingView parity), not horizontal', () => {
             // p1=(100,100) -> p2=(200,250): direction (100,150) hits bottom (y=500) first.

@@ -1,6 +1,84 @@
 import React from 'react';
-import { Home, Sparkles, History, BookOpen, Save, CandlestickChart, ArrowUpDown, Plus } from 'lucide-react';
+import { Home, Sparkles, History, BookOpen, Save, CandlestickChart, ArrowUpDown, Plus, Bot, Shield, SquareTerminal, LayoutGrid } from 'lucide-react';
 import { haptic } from '../../lib/haptics';
+
+export type AgentMobileTab = 'home' | 'agents' | 'risk' | 'logs' | 'more';
+
+/** Filled house with a door cutout, matching the Agent nav mockup. */
+const HouseNavIcon: React.FC<{ size?: number; className?: string; fill?: string }> = ({
+  size = 22,
+  className,
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="currentColor"
+    aria-hidden="true"
+    className={className}
+  >
+    <path
+      fillRule="evenodd"
+      clipRule="evenodd"
+      d="M10.99 3.15a1.65 1.65 0 0 1 2.02 0l7.05 5.52c.55.43.87 1.09.87 1.79v8.54A2 2 0 0 1 18.93 21h-3.72v-6.2a1.1 1.1 0 0 0-1.1-1.1H9.89a1.1 1.1 0 0 0-1.1 1.1V21H5.07a2 2 0 0 1-2-2V10.46c0-.7.32-1.36.87-1.79zM9.75 14.2h4.5V21h-4.5z"
+    />
+  </svg>
+);
+
+const AGENT_NAV_ITEMS: Array<{ id: AgentMobileTab; icon: React.ElementType; label: string }> = [
+  { id: 'home', icon: HouseNavIcon, label: 'Home' },
+  { id: 'agents', icon: Bot, label: 'Agents' },
+  { id: 'risk', icon: Shield, label: 'Risk' },
+  { id: 'logs', icon: SquareTerminal, label: 'Logs' },
+  { id: 'more', icon: LayoutGrid, label: 'More' },
+];
+
+export const AgentMobileNav: React.FC<{
+  activeTab: AgentMobileTab;
+  onChange: (tab: AgentMobileTab) => void;
+}> = ({ activeTab, onChange }) => (
+  <div
+    className="jfx-mobile-nav fixed bottom-0 left-0 right-0 z-[100] select-none bg-black"
+    style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
+  >
+    <nav className="h-[74px] bg-[#131313] border-t border-white/[0.08] flex items-stretch">
+      {AGENT_NAV_ITEMS.map((item) => {
+        const Icon = item.icon;
+        const isActive = item.id === activeTab;
+        const filled = isActive || item.id === 'home' || item.id === 'more';
+        return (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => {
+              try { haptic.selection(); } catch {}
+              onChange(item.id);
+            }}
+            aria-label={item.label}
+            aria-current={isActive ? 'page' : undefined}
+            className={`flex-1 min-h-0 flex flex-col items-center justify-center gap-[5px] touch-manipulation transition-colors ${
+              isActive ? 'text-[#FF4F01]' : 'text-[#9A9A9F] active:text-zinc-200'
+            }`}
+          >
+            <Icon
+              size={22}
+              strokeWidth={isActive ? 2.4 : 1.9}
+              className={isActive ? 'text-[#FF4F01]' : 'text-[#B4B4BA]'}
+              {...(filled ? { fill: 'currentColor' } : {})}
+            />
+            <span
+              className={`text-[11px] tracking-tight leading-none ${
+                isActive ? 'font-semibold text-[#FF4F01]' : 'font-medium text-[#9A9A9F]'
+              }`}
+            >
+              {item.label}
+            </span>
+          </button>
+        );
+      })}
+    </nav>
+  </div>
+);
 
 export type MainMobileTab = 'home' | 'chart' | 'trade' | 'log-trade' | 'history' | 'journal';
 

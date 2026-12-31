@@ -200,8 +200,20 @@ const AppContent: React.FC = () => {
         // Set flag BEFORE navigating so Bridge's useState initializer reads it on first mount
         try { localStorage.setItem('ctrader_just_authorized', 'true'); } catch { /* blocked */ }
         try { sessionStorage.setItem('ctrader_just_authorized', 'true'); } catch { /* blocked */ }
-        setCurrentView('ea-setup');
+        let fromAgentOnboarding = false;
+        try {
+          fromAgentOnboarding = localStorage.getItem('jfx_agent_onboarding_ctrader') === '1';
+          if (fromAgentOnboarding) localStorage.removeItem('jfx_agent_onboarding_ctrader');
+        } catch { /* blocked */ }
+        // Keep AgentPortfolioOnboarding mounted so its ctrader_auth_success
+        // listener advances straight to Step 4 instead of hijacking to ea-setup.
+        if (!fromAgentOnboarding) setCurrentView('ea-setup');
       } else {
+        let fromAgentOnboarding = false;
+        try {
+          fromAgentOnboarding = localStorage.getItem('jfx_agent_onboarding_ctrader') === '1';
+          if (fromAgentOnboarding) localStorage.removeItem('jfx_agent_onboarding_ctrader');
+        } catch { /* blocked */ }
         addToast({
           type: 'error',
           title: 'cTrader Auth Failed',
@@ -210,7 +222,7 @@ const AppContent: React.FC = () => {
             : 'Token exchange failed. Please try connecting again.',
           duration: 8000,
         });
-        setCurrentView('ea-setup');
+        if (!fromAgentOnboarding) setCurrentView('ea-setup');
     }
   }, []);
 
@@ -325,13 +337,18 @@ const AppContent: React.FC = () => {
     if (oauthError && !params.has('ctrader_ready')) {
       window.history.replaceState({}, '', window.location.pathname);
       setShowBetaSplash(false);
+      let fromAgentOnboarding = false;
+      try {
+        fromAgentOnboarding = localStorage.getItem('jfx_agent_onboarding_ctrader') === '1';
+        if (fromAgentOnboarding) localStorage.removeItem('jfx_agent_onboarding_ctrader');
+      } catch { /* blocked */ }
       addToast({
         type: 'info',
         title: 'cTrader Connection Cancelled',
         message: oauthErrorDesc || 'Authorization was cancelled or denied on cTrader.',
         duration: 7000,
       });
-      setCurrentView('ea-setup');
+      if (!fromAgentOnboarding) setCurrentView('ea-setup');
       return;
     }
 
@@ -374,13 +391,18 @@ const AppContent: React.FC = () => {
             const deepErrorDesc = deepParams.get('error_description') || deepParams.get('errorMessage');
             if (deepError) {
               setShowBetaSplash(false);
+              let fromAgentOnboarding = false;
+              try {
+                fromAgentOnboarding = localStorage.getItem('jfx_agent_onboarding_ctrader') === '1';
+                if (fromAgentOnboarding) localStorage.removeItem('jfx_agent_onboarding_ctrader');
+              } catch { /* blocked */ }
               addToast({
                 type: 'error',
                 title: 'cTrader Connection Failed',
                 message: deepErrorDesc || 'Authorization was cancelled or denied on cTrader.',
                 duration: 7000,
               });
-              setCurrentView('ea-setup');
+              if (!fromAgentOnboarding) setCurrentView('ea-setup');
             } else {
               const deepCode = deepParams.get('code');
               const deepState = deepParams.get('state');
@@ -450,6 +472,7 @@ const {
     updatePortfolio,
     removePortfolio,
     findLinkCollision,
+    boundKeyCounts,
   } = usePortfolios(isDemoMode ? null : userId);
   // Portfolio scoping: legacy trades without a portfolio live in Default.
   // Fail open (show all) while the store is still resolving ids or when 'all' is chosen.
@@ -524,8 +547,12 @@ const {
   const handleAddPortfolioAndConnect = useCallback(async (input: { name: string; description?: string; purpose?: import('./types').Portfolio['purpose']; source?: import('./types').Portfolio['source']; startingBalance?: number; currency?: string }) => {
     const created = await addPortfolio(input);
     setActivePortfolioId(created.id);
-    const nextView = viewAfterPortfolioCreate(created.source || 'manual');
-    if (nextView) setCurrentView(nextView);
+    // Agent portfolios stay inside AgentPortfolioOnboarding (Steps 2 -> 3 -> 4 -> 5).
+    // Navigating to 'dashboard' here unmounts the wizard mid-flow.
+    if ((created.source || 'manual') !== 'agent') {
+      const nextView = viewAfterPortfolioCreate(created.source || 'manual');
+      if (nextView) setCurrentView(nextView);
+    }
     return created;
   }, [addPortfolio, setActivePortfolioId]);
   const linkPortfolio = activePortfolio && (activePortfolio.source || 'manual') !== 'manual' ? activePortfolio : null;
@@ -824,6 +851,20 @@ const {
     });
   };
 
+  const activePortfolioSource = activePortfolio?.source || 'manual';
+  const isAgentPortfolio = activePortfolioSource === 'agent';
+  const blockAgentAction = (
+    title: string,
+    message = 'Trades in an Agent portfolio are managed by its bound API key. Notes, rules, and chart annotations stay editable.',
+  ) => {
+    addToast({
+      type: 'info',
+      title,
+      message,
+      duration: 5000,
+    });
+  };
+
   
   // Obsidian-only UI; the app no longer switches to light mode.
   const isDarkMode = true;
@@ -882,6 +923,10 @@ const {
   const handleAddTrade = async (trade: Trade): Promise<AddTradeOutcome> => {
     if (isDemoMode) {
       blockDemoAction('Cannot save trade');
+      return 'failed';
+    }
+    if (isAgentPortfolio) {
+      blockAgentAction('Cannot log trade');
       return 'failed';
     }
     const destName = (pid?: string | null) =>
@@ -1031,6 +1076,10 @@ const {
       blockDemoAction('Cannot edit trade');
       return;
     }
+    if (isAgentPortfolio) {
+      blockAgentAction('Cannot edit trade');
+      return;
+    }
     setEditingTrade(trade);
     setCurrentView('log-trade');
   };
@@ -1129,6 +1178,10 @@ const {
       blockDemoAction('Cannot import trades');
       return;
     }
+    if (isAgentPortfolio) {
+      blockAgentAction('Cannot import trades', 'Agent portfolios only accept trades from their bound API key or linked broker account.');
+      return;
+    }
     try {
       // Imports land in the active portfolio unless the file already stamps one.
       const targetPid = activePortfolioId || defaultPortfolioId || undefined;
@@ -1207,11 +1260,28 @@ const {
     'notes', 'exitComment', 'rating', 'tags',
     'checklistTemplateId', 'checklistChecks', 'adherenceRate', 'executionGrade', 'planAdherence', 'behaviorTags',
   ]));
+  // Agent portfolios: the trade record itself is immutable; only journal
+  // annotations (notes, grading/checklists, chart drawings) may be edited.
+  const AGENT_ANNOTATION_FIELDS = new Set([
+    'notes', 'exitComment', 'rating', 'tags',
+    'checklistTemplateId', 'checklistChecks', 'adherenceRate', 'executionGrade', 'planAdherence', 'behaviorTags',
+    'chartCandles', 'chartTimeframe',
+  ]);
 
   const handleUpdateTrade = async (updatedTrade: Trade): Promise<boolean> => {
     if (isDemoMode) {
       blockDemoAction('Cannot update trade');
       return false;
+    }
+    if (isAgentPortfolio) {
+      const previous = trades.find(t => t.id === updatedTrade.id);
+      const changed = previous
+        ? Object.keys(updatedTrade).filter(key => updatedTrade[key as keyof Trade] !== previous[key as keyof Trade])
+        : [];
+      if (!previous || changed.some(key => !AGENT_ANNOTATION_FIELDS.has(key))) {
+        blockAgentAction('Cannot edit trade');
+        return false;
+      }
     }
     const previousTrade = trades.find(t => t.id === updatedTrade.id);
     const changedFields = previousTrade
@@ -1280,6 +1350,10 @@ const {
       blockDemoAction('Cannot update trades');
       return false;
     }
+    if (isAgentPortfolio) {
+      blockAgentAction('Cannot update trades');
+      return false;
+    }
     const previousTrades = trades.filter(t => updatedTrades.some(updated => updated.id === t.id));
     const updatesById = new Map(updatedTrades.map(trade => [trade.id, trade]));
     setTrades(prev => prev.map(trade => updatesById.get(trade.id) || trade));
@@ -1302,6 +1376,10 @@ const {
   const handleDeleteTrades = async (tradeIds: string[]) => {
     if (isDemoMode) {
       blockDemoAction('Cannot delete trades');
+      return;
+    }
+    if (isAgentPortfolio) {
+      blockAgentAction('Cannot delete trades');
       return;
     }
     setConfirmModal({
@@ -1391,6 +1469,10 @@ const {
   const handleDeduplicate = async () => {
     if (isDemoMode) {
       blockDemoAction('Cannot de-duplicate trades');
+      return;
+    }
+    if (isAgentPortfolio) {
+      blockAgentAction('Cannot de-duplicate trades', 'Agent portfolios only contain trades imported from their bound key or linked broker.');
       return;
     }
     try {
@@ -1950,6 +2032,7 @@ const onDirectLogout = async () => {
           defaultPortfolioId={defaultPortfolioId}
           canAddPortfolio={canAddPortfolio}
           tradeCounts={tradeCounts}
+          boundKeyCounts={boundKeyCounts}
           onSelectPortfolioId={setActivePortfolioId}
           onAddPortfolio={handleAddPortfolioAndConnect}
           onRemovePortfolio={handleRemovePortfolio}
@@ -1986,6 +2069,7 @@ const onDirectLogout = async () => {
               onViewChange={setCurrentView}
               onSettingsTabChange={setSettingsTab}
               isDarkMode={isDarkMode}
+              activePortfolioSource={activePortfolioSource}
               onOpenQuickLog={() => setIsQuickLogOpen(true)}
               onLogout={onLogout}
               userProfile={activeUserProfile}
@@ -2091,6 +2175,7 @@ const onDirectLogout = async () => {
                   activePortfolioName={activePortfolio?.name}
                   onSelectPortfolioId={setActivePortfolioId}
                   ctraderImporting={ctraderImporting}
+                  readOnly={isAgentPortfolio}
                 />
               )}
               {currentView === 'analytics' && activeUserProfile && (
@@ -2200,16 +2285,18 @@ const onDirectLogout = async () => {
                   defaultPortfolioId={defaultPortfolioId}
                   canAddPortfolio={canAddPortfolio}
                   tradeCounts={tradeCounts}
+                  boundKeyCounts={boundKeyCounts}
                   onSelectPortfolioId={setActivePortfolioId}
                   onAddPortfolio={handleAddPortfolioAndConnect}
                   onRemovePortfolio={handleRemovePortfolio}
+                  onLinkPortfolioAccount={handleLinkPortfolioAccount}
                 />
               )}
             </Suspense>
           </main>
 
           <QuickLogModal
-            isOpen={isQuickLogOpen}
+            isOpen={isQuickLogOpen && !isAgentPortfolio}
             onClose={() => setIsQuickLogOpen(false)}
             onSave={handleAddTrade}
             isDarkMode={isDarkMode}

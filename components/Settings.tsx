@@ -94,9 +94,15 @@ interface SettingsProps {
   defaultPortfolioId?: string | null;
   canAddPortfolio?: boolean;
   tradeCounts?: Record<string, number>;
+  boundKeyCounts?: Record<string, number>;
+  /** Deep-link from Agent Home: increment to open the API-key create modal. */
+  apiKeysCreateSignal?: number;
+  /** Deep-link from Agent Home: Agent portfolio preselected in the create modal. */
+  apiKeysPortfolioId?: string | null;
   onSelectPortfolioId?: (id: string) => void;
   onAddPortfolio?: (input: { name: string; description?: string; purpose?: Portfolio['purpose']; source?: Portfolio['source']; startingBalance?: number; currency?: string }) => Promise<Portfolio>;
   onRemovePortfolio?: (id: string) => Promise<void>;
+  onLinkPortfolioAccount?: (portfolioId: string, account: { provider: string; externalAccountId?: string }) => Promise<void> | void;
 }
 
 const tabs: Array<{ id: SettingsTab; label: string; shortLabel: string; icon: React.ElementType; desc: string }> = [
@@ -104,13 +110,12 @@ const tabs: Array<{ id: SettingsTab; label: string; shortLabel: string; icon: Re
   { id: 'account', label: 'Account Config', shortLabel: 'Account', icon: Briefcase, desc: 'Sync and balance' },
   { id: 'appearance', label: 'Appearance', shortLabel: 'Looks', icon: Palette, desc: 'Theme and motion' },
   { id: 'billing', label: 'Plan & Billing', shortLabel: 'Billing', icon: CreditCard, desc: 'Usage and plan' },
-  { id: 'security', label: 'Security', shortLabel: 'Security', icon: Shield, desc: 'Access and session' },
   { id: 'developer-tools', label: 'Developer Tools', shortLabel: 'Dev Tools', icon: Code2, desc: 'API keys and integrations' },
+  { id: 'security', label: 'Security', shortLabel: 'Security', icon: Shield, desc: 'Access and session' },
   { id: 'help', label: 'Help & Feedback', shortLabel: 'Help', icon: HelpCircle, desc: 'Docs and support' },
 ];
 
 import { PortfolioSwitcher } from './PortfolioSwitcher';
-import { DiagnosticsPanel } from './DiagnosticsPanel';
 
 const profileOptions = {
   tradingStyle: ['Scalper', 'Day Trader', 'Swing Trader', 'Investor'],
@@ -154,9 +159,13 @@ const Settings: React.FC<SettingsProps> = ({
   defaultPortfolioId = null,
   canAddPortfolio = true,
   tradeCounts,
+  boundKeyCounts,
+  apiKeysCreateSignal = 0,
+  apiKeysPortfolioId = null,
   onSelectPortfolioId,
   onAddPortfolio,
   onRemovePortfolio,
+  onLinkPortfolioAccount,
   userId = null,
   offlineQueueCount = 0,
 }) => {
@@ -212,6 +221,14 @@ const Settings: React.FC<SettingsProps> = ({
     setActiveTab(hiddenTabs.includes(initialTab) ? (visibleTabs[0]?.id ?? 'profile') : initialTab);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialTab]);
+
+  // Deep-link from Agent Home ("Create API key" / "Manage"): make sure the
+  // Developer Tools tab is active even if `initialTab` was already set to it.
+  useEffect(() => {
+    if (apiKeysCreateSignal > 0 || apiKeysPortfolioId) {
+      setActiveTab('developer-tools');
+    }
+  }, [apiKeysCreateSignal, apiKeysPortfolioId]);
 
   useEffect(() => {
     setFormData({ ...userProfile, plan: normalizePlan(userProfile.plan) });
@@ -664,9 +681,11 @@ const Settings: React.FC<SettingsProps> = ({
                     isDarkMode={isDarkMode}
                     variant="settings"
                     tradeCounts={tradeCounts}
+                    boundKeyCounts={boundKeyCounts}
                     onSelect={(id) => onSelectPortfolioId?.(id)}
                     onAdd={onAddPortfolio || (async () => { throw new Error('Portfolios unavailable right now.'); })}
                     onRemove={onRemovePortfolio || (async () => { throw new Error('Portfolios unavailable right now.'); })}
+                    onLinkPortfolioAccount={onLinkPortfolioAccount}
                   />
                 </section>
                 <section className={`rounded-3xl border p-5 ${isDarkMode ? 'border-white/[0.08] bg-black/20' : 'border-slate-200 bg-slate-50'}`}>
@@ -1120,8 +1139,8 @@ const Settings: React.FC<SettingsProps> = ({
                     <div>
                       <p className="text-[10px] font-black uppercase tracking-[0.22em] text-rose-400">Danger Zone</p>
                       <h3 className="mt-1 text-base font-black tracking-tight text-white">Delete Account</h3>
-                      <p className="mt-1.5 text-[13px] leading-relaxed text-zinc-400 max-w-xl">
-                        Permanently delete your JFX Journal account, synced trades, notes, and uploaded media. This action cannot be undone.
+                      <p className="mt-1.5 text-[13px] leading-relaxed text-zinc-400 max-w-md">
+                        Permanently delete your account, synced trades, notes and media. This cannot be undone.
                       </p>
                     </div>
                     <button
@@ -1194,7 +1213,13 @@ const Settings: React.FC<SettingsProps> = ({
 
             {effectiveTab === 'developer-tools' && (
               <div className="settings-developer-tools space-y-5">
-                <ApiKeysPanel isDarkMode={isDarkMode} />
+                <ApiKeysPanel
+                  isDarkMode={isDarkMode}
+                  portfolios={portfolios}
+                  initialPortfolioId={apiKeysPortfolioId}
+                  defaultPortfolioId={activePortfolioId}
+                  openCreateSignal={apiKeysCreateSignal}
+                />
               </div>
             )}
 
@@ -1405,22 +1430,6 @@ const Settings: React.FC<SettingsProps> = ({
                   )}
                 </section>
               </div>
-            )}
-
-            {effectiveTab === 'security' && (
-            <div className="mt-5">
-              <DiagnosticsPanel
-                isDarkMode={isDarkMode}
-                userId={userId}
-                plan={formData.plan}
-                tradesThisMonth={tradesThisMonth}
-                tradesCount={tradesCount}
-                tradeCounts={tradeCounts}
-                portfolios={portfolios}
-                activePortfolioId={activePortfolioId}
-                offlineQueueCount={offlineQueueCount}
-              />
-            </div>
             )}
 
             {effectiveTab !== 'security' && effectiveTab !== 'developer-tools' && (

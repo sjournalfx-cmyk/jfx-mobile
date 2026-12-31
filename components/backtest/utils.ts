@@ -1,5 +1,12 @@
 import { Point } from './types';
 
+// Drawing tools that keep the original 85d5b14 tap-tap / click-click
+// placement model on every surface. Hold-drag one-gesture placement (and its
+// provisional first anchor) must not apply to these tools.
+export const isLegacyTapTapTool = (tool: string): boolean =>
+    tool === 'trendline' || tool === 'rect' || tool === 'arrow' || tool === 'ray' ||
+    tool === 'fib' || tool === 'measure' || tool === 'long' || tool === 'short';
+
 // TradingView-style time anchoring: map a wall-clock timestamp to a fractional
 // bar index ("logical") on the loaded series via binary search. When the
 // timeframe changes, drawings keep their original timestamps; interpolating

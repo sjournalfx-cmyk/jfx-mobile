@@ -60,7 +60,7 @@ const renderSwitcher = (onAdd: (input: {
 type AddPortfolio = React.ComponentProps<typeof PortfolioSwitcher>['onAdd'];
 
 const CreateFlowHarness: React.FC<{ onAdd: AddPortfolio }> = ({ onAdd }) => {
-  const [view, setView] = React.useState<'portfolios' | 'log-trade' | 'ea-setup'>('portfolios');
+  const [view, setView] = React.useState<'portfolios' | 'log-trade' | 'ea-setup' | 'dashboard'>('portfolios');
 
   const handleAdd: AddPortfolio = async (input) => {
     const created = await onAdd(input);
@@ -83,6 +83,7 @@ const CreateFlowHarness: React.FC<{ onAdd: AddPortfolio }> = ({ onAdd }) => {
   }
 
   if (view === 'ea-setup') return <div>connector</div>;
+  if (view === 'dashboard') return <div>agent-home</div>;
 
   return (
     <PortfolioSwitcher

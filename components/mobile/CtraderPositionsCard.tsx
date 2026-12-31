@@ -4,8 +4,10 @@ import { useToast } from '../ui/Toast';
 import { haptic } from '../../lib/haptics';
 import { notifyPositionClosed, handleExecutionFailure } from '../../lib/tradingNotifications';
 import { useCtraderSpots } from '../../hooks/useCtraderSpots';
+import { useCtraderOpenPositions } from '../../hooks/useCtraderOpenPositions';
 import { requestCtraderAutoSync } from '../../hooks/useCtraderAutoSync';
 import { calculateLivePositionProfit } from '../../lib/ctraderPnl';
+import { optimisticClosePosition, refreshCtraderLive } from '../../lib/ctraderLiveStore';
 import type { CtraderQuoteSymbol } from '../../hooks/useCtraderSymbols';
 import type { CtraderPosition } from '../../services/ctraderService';
 
@@ -44,54 +46,12 @@ export const CtraderPositionsCard: React.FC<CtraderPositionsCardProps> = ({
     return Number.isFinite(n) && n > 0 ? n : null;
   }, [ctidAccountId]);
 
-  const [positions, setPositions] = useState<CtraderPosition[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // Shared live store (single poll + execution refresh across the whole app)
+  // instead of this card's own duplicate getPositions + 10s poll loop.
+  const { positions, isLoading, error } = useCtraderOpenPositions(ctidAccountId, isDemo);
   const [closingId, setClosingId] = useState<number | null>(null);
   const [confirmingId, setConfirmingId] = useState<number | null>(null);
   const confirmTimer = useRef<number | null>(null);
-
-  const load = useCallback(async () => {
-    if (numericAccountId === null) return;
-    try {
-      const svc = await import('../../services/ctraderService');
-      const list = await svc.getPositions(numericAccountId, isDemo);
-      setPositions(list || []);
-      setError(null);
-    } catch (e: any) {
-      setError(e?.message || 'Could not load positions.');
-    }
-  }, [numericAccountId, isDemo]);
-
-  // Initial load + poll for live P&L.
-  useEffect(() => {
-    if (numericAccountId === null) {
-      setPositions([]);
-      return;
-    }
-    setIsLoading(true);
-    void load().finally(() => setIsLoading(false));
-    const intervalId = window.setInterval(() => void load(), 10000);
-    return () => window.clearInterval(intervalId);
-  }, [numericAccountId, isDemo, load]);
-
-  // Refresh right after fills/closes.
-  useEffect(() => {
-    if (numericAccountId === null) return;
-    let unsub: (() => void) | null = null;
-    let cancelled = false;
-    import('../../services/ctraderService').then((svc) => {
-      if (cancelled) return;
-      unsub = svc.addCtraderListener((payloadType, _payload, wsIsDemo) => {
-        if (wsIsDemo !== isDemo) return;
-        if (payloadType === svc.PT.EXECUTION_EVENT) void load();
-      });
-    });
-    return () => {
-      cancelled = true;
-      if (unsub) unsub();
-    };
-  }, [numericAccountId, isDemo, load]);
 
   useEffect(
     () => () => {
@@ -131,14 +91,23 @@ export const CtraderPositionsCard: React.FC<CtraderPositionsCardProps> = ({
         handleExecutionFailure(new Error('Invalid position volume.'), { symbol: pos.symbol });
         return;
       }
-      setClosingId(pos.positionId);
+      const posId = Number(pos.positionId);
+      if (!Number.isFinite(posId) || posId <= 0) {
+        // Optimistic placeholder not confirmed by the broker yet — refresh
+        // instead of sending a close for a fake id.
+        setConfirmingId(null);
+        void refreshCtraderLive(numericAccountId, isDemo, true).catch(() => {});
+        return;
+      }
+      setClosingId(posId);
+      setConfirmingId(null);
+      const rollback = optimisticClosePosition(numericAccountId, isDemo, posId, vol);
       try {
         try {
           haptic.selection();
         } catch {}
         const svc = await import('../../services/ctraderService');
-        await svc.closePosition(numericAccountId, pos.positionId, vol, isDemo);
-        setConfirmingId(null);
+        await svc.closePosition(numericAccountId, posId, vol, isDemo);
         // Nudge the auto-sync so the closed deal lands in the trade
         // journal within seconds (the ws execution event may also fire;
         // both collapse into one debounced poll).
@@ -152,14 +121,15 @@ export const CtraderPositionsCard: React.FC<CtraderPositionsCardProps> = ({
           volume: vol,
           pnl: computedPnl,
         });
-        await load();
+        void refreshCtraderLive(numericAccountId, isDemo, true).catch(() => {});
       } catch (e: any) {
+        rollback();
         handleExecutionFailure(e, { symbol: pos.symbol });
       } finally {
         setClosingId(null);
       }
     },
-    [numericAccountId, isDemo, closingId, load, symbols, ticks]
+    [numericAccountId, isDemo, closingId, symbols, ticks]
   );
 
   if (numericAccountId === null) {

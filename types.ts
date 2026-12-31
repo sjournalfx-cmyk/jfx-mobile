@@ -567,7 +567,7 @@ export interface FirehoseEvent {
 // ─── Portfolios (multi-portfolio support; server sync is optional) ───────────
 export const MAX_PORTFOLIOS = 5;
 
-export type PortfolioSource = 'manual' | 'ctrader' | 'bridge';
+export type PortfolioSource = 'manual' | 'ctrader' | 'bridge' | 'agent';
 
 export type PortfolioPurpose = string;
 
@@ -586,6 +586,8 @@ export interface Portfolio {
   currency?: string;
   isDefault?: boolean;
   isArchived?: boolean;
+  isFrozen?: boolean;
+  frozenAt?: string | null;
   accounts?: PortfolioAccount[];
   createdAt: string;
   updatedAt?: string;

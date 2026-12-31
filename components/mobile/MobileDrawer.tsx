@@ -2,7 +2,7 @@ import React from 'react';
 import {
   X, LogOut, Settings, Send, ChevronRight, Plus
 } from 'lucide-react';
-import { UserProfile, EASession, Portfolio } from '../../types';
+import { UserProfile, EASession, Portfolio, MAX_PORTFOLIOS } from '../../types';
 import { haptic } from '../../lib/haptics';
 
 interface MobileDrawerProps {
@@ -23,6 +23,7 @@ interface MobileDrawerProps {
   defaultPortfolioId?: string | null;
   canAddPortfolio?: boolean;
   tradeCounts?: Record<string, number>;
+  boundKeyCounts?: Record<string, number>;
   onSelectPortfolioId?: (id: string) => void;
   onAddPortfolio?: (input: { name: string; description?: string; purpose?: Portfolio['purpose']; source?: Portfolio['source']; startingBalance?: number; currency?: string }) => Promise<Portfolio>;
   onRemovePortfolio?: (id: string) => Promise<void>;
@@ -48,6 +49,7 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
   defaultPortfolioId = null,
   canAddPortfolio = true,
   tradeCounts,
+  boundKeyCounts,
   onSelectPortfolioId,
   onAddPortfolio,
   onRemovePortfolio,
@@ -61,6 +63,7 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
     { id: 'default', name: portfolioName, description: 'Main Trading Journal', purpose: 'Journal', source: 'manual', isDefault: true, createdAt: '2020-01-01T00:00:00.000Z' },
   ];
   const effectiveActiveId = activePortfolioId || drawerPortfolios.find(p => p.name === portfolioName)?.id || drawerPortfolios[0]?.id || null;
+  const activeBoundKeys = effectiveActiveId ? (boundKeyCounts?.[effectiveActiveId] || 0) : 0;
   // retained for the portfolio name display below
   void activeSource;
 
@@ -120,7 +123,9 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
             >
               <div className="min-w-0">
                 <p className="text-xs font-bold truncate text-left">{drawerPortfolios.find(p => p.id === effectiveActiveId)?.name || portfolioName}</p>
-                <p className="text-[10px] text-zinc-400 truncate text-left">{drawerPortfolios.length} of 3 slots · tap to manage</p>
+                <p className="text-[10px] text-zinc-400 truncate text-left">
+                  {drawerPortfolios.length} of {MAX_PORTFOLIOS} slots{activeBoundKeys > 0 ? ` · ${activeBoundKeys} agent key${activeBoundKeys === 1 ? '' : 's'}` : ''} · tap to manage
+                </p>
               </div>
               <ChevronRight size={16} className="text-zinc-500 shrink-0" />
             </button>

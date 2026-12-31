@@ -1,7 +1,8 @@
 import React from 'react';
-import { Check, Layers, ChevronRight } from 'lucide-react';
+import { Check, ChevronRight } from 'lucide-react';
 import { Portfolio, MAX_PORTFOLIOS } from '../../types';
 import { haptic } from '../../lib/haptics';
+import { portfolioSourceIcon } from '../../lib/portfolioSourceIcon';
 
 interface MobilePortfolioSheetProps {
   isOpen: boolean;
@@ -20,6 +21,7 @@ const SOURCE_LABEL: Record<string, string> = {
   manual: 'Manual',
   ctrader: 'cTrader',
   bridge: 'Bridge',
+  agent: 'Agent',
 };
 
 /**
@@ -76,6 +78,7 @@ export const MobilePortfolioSheet: React.FC<MobilePortfolioSheetProps> = ({
             const isDefault = p.id === defaultPortfolioId || p.isDefault;
             const count = tradeCounts?.[p.id] ?? 0;
             const balance = balances?.[p.id];
+            const SourceIcon = portfolioSourceIcon(p.source);
             return (
               <button
                 key={p.id}
@@ -88,7 +91,7 @@ export const MobilePortfolioSheet: React.FC<MobilePortfolioSheetProps> = ({
                   isActive ? 'bg-[#FF4F01]/[0.1]' : 'bg-white/[0.03] active:bg-white/[0.06]'
                 }`}
               >
-                <Layers size={17} className={`shrink-0 ${isActive ? 'text-[#FF4F01]' : 'text-zinc-500'}`} />
+                <SourceIcon size={17} className={`shrink-0 ${isActive ? 'text-[#FF4F01]' : 'text-zinc-500'}`} />
                 <div className="flex-1 min-w-0">
                   <p className="text-[14px] font-bold text-white truncate">
                     {p.name}

@@ -15,9 +15,9 @@ interface NoConnectionStateProps {
 
 type SheetKind = 'brokers' | 'prop-firms' | null;
 
-const ORANGE_GLOW =
+export const ORANGE_GLOW =
   'radial-gradient(circle at 30% 30%, rgba(255, 79, 1, 0.34) 0%, rgba(255, 79, 1, 0.12) 45%, transparent 72%)';
-const NEUTRAL_GLOW =
+export const NEUTRAL_GLOW =
   'radial-gradient(circle at 30% 30%, rgba(161, 161, 170, 0.24) 0%, rgba(161, 161, 170, 0.08) 45%, transparent 72%)';
 
 const CardGlow = ({ background }: { background: string }) => (
@@ -29,7 +29,7 @@ const CardGlow = ({ background }: { background: string }) => (
 );
 
 /** Real brand logos featured on the broker / prop-firm cards (same files the drawers use). */
-const FEATURED_BROKER_LOGOS = [
+export const FEATURED_BROKER_LOGOS = [
   { name: 'Deriv', src: '/brokers/ctrader/deriv.png' },
   { name: 'IC Markets', src: '/brokers/ctrader/icmarkets.png' },
   { name: 'Pepperstone', src: '/brokers/ctrader/pepperstone.png' },
@@ -37,7 +37,7 @@ const FEATURED_BROKER_LOGOS = [
   { name: 'Fusion Markets', src: '/brokers/ctrader/fusionmarkets.png' },
 ];
 
-const FEATURED_PROP_FIRM_LOGOS = [
+export const FEATURED_PROP_FIRM_LOGOS = [
   { name: 'FTMO', src: '/prop-firms/ftmo.png' },
   { name: 'Funding Pips', src: '/prop-firms/fundingpips.png' },
   { name: 'The5ers', src: '/prop-firms/the5ers.png' },
@@ -45,10 +45,14 @@ const FEATURED_PROP_FIRM_LOGOS = [
 ];
 
 /** Small logo tile with the same initials fallback the drawers use on image error. */
-const FeaturedLogo: React.FC<{ name: string; src: string }> = ({ name, src }) => {
+const FeaturedLogo: React.FC<{ name: string; src: string; className?: string }> = ({
+  name,
+  src,
+  className = 'h-7 w-7',
+}) => {
   const [failed, setFailed] = useState(false);
   return (
-    <span className="flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-md">
+    <span className={`flex shrink-0 items-center justify-center overflow-hidden rounded-md ${className}`}>
       {failed ? (
         <span className="text-[10px] font-black text-[#FF4F00]">{name.slice(0, 2).toUpperCase()}</span>
       ) : (
@@ -65,7 +69,7 @@ const FeaturedLogo: React.FC<{ name: string; src: string }> = ({ name, src }) =>
   );
 };
 
-interface ConnectionCardProps {
+export interface ConnectionCardProps {
   icon: React.ReactNode;
   title: string;
   description: string;
@@ -75,9 +79,12 @@ interface ConnectionCardProps {
   /** Real brand logos shown as a strip under the description (decorative; card still opens the drawer). */
   logos?: { name: string; src: string }[];
   moreLabel?: string;
+  titleClassName?: string;
+  descriptionClassName?: string;
+  logoClassName?: string;
 }
 
-const ConnectionCard: React.FC<ConnectionCardProps> = ({
+export const ConnectionCard: React.FC<ConnectionCardProps> = ({
   icon,
   title,
   description,
@@ -86,6 +93,9 @@ const ConnectionCard: React.FC<ConnectionCardProps> = ({
   opensSheet = false,
   logos,
   moreLabel,
+  titleClassName = 'text-base',
+  descriptionClassName = 'text-sm',
+  logoClassName = 'h-7 w-7',
 }) => (
   <button
     type="button"
@@ -94,17 +104,21 @@ const ConnectionCard: React.FC<ConnectionCardProps> = ({
     className="group relative w-full overflow-hidden rounded-2xl border border-white/[0.08] bg-[#111111] p-5 text-left transition-colors duration-200 hover:border-[#FF4F01]/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF4F01]/60 focus-visible:ring-offset-2 focus-visible:ring-offset-black active:border-[#FF4F01]/40"
   >
     <CardGlow background={glow} />
-    <span className="relative flex items-start gap-4">
+    <span className="relative flex items-start gap-3.5">
       <span className="mt-0.5 shrink-0 text-white">{icon}</span>
       <span className="min-w-0">
-        <span className="block text-base font-bold text-white">{title}</span>
-        <span className="mt-1 block text-sm leading-relaxed text-zinc-400">{description}</span>
+        <span role="heading" aria-level={3} className={`block font-bold text-white ${titleClassName}`}>
+          {title}
+        </span>
+        <span className={`mt-1 block leading-relaxed text-zinc-400 ${descriptionClassName}`}>
+          {description}
+        </span>
       </span>
     </span>
     {logos && logos.length > 0 && (
       <span className="relative mt-4 flex flex-wrap items-center gap-2">
         {logos.map((logo) => (
-          <FeaturedLogo key={logo.name} name={logo.name} src={logo.src} />
+          <FeaturedLogo key={logo.name} name={logo.name} src={logo.src} className={logoClassName} />
         ))}
         {moreLabel && (
           <span className="ml-1 text-[11px] font-semibold tracking-wide text-zinc-500">{moreLabel}</span>

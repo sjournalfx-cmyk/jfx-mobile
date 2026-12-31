@@ -1,4 +1,5 @@
 import { getDefaultTimezone } from './timeUtils';
+import type { ExtendedLockState, LockPresetId } from './tradingLocksCatalog';
 
 /** Cooling-off period before a requested unlock or loosen takes effect. */
 export const LOCK_UNLOCK_COOLDOWN_MS = 24 * 60 * 60 * 1000;
@@ -41,6 +42,9 @@ export interface PortfolioLocks {
   pairWhitelist: PairWhitelistRule;
   maxTrades: MaxTradesRule;
   lotGuard: LotGuardRule;
+  extended?: Record<string, ExtendedLockState>;
+  preset?: LockPresetId;
+  killSwitchActive?: boolean;
   updatedAt: string;
 }
 
@@ -71,6 +75,9 @@ export const blankPortfolioLocks = (): PortfolioLocks => ({
   pairWhitelist: { enabled: false, symbolIds: [], symbolNames: {}, unlockRequestedAt: null, pendingChange: null },
   maxTrades: { enabled: false, maxPerDay: 2, unlockRequestedAt: null, pendingChange: null },
   lotGuard: { enabled: false, minLots: undefined, maxLots: undefined, unlockRequestedAt: null, pendingChange: null },
+  extended: {},
+  preset: 'off',
+  killSwitchActive: false,
   updatedAt: new Date().toISOString(),
 });
 
@@ -392,11 +399,35 @@ const normalizeLotGuard = (rule: LotGuardRule, now: number): LotGuardRule => {
 /** Merge elapsed pending changes and drop expired cooling requests. */
 export const normalizePortfolioLocks = (locks: PortfolioLocks, now = Date.now()): PortfolioLocks => {
   const blank = blankPortfolioLocks();
+  const normalizeExtended = (ext: Record<string, ExtendedLockState> | undefined): Record<string, ExtendedLockState> => {
+    if (!ext || typeof ext !== 'object') return {};
+    const out: Record<string, ExtendedLockState> = {};
+    for (const [k, raw] of Object.entries(ext)) {
+      if (!raw || typeof raw !== 'object') continue;
+      if (!raw.enabled) {
+        out[k] = { ...raw, pendingChange: null };
+        continue;
+      }
+      if (raw.unlockRequestedAt && unlockMsRemaining(raw.unlockRequestedAt, now) <= 0) {
+        out[k] = { ...raw, enabled: false, unlockRequestedAt: null, pendingChange: null };
+        continue;
+      }
+      if (raw.pendingChange && pendingChangeElapsed(raw.pendingChange, now)) {
+        out[k] = { ...raw, value: raw.pendingChange.value, pendingChange: null };
+        continue;
+      }
+      out[k] = raw;
+    }
+    return out;
+  };
   return {
     ...locks,
     pairWhitelist: normalizePairWhitelist({ ...blank.pairWhitelist, ...(locks?.pairWhitelist || {}) }, now),
     maxTrades: normalizeMaxTrades({ ...blank.maxTrades, ...(locks?.maxTrades || {}) }, now),
     lotGuard: normalizeLotGuard({ ...blank.lotGuard, ...(locks?.lotGuard || {}) }, now),
+    extended: normalizeExtended(locks?.extended),
+    preset: locks?.preset ?? 'custom',
+    killSwitchActive: Boolean(locks?.killSwitchActive),
     updatedAt: locks?.updatedAt || blank.updatedAt,
   };
 };

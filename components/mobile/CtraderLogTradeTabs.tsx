@@ -15,6 +15,8 @@ interface CtraderLogTradeTabsProps {
   onDetailOpenChange?: (open: boolean) => void;
   portfolioId?: string | null;
   timezone?: string;
+  /** Agent portfolios: Quotes + chart are view-only (no New Order / quick trade). */
+  readOnly?: boolean;
 }
 
 /**
@@ -30,6 +32,7 @@ export const CtraderLogTradeTabs: React.FC<CtraderLogTradeTabsProps> = ({
   onDetailOpenChange,
   portfolioId,
   timezone,
+  readOnly = false,
 }) => {
   const { symbols, isLoading, error, isDemo, reload } = useCtraderSymbols(ctidAccountId);
   const [symbolId, setSymbolId] = useState<number | null>(null);
@@ -55,6 +58,11 @@ export const CtraderLogTradeTabs: React.FC<CtraderLogTradeTabsProps> = ({
     setSheetId(null);
   }, [ctidAccountId]);
 
+  // Read-only views never keep a trade detail open (e.g. switching portfolios).
+  useEffect(() => {
+    if (readOnly) setDetailId(null);
+  }, [readOnly]);
+
   // Re-announce an already-open overlay when this pane becomes active again
   // (kept-mounted tabs restore their internal state on tab switch).
   useEffect(() => {
@@ -62,6 +70,7 @@ export const CtraderLogTradeTabs: React.FC<CtraderLogTradeTabsProps> = ({
   }, [detailId, chartId, onDetailOpenChange]);
 
   const pickSymbolAndTrade = (id: number) => {
+    if (readOnly) return;
     setSymbolId(id);
     setSheetId(null);
     setDetailId(id);
@@ -115,12 +124,13 @@ export const CtraderLogTradeTabs: React.FC<CtraderLogTradeTabsProps> = ({
           isDemoMode={isDemoMode}
           portfolioId={portfolioId}
           timezone={timezone}
+          readOnly={readOnly}
         />
       </div>
     );
   }
 
-  if (detailId !== null) {
+  if (detailId !== null && !readOnly) {
     return (
       <CtraderTradeDetail
         ctidAccountId={ctidAccountId}
@@ -158,7 +168,6 @@ export const CtraderLogTradeTabs: React.FC<CtraderLogTradeTabsProps> = ({
           ctidAccountId={ctidAccountId}
           isDemo={isDemo}
           portfolioId={portfolioId}
-          selectedSymbolId={sheetId ?? symbolId}
         />
         {sheetSymbol !== null && sheetId !== null && (
           <CtraderQuoteSheet
@@ -166,6 +175,7 @@ export const CtraderLogTradeTabs: React.FC<CtraderLogTradeTabsProps> = ({
             onNewOrder={() => pickSymbolAndTrade(sheetId)}
             onChart={() => pickSymbolAndChart(sheetId)}
             onClose={() => setSheetId(null)}
+            readOnly={readOnly}
           />
         )}
       </div>

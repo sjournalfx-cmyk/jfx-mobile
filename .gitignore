@@ -75,3 +75,6 @@ rust/crates/bar_replay/target/
 
 # Playwright output
 test-results/
+
+# Rust wasm crate build artifacts
+rust/crates/jfx_gc/target/

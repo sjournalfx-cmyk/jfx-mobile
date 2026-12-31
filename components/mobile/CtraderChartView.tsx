@@ -4,10 +4,6 @@ import {
   ArrowUpDown,
   Check,
   ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  ChevronUp,
-  Copy,
   FlaskConical,
   Type as TextIcon,
   List,
@@ -42,6 +38,7 @@ import {
   LineStyleKey,
 } from '../backtest/DrawingStyleDrawers';
 import { usePlacementCursor, PlacementCursorPoint, computeAimGap } from '../backtest/usePlacementCursor';
+import { isLegacyTapTapTool } from '../backtest/utils';
 import { haptic } from '../../lib/haptics';
 import { useLocalStorage } from '../../hooks/useLocalStorage';
 import { useCtraderOpenPositions } from '../../hooks/useCtraderOpenPositions';
@@ -81,6 +78,8 @@ interface CtraderChartViewProps {
   isDemoMode?: boolean;
   portfolioId?: string | null;
   timezone?: string;
+  /** Agent portfolios: chart + drawings/replay stay editable, order entry is hidden. */
+  readOnly?: boolean;
 }
 
 const TIMEFRAMES = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1', 'W1'] as const;
@@ -130,7 +129,7 @@ const categorizeSymbol = (name: string): WatchlistCategory => {
 };
 
 import { bySymbolPopularity } from '../../lib/ctraderSymbolGroups';
-import { cloneDrawing, cloneDrawings, stripLogicalAnchors } from '../backtest/labUtils';
+import { cloneDrawings, stripLogicalAnchors } from '../backtest/labUtils';
 
 const digitsFor = (symbolName: string, digits?: number): number => {
   const d = Number(digits);
@@ -139,6 +138,53 @@ const digitsFor = (symbolName: string, digits?: number): number => {
   if (name.endsWith('JPY')) return 3;
   if (name.includes('XAU') || name.includes('GOLD')) return 2;
   return 5;
+};
+
+/**
+ * Isolated live floating P&L badge. Subscribes to spot ticks itself so tick
+ * batches re-render only this small span instead of the whole ChartView.
+ */
+const ChartFloatingPnl: React.FC<{
+  ctidAccountId?: string | null;
+  isDemo: boolean;
+  symbolId: number;
+  symbolName: string;
+  digits: number;
+  positions: any[];
+}> = ({ ctidAccountId, isDemo, symbolId, symbolName, digits, positions }) => {
+  const heldSymbolIds = useMemo(
+    () => (positions.length > 0 ? [Number(symbolId)] : []),
+    [positions.length, symbolId]
+  );
+  const symbolSpotTicks = useCtraderSpots(ctidAccountId, isDemo, heldSymbolIds);
+  const { value, text } = useMemo(() => {
+    if (positions.length === 0) return { value: null as number | null, text: null as string | null };
+    const pairDigits = digitsFor(symbolName, digits);
+    const tick = symbolSpotTicks[String(symbolId)];
+    let total = 0;
+    for (const pos of positions) {
+      total += calculateLivePositionProfit(pos, tick?.bid, tick?.ask, pairDigits).floating;
+    }
+    const rounded = Math.round(total * 100) / 100;
+    const whole = Number.isInteger(rounded);
+    const body = Math.abs(rounded).toLocaleString(undefined, {
+      minimumFractionDigits: whole ? 0 : 2,
+      maximumFractionDigits: whole ? 0 : 2,
+    });
+    return { value: total, text: `${rounded >= 0 ? '+' : '-'}${body}` };
+  }, [positions, symbolSpotTicks, symbolId, symbolName, digits]);
+  if (text === null) return null;
+  return (
+    <span
+      title={`${symbolName} floating P&L: ${text}`}
+      aria-label={`${symbolName} floating P&L: ${text}`}
+      className={`shrink-0 font-mono text-[11px] sm:text-xs font-bold tabular-nums ${
+        (value ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
+      }`}
+    >
+      {text}
+    </span>
+  );
 };
 
 const readLiveDrawings = (): Drawing[] => {
@@ -226,6 +272,7 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
   isDemoMode = false,
   portfolioId,
   timezone,
+  readOnly = false,
 }) => {
   const [splitEnabled, setSplitEnabled] = useState<boolean>(() => readSplitEnabled());
   const [ratio, setRatio] = useState<number>(() => readSplitRatio());
@@ -392,7 +439,10 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       return bySymbolPopularity(a.symbolName, b.symbolName);
     });
   }, [symbols, watchlistCategory, watchlistQuery, starredSymbolIds]);
-  const [quickTradeVisible, setQuickTradeVisible] = useState(true);
+  const [quickTradeVisible, setQuickTradeVisible] = useState(!readOnly);
+  useEffect(() => {
+    if (readOnly) setQuickTradeVisible(false);
+  }, [readOnly]);
 
   // --- TradingView Bar Replay State ---------------------------------------
   const [isReplayActive, setIsReplayActive] = useState(false);
@@ -570,31 +620,6 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
     () => positions.filter((p) => Number(p.symbolId) === Number(symbolId)),
     [positions, symbolId]
   );
-  const heldSymbolIds = useMemo(
-    () => (symbolPositions.length > 0 ? [Number(symbolId)] : []),
-    [symbolPositions.length, symbolId]
-  );
-  const symbolSpotTicks = useCtraderSpots(ctidAccountId, isDemo, heldSymbolIds);
-  const floatingPnl = useMemo(() => {
-    if (symbolPositions.length === 0) return null;
-    const pairDigits = digitsFor(symbolName, digits);
-    const tick = symbolSpotTicks[String(symbolId)];
-    let total = 0;
-    for (const pos of symbolPositions) {
-      total += calculateLivePositionProfit(pos, tick?.bid, tick?.ask, pairDigits).floating;
-    }
-    return total;
-  }, [symbolPositions, symbolSpotTicks, symbolId, symbolName, digits]);
-  const floatingPnlText = useMemo(() => {
-    if (floatingPnl === null) return null;
-    const rounded = Math.round(floatingPnl * 100) / 100;
-    const whole = Number.isInteger(rounded);
-    const body = Math.abs(rounded).toLocaleString(undefined, {
-      minimumFractionDigits: whole ? 0 : 2,
-      maximumFractionDigits: whole ? 0 : 2,
-    });
-    return `${rounded >= 0 ? '+' : '-'}${body}`;
-  }, [floatingPnl]);
   const markersRef = useRef<Record<string, SessionMarker>>({});
   const [sessionMarkers, setSessionMarkers] = useState<Record<string, SessionMarker>>({});
   // Position ids that left the open list, waiting for their closing deal.
@@ -832,8 +857,8 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
     rect: { color: '#2962ff', strokeWidth: 2, strokeStyle: 'solid' },
     vertical: { color: '#2962ff', strokeWidth: 2, strokeStyle: 'solid' },
     horizontal: { color: '#2962ff', strokeWidth: 2, strokeStyle: 'solid' },
-    long: { color: '#10b981', strokeWidth: 2, strokeStyle: 'solid', rr2: 2 },
-    short: { color: '#ef4444', strokeWidth: 2, strokeStyle: 'solid', rr2: 2 },
+    long: { color: '#10b981', strokeWidth: 2, strokeStyle: 'solid' },
+    short: { color: '#ef4444', strokeWidth: 2, strokeStyle: 'solid' },
     fib: { color: '#2962ff', strokeWidth: 2, strokeStyle: 'solid' },
     channel: { color: '#2962ff', strokeWidth: 2, strokeStyle: 'solid' },
     text: { color: '#2962ff', fontSize: 14 },
@@ -1182,7 +1207,7 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
     if (!pendingTap || activeTool === 'cursor') return null;
     const toolStyle = (toolDefaults as any)[activeTool] || {};
     const cur = activePlacementCursor;
-    const base: any = {
+    return {
       id: 'preview',
       type: activeTool,
       p1: { time: pendingTap.time, price: pendingTap.price, logical: (pendingTap as any).logical },
@@ -1190,22 +1215,8 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       color: toolStyle.color || currentColor || '#2962ff',
       strokeWidth: toolStyle.strokeWidth ?? 2,
       strokeStyle: toolStyle.strokeStyle || 'solid',
-    };
-    if (activeTool === 'long' || activeTool === 'short') {
-      const isLong = activeTool === 'long';
-      const entry = pendingTap.price;
-      const rrRatio = toolStyle.rr2 || 2;
-      // Vertical drag distance from the entry sets risk (TradingView/Backtest
-      // parity): dragging up for a Long (down for a Short) expands TP to
-      // rrRatio × the drag distance and SL to 1 × the drag distance.
-      const dragDist = cur ? Math.abs(cur.price - entry) : 0;
-      const risk = dragDist > 0 ? dragDist : (avgBarRange() || Math.abs(entry) * 0.005 || 1);
-      base.entry = entry;
-      base.target = isLong ? entry + risk * rrRatio : entry - risk * rrRatio;
-      base.stop = isLong ? entry - risk : entry + risk;
-    }
-    return base as Drawing;
-  }, [pendingTap, activeTool, toolDefaults, currentColor, activePlacementCursor, avgBarRange]);
+    } as Drawing;
+  }, [pendingTap, activeTool, toolDefaults, currentColor, activePlacementCursor]);
 
   /** Single entry point for changing the armed tool: clears stale aim state
    *  and refuses to arm a drawing tool while a global lock is active. */
@@ -1270,13 +1281,9 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       if (type === 'long' || type === 'short') {
         const isLong = type === 'long';
         const entryPrice = sa.price;
-        const rrRatio = toolStyle.rr2 || 2;
-        // Second point's vertical distance from entry sets risk at release
-        // (matches the live preview ghost and Backtest Lab).
-        const dragDist = Math.abs(sb.price - entryPrice);
-        const risk = dragDist > 0 ? dragDist : (avgBarRange() || Math.abs(entryPrice) * 0.005 || 1);
+        const risk = avgBarRange() || Math.abs(entryPrice) * 0.005 || 1;
         (drawing as any).entry = entryPrice;
-        (drawing as any).target = isLong ? entryPrice + risk * rrRatio : entryPrice - risk * rrRatio;
+        (drawing as any).target = isLong ? entryPrice + risk * 2 : entryPrice - risk * 2;
         (drawing as any).stop = isLong ? entryPrice - risk : entryPrice + risk;
       }
       if (type === 'text') {
@@ -1347,13 +1354,19 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
           price: ac.price,
           logical: ac.logical,
         };
-        const hadPending = !!pendingTapRef.current;
-        // Provisional first anchor: makes the ghost/preview follow the finger
-        // from touch-down (so hold-drag draws in one gesture). A plain tap
-        // keeps this anchor armed for the second tap.
-        const provisional = !hadPending && !isSingleTapTool;
-        touchStartRef.current = { point: pt, hadPending, provisional };
-        if (provisional) setPendingTap(pt);
+        if (isLegacyTapTapTool(activeTool)) {
+          // Restored 85d5b14 model: no provisional anchor on touch-down.
+          // The first lift arms p1; the second lift finalizes p2.
+          touchStartRef.current = null;
+        } else {
+          const hadPending = !!pendingTapRef.current;
+          // Provisional first anchor: makes the ghost/preview follow the finger
+          // from touch-down (so hold-drag draws in one gesture). A plain tap
+          // keeps this anchor armed for the second tap.
+          const provisional = !hadPending && !isSingleTapTool;
+          touchStartRef.current = { point: pt, hadPending, provisional };
+          if (provisional) setPendingTap(pt);
+        }
         setMousePos({ x: ac.x, y: ac.y });
         setSnapIndicator(ac.snapped ? { x: ac.x, y: ac.y } : null);
         noteAimSnap(ac);
@@ -1430,6 +1443,21 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
           return;
         }
 
+        if (isLegacyTapTapTool(activeTool)) {
+          // Restored 85d5b14 tap-tap model: the first lift arms p1 at the aim
+          // cursor, the second lift finalizes p2. A drag only moves the aim
+          // cursor — releasing never draws start→release in one gesture.
+          if (!pendingTapRef.current) {
+            setPendingTap(pt);
+            setAimPhase('aim-p2');
+          } else {
+            createDrawing(pendingTapRef.current, pt);
+            setSnapIndicator(null);
+            finishToolAfterDraw();
+          }
+          return;
+        }
+
         // Second gesture (tap-tap OR tap-then-drag): finalize from the armed
         // first anchor to the lift point, so drag-length drives Long/Short TP.
         if (gesture?.hadPending) {
@@ -1462,6 +1490,24 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       if (e.pointerType === 'touch') return;
       if (e.button !== 0) return;
       if (activeTool === 'cursor' || isLocked) return;
+      if (isLegacyTapTapTool(activeTool)) {
+        // Restored 85d5b14 click-click model: pointer-down only records the
+        // start; no provisional anchor and no pointer capture.
+        const el = getActiveCtx().surfaceEl;
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        setMousePos({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+        pointerStartRef.current = {
+          clientX: e.clientX,
+          clientY: e.clientY,
+          time: Date.now(),
+          startPoint: { x: e.clientX - rect.left, y: e.clientY - rect.top, time: 0, price: 0 },
+          hadPending: !!pendingTapRef.current,
+          provisional: false,
+          moved: false,
+        };
+        return;
+      }
       const pt = pointAtClient(e.clientX, e.clientY);
       if (!pt) return;
       setMousePos({ x: pt.x, y: pt.y });
@@ -1483,7 +1529,7 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
         moved: false,
       };
     },
-    [activeTool, isLocked, isSingleTapTool, pointAtClient, setPendingTap]
+    [activeTool, isLocked, isSingleTapTool, getActiveCtx, pointAtClient, setPendingTap]
   );
 
   const handlePointerMove = useCallback(
@@ -1529,6 +1575,21 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
         if (start.provisional) setPendingTap(null);
         return;
       }
+      if (isLegacyTapTapTool(activeTool)) {
+        // Restored 85d5b14 click-click model: first release arms p1, second
+        // release creates the drawing. Dragging between clicks only aims.
+        const currentCoords = coordsAt(e.clientX, e.clientY);
+        if (!currentCoords) return;
+        try { haptic.selection(); } catch {}
+        if (!pendingTapRef.current) {
+          setPendingTap(currentCoords);
+        } else {
+          createDrawing(pendingTapRef.current, currentCoords);
+          setSnapIndicator(null);
+          finishToolAfterDraw();
+        }
+        return;
+      }
       const currentPoint = pointAtClient(e.clientX, e.clientY);
       if (!currentPoint) {
         if (start.provisional && !start.hadPending) setPendingTap(null);
@@ -1565,7 +1626,7 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
       setSnapIndicator(null);
       finishToolAfterDraw();
     },
-    [activeTool, isLocked, pointAtClient, createSingleTapDrawing, createDrawing, finishToolAfterDraw, setAimPhase, setPendingTap]
+    [activeTool, isLocked, coordsAt, pointAtClient, createSingleTapDrawing, createDrawing, finishToolAfterDraw, setAimPhase, setPendingTap]
   );
 
   const handlePointerCancel = useCallback(() => {
@@ -1691,17 +1752,6 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
     [selectedId, applyDrawings, persistOnly, setToolDefaults, setCurrentColor]
   );
 
-  const moveDrawingOrder = useCallback((id: string, dir: 1 | -1) => {
-    const list = drawingsRef.current;
-    const idx = list.findIndex((d) => d.id === id);
-    if (idx < 0) return;
-    const nextIdx = idx + dir;
-    if (nextIdx < 0 || nextIdx >= list.length) return;
-    const next = [...list];
-    [next[idx], next[nextIdx]] = [next[nextIdx], next[idx]];
-    applyDrawings(next);
-  }, [applyDrawings]);
-
   const editSelectedText = useCallback(() => {
     if (!selectedDrawing || selectedDrawing.type !== 'text') return;
     try {
@@ -1720,20 +1770,6 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
     const next = sizes.find((s) => s > cur) ?? sizes[0];
     updateDrawingProperty(selectedDrawing.id, { fontSize: next } as Partial<Drawing>);
   }, [selectedDrawing, updateDrawingProperty]);
-
-  const duplicateSelected = useCallback(() => {
-    if (!selectedId) return;
-    const src = drawingsRef.current.find((d) => d.id === selectedId);
-    if (!src) return;
-    const copy: Drawing = {
-      ...cloneDrawing(src),
-      id: `live_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      isLocked: false,
-    };
-    const next = [...drawingsRef.current, copy];
-    applyDrawings(next);
-    setSelectedId(copy.id);
-  }, [selectedId, applyDrawings]);
 
   // Double-tap a drawing selects it (Backtest Lab parity; touch double-tap
   // detector in DrawingLayer forwards here since dblclick is unreliable).
@@ -2168,60 +2204,6 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
                       </button>
                     </>
                   )}
-                  {(selectedDrawing.type === 'trendline' || selectedDrawing.type === 'arrow') && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={tap(() =>
-                          updateDrawingProperty(selectedDrawing.id, {
-                            extendLeft: !selectedDrawing.extendLeft,
-                          } as Partial<Drawing>)
-                        )}
-                        title={selectedDrawing.extendLeft ? 'Disable left extension' : 'Extend left'}
-                        aria-label="Toggle left extension"
-                        aria-pressed={!!selectedDrawing.extendLeft}
-                        className={`${pillBtn} ${selectedDrawing.extendLeft ? 'text-[#2962ff] bg-[#2962ff]/15' : ''}`}
-                      >
-                        <ChevronLeft size={16} />
-                        <span className="text-[8px] font-bold leading-none">Ext L</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={tap(() =>
-                          updateDrawingProperty(selectedDrawing.id, {
-                            extendRight: !selectedDrawing.extendRight,
-                          } as Partial<Drawing>)
-                        )}
-                        title={selectedDrawing.extendRight ? 'Disable right extension' : 'Extend right'}
-                        aria-label="Toggle right extension"
-                        aria-pressed={!!selectedDrawing.extendRight}
-                        className={`${pillBtn} ${selectedDrawing.extendRight ? 'text-[#2962ff] bg-[#2962ff]/15' : ''}`}
-                      >
-                        <ChevronRight size={16} />
-                        <span className="text-[8px] font-bold leading-none">Ext R</span>
-                      </button>
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    onClick={tap(() => moveDrawingOrder(selectedDrawing.id, 1))}
-                    title="Bring forward"
-                    aria-label="Bring drawing forward"
-                    className={pillBtn}
-                  >
-                    <ChevronUp size={16} />
-                    <span className="text-[8px] font-bold leading-none">Front</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={tap(() => moveDrawingOrder(selectedDrawing.id, -1))}
-                    title="Send backward"
-                    aria-label="Send drawing backward"
-                    className={pillBtn}
-                  >
-                    <ChevronDown size={16} />
-                    <span className="text-[8px] font-bold leading-none">Back</span>
-                  </button>
                 </>
               )}
               <button
@@ -2239,16 +2221,6 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
                 <span className="text-[8px] font-bold leading-none">
                   {selectedDrawing.isLocked ? 'Unlock' : 'Lock'}
                 </span>
-              </button>
-              <button
-                type="button"
-                onClick={tap(duplicateSelected)}
-                title="Duplicate"
-                aria-label="Duplicate drawing"
-                className={pillBtn}
-              >
-                <Copy size={16} />
-                <span className="text-[8px] font-bold leading-none">Copy</span>
               </button>
               {!selectedDrawing.isLocked && (
                 <button
@@ -2373,17 +2345,14 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
           <span className="text-[14px] sm:text-[15px] font-black tracking-tight text-white whitespace-nowrap">
             {symbolName}
           </span>
-          {floatingPnlText && (
-            <span
-              title={`${symbolName} floating P&L: ${floatingPnlText}`}
-              aria-label={`${symbolName} floating P&L: ${floatingPnlText}`}
-              className={`shrink-0 font-mono text-[11px] sm:text-xs font-bold tabular-nums ${
-                (floatingPnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
-              }`}
-            >
-              {floatingPnlText}
-            </span>
-          )}
+          <ChartFloatingPnl
+            ctidAccountId={ctidAccountId}
+            isDemo={isDemo}
+            symbolId={symbolId}
+            symbolName={symbolName}
+            digits={digits}
+            positions={symbolPositions}
+          />
         </div>
 
         {/* Center: Flex spacer (no progress scrubber needed) */}
@@ -2444,20 +2413,23 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
             <FlaskConical size={16} />
           </button>
 
-          {/* Quick Trade toggle (buy, sell, lot size): minimal, no orange, no border lines */}
-          <button
-            type="button"
-            onClick={tap(() => setQuickTradeVisible((v) => !v))}
-            aria-label={quickTradeVisible ? 'Hide quick trade' : 'Show quick trade'}
-            title={quickTradeVisible ? 'Quick trade active (tap to hide)' : 'Quick trade hidden (tap to show)'}
-            className={`p-1.5 rounded-lg transition-all shrink-0 active:scale-95 ${
-              quickTradeVisible
-                ? 'text-white'
-                : 'text-zinc-400 hover:text-white'
-            }`}
-          >
-            <ArrowUpDown size={16} />
-          </button>
+          {/* Quick Trade toggle (buy, sell, lot size): minimal, no orange, no border lines.
+              Hidden for read-only Agent portfolios. */}
+          {!readOnly && (
+            <button
+              type="button"
+              onClick={tap(() => setQuickTradeVisible((v) => !v))}
+              aria-label={quickTradeVisible ? 'Hide quick trade' : 'Show quick trade'}
+              title={quickTradeVisible ? 'Quick trade active (tap to hide)' : 'Quick trade hidden (tap to show)'}
+              className={`p-1.5 rounded-lg transition-all shrink-0 active:scale-95 ${
+                quickTradeVisible
+                  ? 'text-white'
+                  : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              <ArrowUpDown size={16} />
+            </button>
+          )}
 
           <div className="w-px h-5 shrink-0 bg-zinc-800" />
 
@@ -2658,8 +2630,8 @@ export const CtraderChartView: React.FC<CtraderChartViewProps> = ({
         </div>
       )}
 
-      {/* Quick Trade Bar docked below the time scale */}
-      {quickTradeVisible && (() => {
+      {/* Quick Trade Bar docked below the time scale (hidden for read-only Agent portfolios) */}
+      {!readOnly && quickTradeVisible && (() => {
         const activeQuote = symbols.find((s) => Number(s.symbolId) === Number(symbolId));
         return (
           <CtraderQuickTradeBar

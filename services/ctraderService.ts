@@ -403,14 +403,24 @@ function dispatchStreamEvent(event: string, rawData: string, isDemo: boolean): v
 const SPOT_RECONNECT_MAX_ATTEMPTS = 6;
 const SPOT_RECONNECT_BASE_MS = 1000;
 const SPOT_RECONNECT_MAX_MS = 30000;
+// Serverless SSE responses are capped (~60s on Vercel) and end cleanly. A
+// clean EOF is not a failure — reconnect almost immediately instead of
+// leaving the live feed dark for a full backoff second every minute.
+const SPOT_RECONNECT_FAST_MS = 150;
 
-function scheduleSpotReconnect(accountId: number, isDemo: boolean, version: number): void {
+function scheduleSpotReconnect(accountId: number, isDemo: boolean, version: number, fast: boolean = false): void {
   const key = spotStreamKey(accountId, isDemo);
   const stream = spotStreams.get(key);
   if (!stream || stream.version !== version || stream.symbols.size === 0) return;
-  if (stream.reconnectAttempt >= SPOT_RECONNECT_MAX_ATTEMPTS) return;
-  const delay = Math.min(SPOT_RECONNECT_MAX_MS, SPOT_RECONNECT_BASE_MS * Math.pow(2, stream.reconnectAttempt));
-  stream.reconnectAttempt += 1;
+  let delay: number;
+  if (fast) {
+    stream.reconnectAttempt = 0;
+    delay = SPOT_RECONNECT_FAST_MS;
+  } else {
+    if (stream.reconnectAttempt >= SPOT_RECONNECT_MAX_ATTEMPTS) return;
+    delay = Math.min(SPOT_RECONNECT_MAX_MS, SPOT_RECONNECT_BASE_MS * Math.pow(2, stream.reconnectAttempt));
+    stream.reconnectAttempt += 1;
+  }
   if (stream.reconnectTimer !== null) clearTimeout(stream.reconnectTimer);
   stream.reconnectTimer = setTimeout(() => {
     const cur = spotStreams.get(key);
@@ -468,11 +478,14 @@ async function startSpotStream(accountId: number, isDemo: boolean): Promise<void
       const decoder = new TextDecoder();
       let buffer = '';
       let shouldReconnect = false;
+      let cleanEnd = false;
+      let receivedFrame = false;
       try {
         while (true) {
           const { done, value } = await reader.read();
           if (done) {
-            shouldReconnect = !controller.signal.aborted;
+            cleanEnd = !controller.signal.aborted;
+            shouldReconnect = cleanEnd;
             break;
           }
           buffer += decoder.decode(value, { stream: true });
@@ -485,6 +498,10 @@ async function startSpotStream(accountId: number, isDemo: boolean): Promise<void
               .filter((line) => line.startsWith('data:'))
               .map((line) => line.slice(5).trimStart());
             if (!event || dataLines.length === 0) continue;
+            receivedFrame = true;
+            // Any frame from the server (the stream starts with `ready`)
+            // proves the socket is healthy — reset error backoff.
+            if (stream.version === version) stream.reconnectAttempt = 0;
             dispatchStreamEvent(event, dataLines.join('\n'), isDemo);
           }
         }
@@ -495,7 +512,9 @@ async function startSpotStream(accountId: number, isDemo: boolean): Promise<void
         }
       } finally {
         if (shouldReconnect && stream.version === version && stream.symbols.size > 0) {
-          scheduleSpotReconnect(accountId, isDemo, version);
+          // Fast path only for a healthy server-capped stream (got frames);
+          // an immediate empty EOF backs off instead of hot-looping.
+          scheduleSpotReconnect(accountId, isDemo, version, cleanEnd && receivedFrame);
         }
       }
     })();
@@ -803,6 +822,28 @@ export interface CtraderPositionUnrealizedPnL {
   moneyDigits?: number;
 }
 
+function mapPositionUnrealizedPnL(data: any): CtraderPositionUnrealizedPnL[] {
+  const raw = data?.positionUnrealizedPnL;
+  const list = Array.isArray(raw)
+    ? raw
+    : Array.isArray(raw?.positionUnrealizedPnL)
+      ? raw.positionUnrealizedPnL
+      : Array.isArray(data)
+        ? data
+        : [];
+  const topMoneyDigits = data?.moneyDigits !== undefined && Number.isFinite(Number(data.moneyDigits))
+    ? Number(data.moneyDigits)
+    : undefined;
+  return list.map((item: any) => ({
+    positionId: Number(item.positionId),
+    grossUnrealizedPnL: Number(item.grossUnrealizedPnL ?? 0),
+    netUnrealizedPnL: Number(item.netUnrealizedPnL ?? 0),
+    moneyDigits: item.moneyDigits !== undefined && Number.isFinite(Number(item.moneyDigits))
+      ? Number(item.moneyDigits)
+      : topMoneyDigits,
+  }));
+}
+
 export async function getPositionUnrealizedPnL(
   ctidTraderAccountId: number,
   isDemo: boolean = true
@@ -815,18 +856,7 @@ export async function getPositionUnrealizedPnL(
       isDemo,
       { allowEnvironmentFallback: false }
     );
-    const list = data?.positionUnrealizedPnL || [];
-    const topMoneyDigits = data?.moneyDigits !== undefined && Number.isFinite(Number(data.moneyDigits))
-      ? Number(data.moneyDigits)
-      : undefined;
-    return list.map((item: any) => ({
-      positionId: Number(item.positionId),
-      grossUnrealizedPnL: Number(item.grossUnrealizedPnL ?? 0),
-      netUnrealizedPnL: Number(item.netUnrealizedPnL ?? 0),
-      moneyDigits: item.moneyDigits !== undefined && Number.isFinite(Number(item.moneyDigits))
-        ? Number(item.moneyDigits)
-        : topMoneyDigits,
-    }));
+    return mapPositionUnrealizedPnL(data);
   } catch {
     return [];
   }
@@ -965,6 +995,45 @@ export async function getReconcileSnapshot(
   return {
     positions: mapReconcilePositions(data, pnlList),
     orders: mapReconcileOrders(data),
+  };
+}
+
+export interface CtraderLiveSnapshotPayload {
+  trader: any | null;
+  positions: CtraderPosition[];
+  orders: CtraderOrder[];
+}
+
+/**
+ * One-request live refresh: the backend `snapshot` action multiplexes
+ * TRADER_REQ + RECONCILE_REQ + GET_POSITION_UNREALIZED_PNL_REQ over a single
+ * broker session, collapsing what used to be 3-4 full HTTP/WebSocket round
+ * trips into one. Seeds the reconcile cache so immediate follow-up reads
+ * (positions/orders) reuse the same payload.
+ */
+export async function fetchCtraderLiveSnapshot(
+  ctidTraderAccountId: number,
+  isDemo: boolean = true
+): Promise<CtraderLiveSnapshotPayload> {
+  const generation = reconcileGeneration;
+  const data = await ctraderApiRequest({
+    action: 'snapshot',
+    ctidTraderAccountId,
+    isDemo,
+  });
+  const reconcile = data?.reconcile ?? null;
+  if (reconcile && generation === reconcileGeneration) {
+    reconcileCache.set(reconcileKey(ctidTraderAccountId, isDemo), {
+      at: Date.now(),
+      data: reconcile,
+    });
+  }
+  const pnlList = mapPositionUnrealizedPnL(data?.positionUnrealizedPnL);
+  const rawTrader = data?.trader ?? null;
+  return {
+    trader: rawTrader ? normalizeTrader({ trader: rawTrader }) : null,
+    positions: mapReconcilePositions(reconcile, pnlList),
+    orders: mapReconcileOrders(reconcile),
   };
 }
 
@@ -1437,13 +1506,15 @@ export async function getCtidProfile(): Promise<any> {
   return data.profile;
 }
 
-export async function getTrader(ctidTraderAccountId: number, isDemo: boolean = true): Promise<any> {
-  const data = await authenticatedRequest(ctidTraderAccountId, PT.TRADER_REQ, {
-    ctidTraderAccountId,
-  }, isDemo, { allowEnvironmentFallback: true });
-  // ProtoOA monetary fields scale by moneyDigits (default 2) — normalize once
-  // at the boundary so every consumer sees account-currency units.
-  const trader = data.trader || {};
+/**
+ * ProtoOA monetary fields scale by moneyDigits (default 2) — normalize once
+ * at the boundary so every consumer sees account-currency units. Accepts
+ * either a raw TRADER_RES payload (`{ trader }`) or the inner trader object.
+ */
+export function normalizeTrader(data: any): any {
+  const trader = data && typeof data === 'object' && 'trader' in data
+    ? (data.trader ?? {})
+    : (data ?? {});
   const moneyDivisor = moneyDivisorFor(trader.moneyDigits);
   return {
     ...trader,
@@ -1451,6 +1522,13 @@ export async function getTrader(ctidTraderAccountId: number, isDemo: boolean = t
     equity: trader.equity !== undefined ? Number(trader.equity) / moneyDivisor : undefined,
     margin: trader.margin !== undefined ? Number(trader.margin) / moneyDivisor : undefined,
   };
+}
+
+export async function getTrader(ctidTraderAccountId: number, isDemo: boolean = true): Promise<any> {
+  const data = await authenticatedRequest(ctidTraderAccountId, PT.TRADER_REQ, {
+    ctidTraderAccountId,
+  }, isDemo, { allowEnvironmentFallback: true });
+  return normalizeTrader(data);
 }
 
 export async function getPendingOrders(ctidTraderAccountId: number, isDemo: boolean = true): Promise<CtraderOrder[]> {

@@ -6,7 +6,12 @@ import { requestCtraderAutoSync } from '../../hooks/useCtraderAutoSync';
 import { calculateLivePositionProfit } from '../../lib/ctraderPnl';
 import { notifyPositionClosed, notifyPositionModified, notifyMarginWarning, handleExecutionFailure } from '../../lib/tradingNotifications';
 import type { CtraderQuoteSymbol } from '../../hooks/useCtraderSymbols';
-import { refreshCtraderLive, useCtraderLive } from '../../lib/ctraderLiveStore';
+import {
+  optimisticAmendPosition,
+  optimisticClosePosition,
+  refreshCtraderLive,
+  useCtraderLive,
+} from '../../lib/ctraderLiveStore';
 
 interface CtraderAccountCardProps {
   ctidAccountId?: string | null;
@@ -54,11 +59,6 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
   const isLoading = numericAccountId !== null && live === null;
   const error = live?.error ?? null;
 
-  const refreshPositions = useCallback(async () => {
-    if (numericAccountId === null) return;
-    await refreshCtraderLive(numericAccountId, isDemo, true);
-  }, [numericAccountId, isDemo]);
-
   const handleClosePosition = useCallback(
     async (pos: any) => {
       if (numericAccountId === null) throw new Error('No cTrader account selected.');
@@ -69,9 +69,16 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
         handleExecutionFailure(err, { symbol: sName });
         throw err;
       }
+      const posId = Number(pos.positionId);
+      if (!Number.isFinite(posId) || posId <= 0) {
+        // Optimistic placeholder not yet confirmed by the broker.
+        await refreshCtraderLive(numericAccountId, isDemo, true);
+        return;
+      }
+      const rollback = optimisticClosePosition(numericAccountId, isDemo, posId, vol);
       try {
         const svc = await import('../../services/ctraderService');
-        await svc.closePosition(numericAccountId, Number(pos.positionId), vol, isDemo);
+        await svc.closePosition(numericAccountId, posId, vol, isDemo);
         // Pull the journal auto-sync forward so the closed trade shows in
         // Trade History within seconds (debounced with the ws event path).
         requestCtraderAutoSync(1500);
@@ -84,35 +91,44 @@ export const CtraderAccountCard: React.FC<CtraderAccountCardProps> = ({
           volume: vol,
           pnl: closedPnl,
         });
-        await refreshPositions();
+        void refreshCtraderLive(numericAccountId, isDemo, true).catch(() => {});
       } catch (e: any) {
+        rollback();
         handleExecutionFailure(e, { symbol: sName });
         throw e;
       }
     },
-    [numericAccountId, isDemo, refreshPositions, symbols]
+    [numericAccountId, isDemo, symbols]
   );
 
   const handleSaveSltp = useCallback(
     async (pos: any, stopLoss?: number, takeProfit?: number) => {
       if (numericAccountId === null) throw new Error('No cTrader account selected.');
       const sName = symbolNameFor(pos, symbols);
+      const posId = Number(pos.positionId);
+      if (!Number.isFinite(posId) || posId <= 0) {
+        // Optimistic placeholder not confirmed by the broker yet.
+        await refreshCtraderLive(numericAccountId, isDemo, true);
+        throw new Error('Position is still syncing — try again in a moment.');
+      }
+      const rollback = optimisticAmendPosition(numericAccountId, isDemo, posId, { stopLoss, takeProfit });
       try {
         const svc = await import('../../services/ctraderService');
-        await svc.amendPositionSltp(numericAccountId, Number(pos.positionId), { stopLoss, takeProfit, isDemo });
+        await svc.amendPositionSltp(numericAccountId, posId, { stopLoss, takeProfit, isDemo });
         notifyPositionModified({
           symbol: sName,
           positionId: pos.positionId,
           stopLoss,
           takeProfit,
         });
-        await refreshPositions();
+        void refreshCtraderLive(numericAccountId, isDemo, true).catch(() => {});
       } catch (e: any) {
+        rollback();
         handleExecutionFailure(e, { symbol: sName });
         throw e;
       }
     },
-    [numericAccountId, isDemo, refreshPositions, symbols]
+    [numericAccountId, isDemo, symbols]
   );
 
   const heldKey = useMemo(

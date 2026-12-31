@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Lock, Search, X } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { ChevronDown, Lock, OctagonX, Search, X } from 'lucide-react';
 import ConfirmationModal from '../ConfirmationModal';
 import { WidgetHelpDrawer } from '../ui/WidgetHelpDrawer';
 import { useCtraderSymbols } from '../../hooks/useCtraderSymbols';
@@ -26,6 +27,16 @@ import {
   type PortfolioLocks,
 } from '../../lib/tradingLocks';
 import {
+  formatExtendedValue,
+  isExtendedLoosen,
+  LOCK_CATALOG,
+  LOCK_PRESETS,
+  LOCK_SECTIONS,
+  type ExtendedLockState,
+  type LockDefinition,
+  type LockPresetId,
+} from '../../lib/tradingLocksCatalog';
+import {
   ensureTradingNotificationPermission,
   notifyElapsedLockChanges,
   syncNativeLockChangeNotifications,
@@ -38,40 +49,14 @@ interface TradingLocksProps {
   timezone?: string;
   onGoConnect?: () => void;
   helpSignal?: number;
-  /** Called once the incoming helpSignal has opened the help drawer, so the parent can reset it. */
   onHelpHandled?: () => void;
 }
 
-type RuleKey = 'pairWhitelist' | 'maxTrades' | 'lotGuard';
-
-const RULE_NAMES: Record<RuleKey, string> = {
-  pairWhitelist: 'Allowed pairs',
-  maxTrades: 'Max trades per day',
-  lotGuard: 'Lot size limits',
-};
-
-const ctraderPortfolios = (portfolios: Portfolio[]): Portfolio[] =>
-  (portfolios || []).filter((p) => (p.source || 'manual') === 'ctrader' && !p.isArchived);
-
-const cleanDecimal = (text: string): string => {
-  const parts = text.replace(/[^0-9.]/g, '').split('.');
-  return parts.length > 2 ? `${parts[0]}.${parts.slice(1).join('')}` : parts.join('.');
-};
-
-const parseDecimal = (raw: string): number | undefined => {
-  const trimmed = raw.trim();
-  if (trimmed === '' || trimmed === '.') return undefined;
-  const n = Number(trimmed);
-  return Number.isFinite(n) ? n : undefined;
-};
-
-const lotRangeError = (min: number | undefined, max: number | undefined, requireOne: boolean): string | null => {
-  if (min !== undefined && (min <= 0 || min > 100)) return 'Each lot limit must be above 0 and at most 100.';
-  if (max !== undefined && (max <= 0 || max > 100)) return 'Each lot limit must be above 0 and at most 100.';
-  if (min !== undefined && max !== undefined && min > max) return 'Min lots can’t be above max lots.';
-  if (requireOne && min === undefined && max === undefined) return 'Enter a min and/or max lot size.';
-  return null;
-};
+const eligiblePortfolios = (portfolios: Portfolio[]): Portfolio[] =>
+  (portfolios || []).filter((p) => {
+    const src = p.source || 'manual';
+    return (src === 'ctrader' || src === 'agent') && !p.isArchived;
+  });
 
 const Toggle: React.FC<{
   on: boolean;
@@ -82,7 +67,8 @@ const Toggle: React.FC<{
 }> = ({ on, cooling = false, onFlip, label, disabled = false }) => (
   <button
     type="button"
-    onClick={() => {
+    onClick={(e) => {
+      e.stopPropagation();
       if (disabled) return;
       try {
         haptic.selection();
@@ -138,11 +124,18 @@ const CountdownLine: React.FC<{ requestedAt: string | null | undefined; label: s
   }, [requestedAt]);
   if (!requestedAt || unlockMsRemaining(requestedAt) <= 0) return null;
   return (
-    <div className="mt-2 flex items-center justify-between gap-2 px-1">
+    <div className="mt-2 flex items-center justify-between gap-2 px-0.5">
       <p className="text-[11px] font-bold text-amber-300 tabular-nums">
         {label} {formatUnlockCountdown(requestedAt)}
       </p>
-      <button type="button" onClick={onCancel} className="text-[11px] font-black text-amber-200 underline active:scale-95">
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onCancel();
+        }}
+        className="text-[11px] font-black text-amber-200 underline active:scale-95"
+      >
         Cancel
       </button>
     </div>
@@ -156,13 +149,10 @@ const TradingLocksHeader: React.FC = () => (
   </div>
 );
 
-type ConfirmState = { kind: 'off' | 'keep'; key: RuleKey } | null;
-
 /**
- * Per-portfolio trading locks: pair whitelist, max trades/day, lot guard.
- * Disabling an active rule starts a 24h cooling countdown instead of
- * unlocking immediately. Loosening an active rule also waits 24h, while
- * tightening applies now. Closes and SL/TP edits are never gated.
+ * Per-portfolio trading locks using the classic flat card design,
+ * keeping all 29 locks, presets, kill switch, 24h cooling countdowns,
+ * and bottom-sheet editors.
  */
 export const TradingLocks: React.FC<TradingLocksProps> = ({
   portfolios,
@@ -181,25 +171,45 @@ export const TradingLocks: React.FC<TradingLocksProps> = ({
     }
   }, [helpSignal, onHelpHandled]);
 
-  const options = useMemo(() => ctraderPortfolios(portfolios), [portfolios]);
-  const [selectedPid, setSelectedPid] = useState<string | null>(activePortfolioId ?? options[0]?.id ?? null);
+  const options = useMemo(() => eligiblePortfolios(portfolios), [portfolios]);
+  const [selectedPid, setSelectedPid] = useState<string | null>(
+    activePortfolioId && options.some((p) => p.id === activePortfolioId)
+      ? activePortfolioId
+      : options[0]?.id ?? null
+  );
   useEffect(() => {
     if (options.length === 0) {
       if (selectedPid) setSelectedPid(null);
       return;
     }
     if (!selectedPid || !options.some((p) => p.id === selectedPid)) {
-      setSelectedPid(activePortfolioId ?? options[0]?.id ?? null);
+      setSelectedPid(
+        activePortfolioId && options.some((p) => p.id === activePortfolioId)
+          ? activePortfolioId
+          : options[0]?.id ?? null
+      );
     }
   }, [activePortfolioId, options, selectedPid]);
+
+  const selectedPortfolio = useMemo(
+    () => options.find((p) => p.id === selectedPid) || null,
+    [options, selectedPid]
+  );
+  const isAgentPortfolio = selectedPortfolio?.source === 'agent';
 
   const [locks, setLocks] = useState<PortfolioLocks>(() => readPortfolioLocks(selectedPid));
   const { addToast } = useToast();
   const [syncFailed, setSyncFailed] = useState(false);
   const syncSeq = useRef(0);
-  // Bumped on every local edit so an in-flight cloud load can never clobber
-  // (or push a stale copy over) a change the user just made.
   const persistSeq = useRef(0);
+
+  const [editingLockId, setEditingLockId] = useState<string | null>(null);
+  const [killConfirmOpen, setKillConfirmOpen] = useState(false);
+  const [openSections, setOpenSections] = useState<Record<string, boolean>>({});
+  const [symbolQuery, setSymbolQuery] = useState('');
+  const [draftVal, setDraftVal] = useState<any>(null);
+  const [draftMinLots, setDraftMinLots] = useState('');
+  const [draftMaxLots, setDraftMaxLots] = useState('');
 
   const saveToCloud = useCallback(async (pid: string, next: PortfolioLocks) => {
     const seq = ++syncSeq.current;
@@ -208,8 +218,6 @@ export const TradingLocks: React.FC<TradingLocksProps> = ({
       const serverTs = await m.dataService.savePortfolioLocks(pid, next);
       if (seq === syncSeq.current) {
         setSyncFailed(false);
-        // Adopt server time so a skewed device clock cannot shadow newer
-        // cloud locks in future merges.
         if (serverTs) writePortfolioLocks(pid, next, serverTs);
       }
     } catch {
@@ -224,11 +232,15 @@ export const TradingLocks: React.FC<TradingLocksProps> = ({
       const stamped = { ...next, updatedAt: new Date().toISOString() };
       setLocks(stamped);
       writePortfolioLocks(selectedPid, stamped);
-      const active = isRuleActive(stamped.pairWhitelist) || isRuleActive(stamped.maxTrades) || isRuleActive(stamped.lotGuard);
-      if (active) {
-        // Ask once when locks are enabled, then schedule any pending native
-        // alert only after the permission prompt has settled.
-        void ensureTradingNotificationPermission().then(() => syncNativeLockChangeNotifications(selectedPid, stamped));
+      const anyActive =
+        isRuleActive(stamped.pairWhitelist) ||
+        isRuleActive(stamped.maxTrades) ||
+        isRuleActive(stamped.lotGuard) ||
+        Object.values(stamped.extended || {}).some((e) => e && isRuleActive(e));
+      if (anyActive) {
+        void ensureTradingNotificationPermission().then(() =>
+          syncNativeLockChangeNotifications(selectedPid, stamped)
+        );
       } else {
         syncNativeLockChangeNotifications(selectedPid, stamped);
       }
@@ -237,7 +249,6 @@ export const TradingLocks: React.FC<TradingLocksProps> = ({
     [selectedPid, saveToCloud]
   );
 
-  // Load cloud first, fall back to the local cache, and keep the newest copy.
   useEffect(() => {
     let alive = true;
     setSyncFailed(false);
@@ -247,8 +258,6 @@ export const TradingLocks: React.FC<TradingLocksProps> = ({
         alive = false;
       };
     }
-    // Apply any 24h pending loosening before reading, so the UI reflects the
-    // new limits and the user gets exactly one "now active" notification.
     notifyElapsedLockChanges(selectedPid, addToast);
     const local = readPortfolioLocks(selectedPid);
     syncNativeLockChangeNotifications(selectedPid, local);
@@ -266,41 +275,7 @@ export const TradingLocks: React.FC<TradingLocksProps> = ({
     return () => {
       alive = false;
     };
-  }, [addToast, selectedPid, saveToCloud]);
-
-  // Merge elapsed pending changes / expiring cooling counts while mounted.
-  useEffect(() => {
-    if (!selectedPid) return;
-    const now = Date.now();
-    const waits: number[] = [];
-    for (const rule of [locks.pairWhitelist, locks.maxTrades, locks.lotGuard]) {
-      if (rule.unlockRequestedAt) {
-        const ms = unlockMsRemaining(rule.unlockRequestedAt, now);
-        if (ms > 0) waits.push(ms);
-      }
-      if (rule.pendingChange?.requestedAt) {
-        const ms = unlockMsRemaining(rule.pendingChange.requestedAt, now);
-        if (ms > 0) waits.push(ms);
-      }
-    }
-    if (waits.length === 0) return;
-    const id = window.setTimeout(() => {
-      // Announce (once) any pending loosening that just became effective,
-      // then refresh the state from the normalized cache.
-      notifyElapsedLockChanges(selectedPid, addToast);
-      const normalized = readPortfolioLocks(selectedPid);
-      if (JSON.stringify(normalized) !== JSON.stringify(locks)) {
-        persistSeq.current += 1;
-        setLocks(normalized);
-        writePortfolioLocks(selectedPid, normalized);
-        syncNativeLockChangeNotifications(selectedPid, normalized);
-        // Keep the server-side mirror current when a cooling countdown or a
-        // pending loosening lands while this screen is open.
-        void saveToCloud(selectedPid, normalized);
-      }
-    }, Math.min(...waits) + 50);
-    return () => window.clearTimeout(id);
-  }, [addToast, locks, selectedPid, saveToCloud]);
+  }, [addToast, selectedPid]);
 
   const accountId = selectedPid ? resolveCtraderAccountId(selectedPid) : null;
   const { symbols, isLoading: symbolsLoading, isDemo } = useCtraderSymbols(accountId);
@@ -336,187 +311,277 @@ export const TradingLocks: React.FC<TradingLocksProps> = ({
     };
   }, [selectedPid, timezone]);
 
-  const [query, setQuery] = useState('');
-  // Pair picker visibility: once pairs are chosen the long select list
-  // collapses away and the card shows just the selected pairs.
-  const [pairPickerOpen, setPairPickerOpen] = useState(false);
-  // Same collapse pattern for the numeric editors: chosen values display
-  // read-only, inputs only open for editing.
-  const [maxEditOpen, setMaxEditOpen] = useState(false);
-  const [lotEditOpen, setLotEditOpen] = useState(false);
-  const [confirm, setConfirm] = useState<ConfirmState>(null);
-  useEffect(() => {
-    setPairPickerOpen(false);
-    setMaxEditOpen(false);
-    setLotEditOpen(false);
-    setQuery('');
-    setConfirm(null);
-  }, [selectedPid]);
+  const todayStats = useMemo(
+    () => (selectedPid ? readLockStats(selectedPid, dayKeyInTz(Date.now(), timezone)) : { blocks: 0, fills: 0 }),
+    [selectedPid, timezone, locks]
+  );
+  const blocksToday = Math.max(todayStats.blocks, serverBlocks ?? 0);
 
-  // Raw text for the numeric inputs: the field shows exactly what is typed
-  // (so "0.01" is typeable) while the parsed number commits on Done.
-  const [minRaw, setMinRaw] = useState('');
-  const [maxRaw, setMaxRaw] = useState('');
-  const [maxTradesRaw, setMaxTradesRaw] = useState('');
+  const visibleCatalog = useMemo(
+    () => LOCK_CATALOG.filter((d) => isAgentPortfolio || !d.agentOnly),
+    [isAgentPortfolio]
+  );
 
-  const openLotEditor = () => {
-    setMinRaw(locks.lotGuard.minLots !== undefined ? String(locks.lotGuard.minLots) : '');
-    setMaxRaw(locks.lotGuard.maxLots !== undefined ? String(locks.lotGuard.maxLots) : '');
-    setLotEditOpen(true);
-  };
+  const isDefActive = useCallback(
+    (def: LockDefinition): boolean => {
+      if (def.id === 'pairWhitelist') return isRuleActive(locks.pairWhitelist);
+      if (def.id === 'maxTrades') return isRuleActive(locks.maxTrades);
+      if (def.id === 'lotGuard') return isRuleActive(locks.lotGuard);
+      const ext = locks.extended?.[def.id];
+      return Boolean(ext && isRuleActive(ext));
+    },
+    [locks]
+  );
 
-  const openMaxTradesEditor = () => {
-    setMaxTradesRaw(String(locks.maxTrades.maxPerDay || 2));
-    setMaxEditOpen(true);
-  };
-
-  const selectedMin = parseDecimal(minRaw);
-  const selectedMax = parseDecimal(maxRaw);
-  const lotError = lotRangeError(selectedMin, selectedMax, !isRuleActive(locks.lotGuard));
-  const storedLotError = lotRangeError(locks.lotGuard.minLots, locks.lotGuard.maxLots, false);
-
-  const maxTradesValue = Number(maxTradesRaw);
-  const maxTradesError =
-    maxTradesRaw.trim() === ''
-      ? 'Enter a limit between 1 and 50.'
-      : !/^\d+$/.test(maxTradesRaw.trim()) || !Number.isFinite(maxTradesValue) || maxTradesValue < 1 || maxTradesValue > 50
-        ? 'Limit must be a whole number from 1 to 50.'
-        : null;
-
-  const commitMaxTrades = () => {
-    if (maxTradesError) return;
-    const wasOff = !isRuleActive(locks.maxTrades);
-    let nextRule = editMaxTrades(locks.maxTrades, Math.floor(maxTradesValue));
-    if (wasOff) nextRule = { ...nextRule, enabled: true, unlockRequestedAt: null, pendingChange: null };
-    persist({ ...locks, maxTrades: nextRule });
-    setMaxEditOpen(false);
-  };
-
-  const commitLots = () => {
-    if (lotError) return;
-    const wasOff = !isRuleActive(locks.lotGuard);
-    const desired: { minLots?: number | null; maxLots?: number | null } = {};
-    if (selectedMin !== locks.lotGuard.minLots) desired.minLots = selectedMin ?? null;
-    if (selectedMax !== locks.lotGuard.maxLots) desired.maxLots = selectedMax ?? null;
-    if (Object.keys(desired).length === 0) {
-      if (wasOff) {
-        persist({ ...locks, lotGuard: { ...locks.lotGuard, enabled: true, unlockRequestedAt: null, pendingChange: null } });
+  const getDefCooling = useCallback(
+    (def: LockDefinition): { unlockAt?: string | null; pendingAt?: string | null } => {
+      if (def.id === 'pairWhitelist') {
+        return {
+          unlockAt: locks.pairWhitelist.unlockRequestedAt,
+          pendingAt: locks.pairWhitelist.pendingChange?.requestedAt,
+        };
       }
-      setLotEditOpen(false);
-      return;
-    }
-    let nextRule = editLotGuard(locks.lotGuard, desired);
-    if (wasOff) nextRule = { ...nextRule, enabled: true, unlockRequestedAt: null, pendingChange: null };
-    persist({ ...locks, lotGuard: nextRule });
-    setLotEditOpen(false);
-  };
-
-  const filteredSymbols = useMemo(() => {
-    const q = query.trim().toUpperCase();
-    const list = q ? symbols.filter((s) => s.symbolName.toUpperCase().includes(q)) : symbols;
-    return list.slice(0, 60);
-  }, [symbols, query]);
-
-  const stats = selectedPid ? readLockStats(selectedPid, dayKeyInTz(Date.now(), timezone)) : { blocks: 0, fills: 0 };
-  // Server rows (agent/proxy enforcement) and this device's client-gated
-  // blocks are disjoint events — sum them instead of masking local blocks
-  // whenever the server query succeeds with 0.
-  const blocksToday = (serverBlocks ?? 0) + stats.blocks;
-
-  const selectedPortfolio = options.find((p) => p.id === selectedPid) ?? null;
-
-  const flip = (key: RuleKey) => {
-    const rule = locks[key] as { enabled: boolean; unlockRequestedAt: string | null };
-    const active = isRuleActive(rule);
-    if (!active) {
-      // Max trades is a visible choice: open the editor (prefilled with 2)
-      // instead of silently enabling a default. A second tap backs out.
-      if (key === 'maxTrades') {
-        if (maxEditOpen) {
-          setMaxEditOpen(false);
-          return;
-        }
-        openMaxTradesEditor();
-        return;
+      if (def.id === 'maxTrades') {
+        return {
+          unlockAt: locks.maxTrades.unlockRequestedAt,
+          pendingAt: locks.maxTrades.pendingChange?.requestedAt,
+        };
       }
-      // Guards: never enable a lock that would block 100% of trading —
-      // open the editor instead so the missing setup can be completed.
-      if (key === 'pairWhitelist' && locks.pairWhitelist.symbolIds.length === 0) {
-        if (pairPickerOpen) {
-          setPairPickerOpen(false);
-          return;
-        }
-        setPairPickerOpen(true);
-        addToast({ type: 'info', title: 'Select pairs first', message: 'Tick at least 1 pair below, then switch the lock on.', duration: 4000 });
-        return;
+      if (def.id === 'lotGuard') {
+        return {
+          unlockAt: locks.lotGuard.unlockRequestedAt,
+          pendingAt: locks.lotGuard.pendingChange?.requestedAt,
+        };
       }
-      if (key === 'lotGuard') {
-        if (lotEditOpen) {
-          setLotEditOpen(false);
-          return;
-        }
-        if (locks.lotGuard.minLots === undefined && locks.lotGuard.maxLots === undefined) {
-          openLotEditor();
-          addToast({ type: 'info', title: 'Set a limit first', message: 'Enter a min and/or max lot size below, then switch the lock on.', duration: 4000 });
-          return;
-        }
-        if (storedLotError) {
-          openLotEditor();
-          addToast({ type: 'error', title: 'Fix the lot limits', message: storedLotError, duration: 4000 });
-          return;
-        }
+      const ext = locks.extended?.[def.id];
+      return {
+        unlockAt: ext?.unlockRequestedAt,
+        pendingAt: ext?.pendingChange?.requestedAt,
+      };
+    },
+    [locks]
+  );
+
+  const getDefSummary = useCallback(
+    (def: LockDefinition): string => {
+      if (def.id === 'pairWhitelist') {
+        const ids = locks.pairWhitelist.symbolIds || [];
+        return ids.length ? `${pairCountLabel(ids.length)} · others locked` : 'Trade any pair';
       }
-      persist({ ...locks, [key]: { ...locks[key], enabled: true, unlockRequestedAt: null, pendingChange: null } } as PortfolioLocks);
-      if (key === 'pairWhitelist') setPairPickerOpen(false);
-      if (key === 'lotGuard') setLotEditOpen(false);
-      return;
-    }
+      if (def.id === 'maxTrades') {
+        const base = `${locks.maxTrades.maxPerDay} per day`;
+        return fillsToday !== null ? `${base} · ${fillsToday} used` : base;
+      }
+      if (def.id === 'lotGuard') {
+        const { minLots, maxLots } = locks.lotGuard;
+        if (minLots !== undefined && maxLots !== undefined) return `${minLots}–${maxLots} lots`;
+        if (maxLots !== undefined) return `Max ${maxLots} lots`;
+        if (minLots !== undefined) return `Min ${minLots} lots`;
+        return 'Any size';
+      }
+      const ext = locks.extended?.[def.id];
+      const val = ext?.value ?? def.defaultValue;
+      return formatExtendedValue(def, val);
+    },
+    [locks, fillsToday]
+  );
 
-    if (rule.unlockRequestedAt) {
-      setConfirm({ kind: 'keep', key });
-    } else {
-      setConfirm({ kind: 'off', key });
-    }
-  };
-
-  const applyConfirm = () => {
-    if (!confirm) return;
-    const key = confirm.key;
-    if (confirm.kind === 'off') {
-      persist({ ...locks, [key]: requestUnlock({ ...locks[key] }) } as PortfolioLocks);
-      setPairPickerOpen(false);
-      setMaxEditOpen(false);
-      setLotEditOpen(false);
-    } else {
-      persist({ ...locks, [key]: cancelUnlockRequest({ ...locks[key] }) } as PortfolioLocks);
-    }
-    setConfirm(null);
-  };
-
-  const currentPairIds = locks.pairWhitelist.symbolIds.map(Number);
-  const pendingPair = locks.pairWhitelist.pendingChange;
-  const displayPairIds = pendingPair && Array.isArray(pendingPair.value?.symbolIds)
-    ? pendingPair.value.symbolIds.map(Number)
-    : currentPairIds;
-  const displayPairNames = { ...locks.pairWhitelist.symbolNames, ...(pendingPair?.value?.symbolNames || {}) };
-
-  const toggleSymbol = (id: number, name: string) => {
+  const applyPreset = (presetId: LockPresetId) => {
     try {
       haptic.selection();
     } catch {}
-    const numericId = Number(id);
-    const active = isRuleActive(locks.pairWhitelist);
-    const has = displayPairIds.includes(numericId);
-    if (has && active && currentPairIds.includes(numericId) && currentPairIds.length === 1) {
-      addToast({ type: 'info', title: 'Keep one pair', message: 'At least one pair must stay allowed while the lock is on.', duration: 4000 });
+    const preset = LOCK_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    if (presetId === 'off') {
+      const next: PortfolioLocks = {
+        ...locks,
+        preset: 'off',
+        pairWhitelist: locks.pairWhitelist.enabled ? requestUnlock(locks.pairWhitelist) : locks.pairWhitelist,
+        maxTrades: locks.maxTrades.enabled ? requestUnlock(locks.maxTrades) : locks.maxTrades,
+        lotGuard: locks.lotGuard.enabled ? requestUnlock(locks.lotGuard) : locks.lotGuard,
+        extended: Object.fromEntries(
+          Object.entries(locks.extended || {}).map(([k, v]) => [
+            k,
+            v.enabled ? { ...v, unlockRequestedAt: v.unlockRequestedAt || new Date().toISOString() } : v,
+          ])
+        ),
+      };
+      persist(next);
+      addToast({ type: 'info', title: 'Locks cooling down', message: 'Active locks turn off after 24h.' });
       return;
     }
-    const nextIds = has ? displayPairIds.filter((x) => x !== numericId) : [...displayPairIds, numericId];
-    const names = { ...displayPairNames };
-    if (has) delete names[numericId];
-    else names[numericId] = name;
-    const nextRule = editPairWhitelist(locks.pairWhitelist, { symbolIds: nextIds, symbolNames: names });
-    persist({ ...locks, pairWhitelist: nextRule });
+
+    const nextExtended: Record<string, ExtendedLockState> = { ...(locks.extended || {}) };
+    for (const [k, val] of Object.entries(preset.extended)) {
+      nextExtended[k] = { enabled: true, value: val, unlockRequestedAt: null, pendingChange: null };
+    }
+    const next: PortfolioLocks = {
+      ...locks,
+      preset: presetId,
+      maxTrades: preset.maxTrades
+        ? { ...editMaxTrades(locks.maxTrades, preset.maxTrades), enabled: true, unlockRequestedAt: null }
+        : locks.maxTrades,
+      lotGuard: preset.maxLots
+        ? { ...editLotGuard(locks.lotGuard, { maxLots: preset.maxLots }), enabled: true, unlockRequestedAt: null }
+        : locks.lotGuard,
+      extended: nextExtended,
+    };
+    persist(next);
+    addToast({ type: 'success', title: `${preset.label} preset applied`, message: preset.description });
+  };
+
+  const toggleLock = (def: LockDefinition) => {
+    const active = isDefActive(def);
+    if (def.id === 'pairWhitelist') {
+      const nextRule = active
+        ? requestUnlock(locks.pairWhitelist)
+        : { ...locks.pairWhitelist, enabled: true, unlockRequestedAt: null };
+      persist({ ...locks, preset: 'custom', pairWhitelist: nextRule });
+      return;
+    }
+    if (def.id === 'maxTrades') {
+      const nextRule = active
+        ? requestUnlock(locks.maxTrades)
+        : { ...locks.maxTrades, enabled: true, unlockRequestedAt: null };
+      persist({ ...locks, preset: 'custom', maxTrades: nextRule });
+      return;
+    }
+    if (def.id === 'lotGuard') {
+      const nextRule = active
+        ? requestUnlock(locks.lotGuard)
+        : { ...locks.lotGuard, enabled: true, unlockRequestedAt: null, maxLots: locks.lotGuard.maxLots ?? 1.0 };
+      persist({ ...locks, preset: 'custom', lotGuard: nextRule });
+      return;
+    }
+    const cur = locks.extended?.[def.id];
+    const nextExt: ExtendedLockState = active
+      ? {
+          enabled: true,
+          value: cur?.value ?? def.defaultValue,
+          unlockRequestedAt: cur?.unlockRequestedAt || new Date().toISOString(),
+          pendingChange: null,
+        }
+      : {
+          enabled: true,
+          value: cur?.value ?? def.defaultValue,
+          unlockRequestedAt: null,
+          pendingChange: null,
+        };
+    persist({
+      ...locks,
+      preset: 'custom',
+      extended: { ...(locks.extended || {}), [def.id]: nextExt },
+    });
+  };
+
+  const undoCooling = (def: LockDefinition, kind: 'unlock' | 'pending') => {
+    if (def.id === 'pairWhitelist') {
+      const nextRule = kind === 'unlock' ? cancelUnlockRequest(locks.pairWhitelist) : cancelPendingChange(locks.pairWhitelist);
+      persist({ ...locks, pairWhitelist: nextRule });
+      return;
+    }
+    if (def.id === 'maxTrades') {
+      const nextRule = kind === 'unlock' ? cancelUnlockRequest(locks.maxTrades) : cancelPendingChange(locks.maxTrades);
+      persist({ ...locks, maxTrades: nextRule });
+      return;
+    }
+    if (def.id === 'lotGuard') {
+      const nextRule = kind === 'unlock' ? cancelUnlockRequest(locks.lotGuard) : cancelPendingChange(locks.lotGuard);
+      persist({ ...locks, lotGuard: nextRule });
+      return;
+    }
+    const cur = locks.extended?.[def.id];
+    if (!cur) return;
+    const nextExt: ExtendedLockState =
+      kind === 'unlock' ? { ...cur, unlockRequestedAt: null } : { ...cur, pendingChange: null };
+    persist({ ...locks, extended: { ...(locks.extended || {}), [def.id]: nextExt } });
+  };
+
+  const openEditor = (def: LockDefinition) => {
+    setEditingLockId(def.id);
+    setSymbolQuery('');
+    if (def.id === 'lotGuard') {
+      setDraftMinLots(locks.lotGuard.minLots !== undefined ? String(locks.lotGuard.minLots) : '');
+      setDraftMaxLots(locks.lotGuard.maxLots !== undefined ? String(locks.lotGuard.maxLots) : '');
+      return;
+    }
+    if (def.id === 'maxTrades') {
+      setDraftVal(locks.maxTrades.maxPerDay || 2);
+      return;
+    }
+    if (def.id === 'pairWhitelist') {
+      setDraftVal([...(locks.pairWhitelist.symbolIds || [])]);
+      return;
+    }
+    setDraftVal(locks.extended?.[def.id]?.value ?? def.defaultValue);
+  };
+
+  const editingDef = useMemo(
+    () => LOCK_CATALOG.find((d) => d.id === editingLockId) || null,
+    [editingLockId]
+  );
+
+  const saveEditor = () => {
+    if (!editingDef) return;
+    if (editingDef.id === 'maxTrades') {
+      const num = Math.max(1, Math.min(50, Math.floor(Number(draftVal) || 1)));
+      const nextRule = editMaxTrades(locks.maxTrades, num);
+      persist({ ...locks, preset: 'custom', maxTrades: { ...nextRule, enabled: true, unlockRequestedAt: null } });
+      setEditingLockId(null);
+      return;
+    }
+    if (editingDef.id === 'lotGuard') {
+      const min = draftMinLots.trim() === '' ? null : Number(draftMinLots);
+      const max = draftMaxLots.trim() === '' ? null : Number(draftMaxLots);
+      const nextRule = editLotGuard(locks.lotGuard, { minLots: min, maxLots: max });
+      persist({ ...locks, preset: 'custom', lotGuard: { ...nextRule, enabled: true, unlockRequestedAt: null } });
+      setEditingLockId(null);
+      return;
+    }
+    if (editingDef.id === 'pairWhitelist') {
+      const ids: number[] = Array.isArray(draftVal) ? draftVal : [];
+      const names: Record<number, string> = {};
+      for (const s of symbols) {
+        if (ids.includes(s.symbolId)) names[s.symbolId] = s.symbolName;
+      }
+      const nextRule = editPairWhitelist(locks.pairWhitelist, ids, names);
+      persist({ ...locks, preset: 'custom', pairWhitelist: { ...nextRule, enabled: true, unlockRequestedAt: null } });
+      setEditingLockId(null);
+      return;
+    }
+    const cur = locks.extended?.[editingDef.id];
+    const wasActive = Boolean(cur && isRuleActive(cur));
+    if (wasActive && isExtendedLoosen(editingDef, cur?.value ?? editingDef.defaultValue, draftVal)) {
+      persist({
+        ...locks,
+        preset: 'custom',
+        extended: {
+          ...(locks.extended || {}),
+          [editingDef.id]: {
+            enabled: true,
+            value: cur?.value ?? editingDef.defaultValue,
+            unlockRequestedAt: cur?.unlockRequestedAt || null,
+            pendingChange: { value: draftVal, requestedAt: new Date().toISOString() },
+          },
+        },
+      });
+      addToast({ type: 'info', title: 'Loosening queued', message: 'Takes effect after 24 hours.' });
+    } else {
+      persist({
+        ...locks,
+        preset: 'custom',
+        extended: {
+          ...(locks.extended || {}),
+          [editingDef.id]: {
+            enabled: true,
+            value: draftVal,
+            unlockRequestedAt: null,
+            pendingChange: null,
+          },
+        },
+      });
+    }
+    setEditingLockId(null);
   };
 
   if (options.length === 0) {
@@ -524,7 +589,7 @@ export const TradingLocks: React.FC<TradingLocksProps> = ({
       <div className="mt-4">
         <TradingLocksHeader />
         <div className="p-4 rounded-2xl border bg-[#0a0a0a] border-zinc-800/80">
-          <p className="text-[12px] text-zinc-400">Locks need a connected cTrader portfolio.</p>
+          <p className="text-[12px] text-zinc-400">Locks need a connected cTrader or Agent portfolio.</p>
           <button
             type="button"
             onClick={() => {
@@ -548,21 +613,8 @@ export const TradingLocks: React.FC<TradingLocksProps> = ({
     );
   }
 
-  const wlActive = isRuleActive(locks.pairWhitelist);
-  const mtActive = isRuleActive(locks.maxTrades);
-  const lgActive = isRuleActive(locks.lotGuard);
-  const wlCooling = !!locks.pairWhitelist.unlockRequestedAt && unlockMsRemaining(locks.pairWhitelist.unlockRequestedAt) > 0;
-  const mtCooling = !!locks.maxTrades.unlockRequestedAt && unlockMsRemaining(locks.maxTrades.unlockRequestedAt) > 0;
-  const lgCooling = !!locks.lotGuard.unlockRequestedAt && unlockMsRemaining(locks.lotGuard.unlockRequestedAt) > 0;
-  const anyActive = wlActive || mtActive || lgActive;
-
   return (
-    <div className="mt-4">
-      <TradingLocksHeader />
-      <p className="text-[11px] text-zinc-500 px-1 mb-3 leading-relaxed">
-        Hard limits for this portfolio. Switching a lock off keeps it enforced for a 24h cooling countdown — closes and SL/TP edits always keep working.
-      </p>
-
+    <div className="mt-4 pb-6">
       {options.length > 1 && (
         <div className="mb-3">
           <label htmlFor="locks-portfolio" className="sr-only">
@@ -598,324 +650,386 @@ export const TradingLocks: React.FC<TradingLocksProps> = ({
         </div>
       )}
 
-      {/* Pair whitelist */}
-      <div className="p-4 rounded-2xl border bg-[#0a0a0a] border-zinc-800/80 mb-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            <p className="text-[13px] font-black text-white">Allowed pairs</p>
-            <p className="text-[11px] text-zinc-500 mt-0.5">
-              {wlActive ? `${pairCountLabel(currentPairIds.length)} · others locked` : 'Trade any pair'}
-            </p>
-          </div>
-          <Toggle on={wlActive} cooling={wlCooling} onFlip={() => flip('pairWhitelist')} label="Toggle allowed pairs lock" />
-        </div>
-        {(locks.pairWhitelist.enabled || pairPickerOpen) && (
-          <div className="mt-3">
-            {/* Chosen pairs — pending additions show amber until they apply. */}
-            {displayPairIds.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 mb-2">
-                {displayPairIds.map((id) => {
-                  const pendingOnly = !currentPairIds.includes(id) && wlActive;
-                  const name =
-                    displayPairNames[Number(id)] ||
-                    symbols.find((s) => Number(s.symbolId) === Number(id))?.symbolName ||
-                    `#${id}`;
-                  const canRemove = !(wlActive && currentPairIds.includes(id) && currentPairIds.length === 1);
-                  return (
-                    <span
-                      key={id}
-                      className={`inline-flex items-center gap-1 pl-2.5 pr-1.5 py-1.5 rounded-lg text-[12px] font-bold ${
-                        pendingOnly ? 'bg-amber-500/15 text-amber-300' : 'bg-[#FF4F01]/15 text-[#FF4F01]'
-                      }`}
-                    >
-                      {name}
-                      <button
-                        type="button"
-                        onClick={() => toggleSymbol(Number(id), name)}
-                        disabled={!canRemove}
-                        aria-label={`Remove pair ${name}`}
-                        className={`w-5 h-5 rounded-md flex items-center justify-center active:scale-95 ${
-                          pendingOnly ? 'text-amber-300/70' : 'text-[#FF4F01]/70'
-                        } ${canRemove ? '' : 'opacity-30 cursor-not-allowed'}`}
-                      >
-                        <X size={12} />
-                      </button>
-                    </span>
-                  );
-                })}
-              </div>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                try {
-                  haptic.selection();
-                } catch {}
-                setPairPickerOpen((v) => !v);
-              }}
-              className="w-full h-10 rounded-lg border border-dashed border-zinc-700 text-zinc-300 text-[12px] font-bold active:scale-[0.99] transition-all mb-2"
+      {/* Section heading card accordions with classic flat lock cards inside */}
+      <div className="space-y-2.5">
+        {LOCK_SECTIONS.map((section) => {
+          const defs = visibleCatalog.filter((d) => d.section === section.id);
+          if (defs.length === 0) return null;
+          const sorted = [...defs].sort((a, b) => Number(isDefActive(b)) - Number(isDefActive(a)));
+          const activeCount = defs.filter((d) => isDefActive(d)).length;
+          const isOpen = Boolean(openSections[section.id]);
+
+          return (
+            <div
+              key={section.id}
+              className="rounded-2xl border bg-[#0a0a0a] border-zinc-800/80 overflow-hidden"
             >
-              {pairPickerOpen
-                ? 'Done'
-                : displayPairIds.length > 0
-                  ? `Edit pairs (${displayPairIds.length} selected)`
-                  : 'Select pairs'}
-            </button>
-            {pairPickerOpen && (
-              <>
-                <div className="relative mb-2">
-                  <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-600" />
-                  <input
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    placeholder="Search pairs…"
-                    aria-label="Search pairs"
-                    className="w-full h-10 rounded-lg border bg-[#000000] border-[#27272a] pl-8 pr-3 text-[12px] text-white placeholder:text-zinc-600 outline-none focus:border-[#FF4F01]"
+              <button
+                type="button"
+                aria-expanded={isOpen}
+                onClick={() => {
+                  try {
+                    haptic.selection();
+                  } catch {}
+                  setOpenSections((prev) => ({ ...prev, [section.id]: !prev[section.id] }));
+                }}
+                className="w-full px-4 py-3.5 flex items-center justify-between gap-2 text-left active:bg-zinc-900/60 transition-colors"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <p className="text-[11px] font-black uppercase tracking-widest text-zinc-200 truncate">
+                    {section.title}
+                  </p>
+                  <span
+                    className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md shrink-0 ${
+                      activeCount > 0
+                        ? 'bg-[#FF4F01]/15 text-[#FF4F01]'
+                        : 'bg-zinc-900 text-zinc-500'
+                    }`}
+                  >
+                    {activeCount > 0 ? `${activeCount} on` : `${defs.length}`}
+                  </span>
+                </div>
+                <ChevronDown
+                  size={16}
+                  className={`text-zinc-500 shrink-0 transition-transform duration-200 ${
+                    isOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {isOpen && (
+                <div className="px-2.5 pb-2.5 pt-1 space-y-2 border-t border-zinc-800/60">
+                  {sorted.map((def) => {
+                    const active = isDefActive(def);
+                    const cooling = getDefCooling(def);
+                    const isCoolingOff = Boolean(cooling.unlockAt && unlockMsRemaining(cooling.unlockAt) > 0);
+                    const isPendingLoosen = Boolean(cooling.pendingAt && unlockMsRemaining(cooling.pendingAt) > 0);
+
+                    return (
+                      <div
+                        key={def.id}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => openEditor(def)}
+                        onKeyDown={(e) => e.key === 'Enter' && openEditor(def)}
+                        className="p-3.5 rounded-xl border bg-black/50 border-zinc-800/80 active:border-zinc-700 cursor-pointer"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center flex-wrap gap-1.5">
+                              <p className="text-[13px] font-black text-white">{def.label}</p>
+                              {def.recommended && (
+                                <span className="text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-[#FF4F01]/15 text-[#FF4F01]">
+                                  Rec
+                                </span>
+                              )}
+                              {def.agentOnly && (
+                                <span className="text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">
+                                  Agent
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-zinc-500 mt-0.5">
+                              {active ? getDefSummary(def) : def.description}
+                            </p>
+                          </div>
+                          <Toggle
+                            on={active}
+                            cooling={isCoolingOff}
+                            onFlip={() => toggleLock(def)}
+                            label={`Toggle ${def.label}`}
+                          />
+                        </div>
+                        {isCoolingOff && cooling.unlockAt && (
+                          <CountdownLine
+                            requestedAt={cooling.unlockAt}
+                            label="Off in"
+                            onCancel={() => undoCooling(def, 'unlock')}
+                          />
+                        )}
+                        {!isCoolingOff && isPendingLoosen && cooling.pendingAt && (
+                          <CountdownLine
+                            requestedAt={cooling.pendingAt}
+                            label="Changes in"
+                            onCancel={() => undoCooling(def, 'pending')}
+                          />
+                        )}
+                        {blocksToday > 0 && active && def.id === 'pairWhitelist' && (
+                          <p className="mt-2 text-[11px] font-bold text-amber-300">
+                            Blocked {blocksToday} order{blocksToday === 1 ? '' : 's'} today
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Bottom-sheet editor */}
+      {editingDef &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="fixed inset-0 z-[270]">
+            <div
+              className="absolute inset-0 bg-black/70 backdrop-blur-sm animate-sheet-fade"
+              onClick={() => setEditingLockId(null)}
+            />
+            <div className="absolute bottom-0 left-0 right-0 rounded-t-[24px] bg-[#0a0a0a] border-t border-zinc-800 px-4 pt-2 pb-[calc(1.25rem+env(safe-area-inset-bottom))] max-h-[82dvh] overflow-y-auto no-scrollbar animate-sheet-up">
+              <div className="mx-auto my-2 h-1 w-10 rounded-full bg-zinc-700" />
+              <div className="flex items-center justify-between mb-2">
+                <h3 className="text-[15px] font-black text-white">{editingDef.label}</h3>
+                <button
+                  type="button"
+                  onClick={() => setEditingLockId(null)}
+                  className="p-1 text-zinc-400 hover:text-white"
+                  aria-label="Close editor"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+              <p className="text-[12px] text-zinc-500 mb-4">{editingDef.description}</p>
+
+              {editingDef.kind === 'boolean' && (
+                <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-black p-3 mb-4">
+                  <span className="text-xs font-bold text-white">Enforce rule</span>
+                  <Toggle
+                    on={Boolean(draftVal)}
+                    onFlip={() => setDraftVal((v: boolean) => !v)}
+                    label={editingDef.label}
                   />
                 </div>
-                <div className="max-h-44 overflow-y-auto no-scrollbar space-y-1">
-                  {symbolsLoading && symbols.length === 0 && <p className="text-[11px] text-zinc-600 py-2">Loading pairs…</p>}
-                  {!symbolsLoading && symbols.length === 0 && (
-                    <p className="text-[11px] text-zinc-600 py-2">Connect this portfolio to pick pairs.</p>
+              )}
+
+              {editingDef.kind === 'core_lotGuard' && (
+                <div className="grid grid-cols-2 gap-3 mb-4">
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase tracking-wider text-zinc-400 mb-1">
+                      Min lots
+                    </label>
+                    <input
+                      value={draftMinLots}
+                      onChange={(e) => setDraftMinLots(e.target.value.replace(/[^0-9.]/g, ''))}
+                      placeholder="0.01"
+                      inputMode="decimal"
+                      className="w-full px-3 py-2.5 rounded-xl bg-black border border-zinc-800 text-white text-sm font-mono outline-none focus:border-[#FF4F01]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase tracking-wider text-zinc-400 mb-1">
+                      Max lots
+                    </label>
+                    <input
+                      value={draftMaxLots}
+                      onChange={(e) => setDraftMaxLots(e.target.value.replace(/[^0-9.]/g, ''))}
+                      placeholder="1.0"
+                      inputMode="decimal"
+                      className="w-full px-3 py-2.5 rounded-xl bg-black border border-zinc-800 text-white text-sm font-mono outline-none focus:border-[#FF4F01]"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {(['number', 'currency', 'percent', 'pips', 'minutes', 'hours', 'ratio', 'lots', 'core_maxTrades'] as const).includes(
+                editingDef.kind as any
+              ) && (
+                <div className="space-y-3 mb-4">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraftVal((v: number) =>
+                          Math.max(editingDef.min ?? 0, Number((Number(v || 0) - (editingDef.step ?? 1)).toFixed(2)))
+                        )
+                      }
+                      className="w-11 h-11 rounded-xl bg-black border border-zinc-800 text-white text-lg font-black"
+                    >
+                      −
+                    </button>
+                    <input
+                      type="number"
+                      step={editingDef.step ?? 1}
+                      min={editingDef.min}
+                      max={editingDef.max}
+                      value={draftVal ?? ''}
+                      onChange={(e) => setDraftVal(e.target.value === '' ? '' : Number(e.target.value))}
+                      className="flex-1 text-center py-2.5 rounded-xl bg-black border border-zinc-800 text-white text-base font-black font-mono outline-none focus:border-[#FF4F01]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraftVal((v: number) =>
+                          Math.min(editingDef.max ?? 999999, Number((Number(v || 0) + (editingDef.step ?? 1)).toFixed(2)))
+                        )
+                      }
+                      className="w-11 h-11 rounded-xl bg-black border border-zinc-800 text-white text-lg font-black"
+                    >
+                      +
+                    </button>
+                  </div>
+                  {editingDef.unit && (
+                    <p className="text-center text-[11px] font-bold text-zinc-500">
+                      Unit: {editingDef.unit}
+                    </p>
                   )}
-                  {filteredSymbols.map((s) => {
-                    const checked = displayPairIds.includes(Number(s.symbolId));
+                </div>
+              )}
+
+              {editingDef.kind === 'sessions' && (
+                <div className="flex flex-wrap gap-2 mb-4">
+                  {[
+                    { id: 'asian', label: 'Asian' },
+                    { id: 'london', label: 'London' },
+                    { id: 'new_york', label: 'New York' },
+                  ].map((s) => {
+                    const list: string[] = Array.isArray(draftVal) ? draftVal : [];
+                    const on = list.includes(s.id);
                     return (
                       <button
-                        key={s.symbolId}
+                        key={s.id}
                         type="button"
-                        onClick={() => toggleSymbol(s.symbolId, s.symbolName)}
-                        className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[12px] font-bold transition-all active:scale-[0.99] ${
-                          checked ? 'bg-[#FF4F01]/15 text-[#FF4F01]' : 'text-zinc-400'
+                        onClick={() =>
+                          setDraftVal(on ? list.filter((x) => x !== s.id) : [...list, s.id])
+                        }
+                        className={`px-4 py-2 rounded-xl text-xs font-bold border ${
+                          on
+                            ? 'border-[#FF4F01] bg-[#FF4F01]/15 text-white'
+                            : 'border-zinc-800 bg-black text-zinc-400'
                         }`}
                       >
-                        <span>{s.symbolName}</span>
-                        <span
-                          className={`w-5 h-5 rounded-md border flex items-center justify-center text-[12px] ${
-                            checked ? 'bg-[#FF4F01] border-[#FF4F01] text-white' : 'border-zinc-700 text-transparent'
-                          }`}
-                        >
-                          ✓
-                        </span>
+                        {s.label}
                       </button>
                     );
                   })}
                 </div>
-              </>
-            )}
-            <CountdownLine
-              requestedAt={locks.pairWhitelist.unlockRequestedAt}
-              label="Allowed pairs unlocks in"
-              onCancel={() => persist({ ...locks, pairWhitelist: cancelUnlockRequest(locks.pairWhitelist) })}
-            />
-            {pendingPair && (
-              <CountdownLine
-                requestedAt={pendingPair.requestedAt}
-                label="Allowed pairs change takes effect in"
-                onCancel={() => persist({ ...locks, pairWhitelist: cancelPendingChange(locks.pairWhitelist) })}
-              />
-            )}
-          </div>
-        )}
-      </div>
+              )}
 
-      {/* Max trades per day */}
-      <div className="p-4 rounded-2xl border bg-[#0a0a0a] border-zinc-800/80 mb-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            <p className="text-[13px] font-black text-white">Max trades per day</p>
-            <p className="text-[11px] text-zinc-500 mt-0.5">
-              {mtActive
-                ? `${fillsToday === null ? '…' : fillsToday}/${locks.maxTrades.maxPerDay} used today`
-                : 'Unlimited'} · {blocksToday > 0 ? `${blocksToday} blocked today` : 'closes never blocked'}
-            </p>
-          </div>
-          <Toggle on={mtActive} cooling={mtCooling} onFlip={() => flip('maxTrades')} label="Toggle max trades per day lock" />
-        </div>
-        {(locks.maxTrades.enabled || maxEditOpen) && (
-          <div className="mt-3">
-            {!maxEditOpen ? (
-              <div className="flex items-center justify-between">
-                <p className="text-[12px] font-bold text-zinc-300">
-                  Limit <span className="text-[#FF4F01] tabular-nums">{locks.maxTrades.maxPerDay}</span> per day
-                </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    try {
-                      haptic.selection();
-                    } catch {}
-                    openMaxTradesEditor();
-                  }}
-                  className="text-[11px] font-black text-[#FF4F01] active:scale-95"
-                >
-                  Edit
-                </button>
-              </div>
-            ) : (
-              <>
-                <div className="flex items-center gap-2">
-                  <label htmlFor="locks-max-trades" className="text-[11px] font-bold text-zinc-500">
-                    Limit
-                  </label>
-                  <input
-                    id="locks-max-trades"
-                    inputMode="numeric"
-                    value={maxTradesRaw}
-                    onChange={(e) => setMaxTradesRaw(e.target.value.replace(/\D/g, ''))}
-                    className="w-20 h-10 rounded-lg border bg-[#000000] border-[#27272a] px-2.5 text-[13px] font-bold tabular-nums text-white outline-none focus:border-[#FF4F01]"
-                  />
-                  <button
-                    type="button"
-                    onClick={commitMaxTrades}
-                    disabled={!!maxTradesError}
-                    className="h-10 px-4 rounded-lg bg-[#FF4F01]/15 text-[#FF4F01] text-[12px] font-bold active:scale-95 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-                  >
-                    Done
-                  </button>
+              {editingDef.kind === 'orderTypes' && (
+                <div className="flex flex-wrap gap-2 mb-4">
+                  {[
+                    { id: 'market', label: 'Market' },
+                    { id: 'limit', label: 'Limit' },
+                    { id: 'stop', label: 'Stop' },
+                  ].map((t) => {
+                    const list: string[] = Array.isArray(draftVal) ? draftVal : [];
+                    const on = list.includes(t.id);
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() =>
+                          setDraftVal(on ? list.filter((x) => x !== t.id) : [...list, t.id])
+                        }
+                        className={`px-4 py-2 rounded-xl text-xs font-bold border ${
+                          on
+                            ? 'border-[#FF4F01] bg-[#FF4F01]/15 text-white'
+                            : 'border-zinc-800 bg-black text-zinc-400'
+                        }`}
+                      >
+                        {t.label}
+                      </button>
+                    );
+                  })}
                 </div>
-                {maxTradesError && <p className="mt-1.5 text-[11px] font-bold text-rose-400">{maxTradesError}</p>}
-              </>
-            )}
-            <CountdownLine
-              requestedAt={locks.maxTrades.unlockRequestedAt}
-              label="Max trades unlocks in"
-              onCancel={() => persist({ ...locks, maxTrades: cancelUnlockRequest(locks.maxTrades) })}
-            />
-            {locks.maxTrades.pendingChange && (
-              <CountdownLine
-                requestedAt={locks.maxTrades.pendingChange.requestedAt}
-                label={`Max ${locks.maxTrades.pendingChange.value.maxPerDay ?? '?'}/day takes effect in`}
-                onCancel={() => persist({ ...locks, maxTrades: cancelPendingChange(locks.maxTrades) })}
-              />
-            )}
-          </div>
-        )}
-      </div>
+              )}
 
-      {/* Lot guard */}
-      <div className="p-4 rounded-2xl border bg-[#0a0a0a] border-zinc-800/80">
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            <p className="text-[13px] font-black text-white">Lot size limits</p>
-            <p className="text-[11px] text-zinc-500 mt-0.5">
-              {lgActive
-                ? `Allowed ${locks.lotGuard.minLots ?? '…'}–${locks.lotGuard.maxLots ?? '…'} lots`
-                : 'Any size'}
-            </p>
-          </div>
-          <Toggle
-            on={lgActive}
-            cooling={lgCooling}
-            onFlip={() => flip('lotGuard')}
-            label="Toggle lot size lock"
-          />
-        </div>
-        {(locks.lotGuard.enabled || lotEditOpen) && (
-          <div className="mt-3">
-            {!lotEditOpen ? (
-              <div className="flex items-center justify-between">
-                <p className="text-[12px] font-bold text-zinc-300">
-                  Min <span className="text-[#FF4F01] tabular-nums">{locks.lotGuard.minLots ?? '—'}</span>
-                  {' · '}
-                  Max <span className="text-[#FF4F01] tabular-nums">{locks.lotGuard.maxLots ?? '—'}</span>
-                </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    try {
-                      haptic.selection();
-                    } catch {}
-                    openLotEditor();
-                  }}
-                  className="text-[11px] font-black text-[#FF4F01] active:scale-95"
-                >
-                  Edit
-                </button>
-              </div>
-            ) : (
-              <>
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label htmlFor="locks-min-lot" className="block text-[10px] font-bold uppercase tracking-widest text-zinc-500 mb-1">
-                      Min lots
-                    </label>
+              {editingDef.kind === 'direction' && (
+                <div className="grid grid-cols-3 gap-2 mb-4">
+                  {[
+                    { id: 'both', label: 'Both' },
+                    { id: 'long', label: 'Long only' },
+                    { id: 'short', label: 'Short only' },
+                  ].map((d) => (
+                    <button
+                      key={d.id}
+                      type="button"
+                      onClick={() => setDraftVal(d.id)}
+                      className={`py-2.5 rounded-xl text-xs font-bold border ${
+                        draftVal === d.id
+                          ? 'border-[#FF4F01] bg-[#FF4F01]/15 text-white'
+                          : 'border-zinc-800 bg-black text-zinc-400'
+                      }`}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {editingDef.kind === 'core_pairWhitelist' && (
+                <div className="space-y-2.5 mb-4">
+                  <div className="relative">
+                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
                     <input
-                      id="locks-min-lot"
-                      inputMode="decimal"
-                      placeholder="e.g. 0.01"
-                      value={minRaw}
-                      onChange={(e) => setMinRaw(cleanDecimal(e.target.value))}
-                      className="w-full h-10 rounded-lg border bg-[#000000] border-[#27272a] px-2.5 text-[13px] tabular-nums text-white placeholder:text-zinc-600 outline-none focus:border-[#FF4F01]"
+                      value={symbolQuery}
+                      onChange={(e) => setSymbolQuery(e.target.value)}
+                      placeholder="Search symbols..."
+                      className="w-full pl-9 pr-3 py-2 rounded-xl bg-black border border-zinc-800 text-xs text-white outline-none focus:border-[#FF4F01]"
                     />
                   </div>
-                  <div>
-                    <label htmlFor="locks-max-lot" className="block text-[10px] font-bold uppercase tracking-widest text-zinc-500 mb-1">
-                      Max lots
-                    </label>
-                    <input
-                      id="locks-max-lot"
-                      inputMode="decimal"
-                      placeholder="e.g. 0.50"
-                      value={maxRaw}
-                      onChange={(e) => setMaxRaw(cleanDecimal(e.target.value))}
-                      className="w-full h-10 rounded-lg border bg-[#000000] border-[#27272a] px-2.5 text-[13px] tabular-nums text-white placeholder:text-zinc-600 outline-none focus:border-[#FF4F01]"
-                    />
+                  <div className="max-h-48 overflow-y-auto space-y-1">
+                    {symbolsLoading ? (
+                      <p className="text-xs text-zinc-500 py-3 text-center">Loading symbols...</p>
+                    ) : symbols.length === 0 ? (
+                      <p className="text-xs text-zinc-500 py-3 text-center">Connect cTrader to pick live symbols.</p>
+                    ) : (
+                      symbols
+                        .filter((s) => s.symbolName.toLowerCase().includes(symbolQuery.toLowerCase()))
+                        .slice(0, 60)
+                        .map((s) => {
+                          const list: number[] = Array.isArray(draftVal) ? draftVal : [];
+                          const on = list.includes(s.symbolId);
+                          return (
+                            <button
+                              key={s.symbolId}
+                              type="button"
+                              onClick={() =>
+                                setDraftVal(on ? list.filter((x) => x !== s.symbolId) : [...list, s.symbolId])
+                              }
+                              className={`w-full px-3 py-2 rounded-xl flex items-center justify-between text-xs font-bold border ${
+                                on
+                                  ? 'border-[#FF4F01]/60 bg-[#FF4F01]/10 text-white'
+                                  : 'border-zinc-800 bg-black text-zinc-300'
+                              }`}
+                            >
+                              <span>{s.symbolName}</span>
+                              {on && <span className="text-[#FF4F01]">Selected</span>}
+                            </button>
+                          );
+                        })
+                    )}
                   </div>
                 </div>
-                {lotError && <p className="mt-1.5 text-[11px] font-bold text-rose-400">{lotError}</p>}
-                <button
-                  type="button"
-                  onClick={commitLots}
-                  disabled={!!lotError}
-                  className="mt-2 w-full h-10 rounded-lg bg-[#FF4F01]/15 text-[#FF4F01] text-[12px] font-bold active:scale-[0.99] transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-                >
-                  Done
-                </button>
-              </>
-            )}
-            <CountdownLine
-              requestedAt={locks.lotGuard.unlockRequestedAt}
-              label="Lot limits unlock in"
-              onCancel={() => persist({ ...locks, lotGuard: cancelUnlockRequest(locks.lotGuard) })}
-            />
-            {locks.lotGuard.pendingChange && (
-              <CountdownLine
-                requestedAt={locks.lotGuard.pendingChange.requestedAt}
-                label="Lot limits change takes effect in"
-                onCancel={() => persist({ ...locks, lotGuard: cancelPendingChange(locks.lotGuard) })}
-              />
-            )}
-          </div>
-        )}
-      </div>
+              )}
 
-      {selectedPortfolio && (
-        <p className="text-[10px] text-zinc-600 px-1 mt-2 leading-relaxed">
-          Locks apply to {selectedPortfolio.name}. {anyActive ? (
-            <span className="inline-flex items-center gap-1 text-amber-300 font-bold"><Lock size={10} /> Enforced on new orders.</span>
-          ) : (
-            'No active locks.'
-          )}
-        </p>
-      )}
+              <button
+                type="button"
+                onClick={saveEditor}
+                className="w-full py-3 rounded-xl bg-[#FF4F01] text-white text-xs font-black uppercase tracking-widest active:scale-[0.99]"
+              >
+                Save Lock
+              </button>
+            </div>
+          </div>,
+          document.body
+        )}
 
       <ConfirmationModal
-        isOpen={!!confirm}
-        title={confirm ? (confirm.kind === 'off' ? `Turn off ${RULE_NAMES[confirm.key]}?` : `Keep ${RULE_NAMES[confirm.key]} on?`) : ''}
-        description={
-          confirm
-            ? confirm.kind === 'off'
-              ? 'It stays enforced for 24 hours, then switches off. You can cancel anytime before then.'
-              : 'This cancels the 24h countdown and keeps the lock enforced.'
-            : ''
-        }
-        confirmText={confirm?.kind === 'off' ? 'Start 24h countdown' : 'Keep on'}
+        isOpen={killConfirmOpen}
+        onClose={() => setKillConfirmOpen(false)}
+        onConfirm={() => {
+          setKillConfirmOpen(false);
+          persist({ ...locks, killSwitchActive: true });
+          addToast({ type: 'error', title: 'Trading halted', message: 'Kill switch engaged for this agent portfolio.' });
+        }}
+        title="Stop all trading?"
+        message="This immediately halts all new agent orders on this portfolio until you manually resume."
+        confirmText="Stop trading"
         cancelText="Cancel"
-        variant="warning"
-        onConfirm={applyConfirm}
-        onCancel={() => setConfirm(null)}
-        isDarkMode={true}
+        isDestructive
       />
 
       <WidgetHelpDrawer

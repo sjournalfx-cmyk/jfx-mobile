@@ -6,14 +6,14 @@ import {
     Zap, ArrowLeftToLine, StepForward, StepBack, ChevronDown,
     Trash2, Lock, Unlock, Check, Search, Download, FileUp, RefreshCw,
     ZoomIn, ZoomOut, Calendar, List, Star, Loader2, Monitor,
-    Maximize, Minimize, LocateFixed, Copy, Palette, Minus,
+    Maximize, Minimize, LocateFixed, Palette, Minus,
 } from 'lucide-react';
 import { useToast } from './ui/Toast';
 import Drawer from './ui/Drawer';
 import { DrawingToolbarV2 } from './backtest/DrawingToolbarV2';
 import { DrawingLayer } from './backtest/DrawingLayer';
 import { Drawing, Point, ToolType } from './backtest/types';
-import { timeToNearestBarIndex } from './backtest/utils';
+import { isLegacyTapTapTool, timeToNearestBarIndex } from './backtest/utils';
 import { ColorDrawer, WidthDrawer, LineStyleDrawer, LineStyleKey } from './backtest/DrawingStyleDrawers';
 import { usePlacementCursor, PlacementCursorPoint, computeAimGap } from './backtest/usePlacementCursor';
 import { useMT5Bridge } from '../hooks/useMT5Bridge';
@@ -2256,12 +2256,17 @@ setAllData(validData);
             snapHapticOnRef.current = false;
             const ac = beginAim(touch.identifier, coords.x, coords.y);
             if (ac) {
-                const hadDrawing = !!currentDrawing;
-                const start = { time: ac.time, price: ac.price, logical: ac.logical };
-                aimGestureRef.current = { start, hadDrawing };
-                if (!hadDrawing && activeTool !== 'horizontal' && activeTool !== 'vertical' && activeTool !== 'text') {
-                    setCurrentDrawing(makeDrawingProps(start));
-                    aimProvisionalRef.current = true;
+                if (!isLegacyTapTapTool(activeTool)) {
+                    const hadDrawing = !!currentDrawing;
+                    const start = { time: ac.time, price: ac.price, logical: ac.logical };
+                    aimGestureRef.current = { start, hadDrawing };
+                    if (!hadDrawing && activeTool !== 'horizontal' && activeTool !== 'vertical' && activeTool !== 'text') {
+                        setCurrentDrawing(makeDrawingProps(start));
+                        aimProvisionalRef.current = true;
+                    }
+                } else {
+                    aimGestureRef.current = null;
+                    aimProvisionalRef.current = false;
                 }
                 setMousePos({ x: ac.x, y: ac.y });
                 noteAimSnap(ac);
@@ -2361,7 +2366,7 @@ setAllData(validData);
             if (mc) {
                 setMousePos({ x: mc.x, y: mc.y });
                 noteAimSnap(mc);
-                if (currentDrawing) {
+                if (currentDrawing && !isLegacyTapTapTool(currentDrawing.type)) {
                     const pt: any = { time: mc.time, price: mc.price, logical: mc.logical };
                     if (currentDrawing.type === 'long' || currentDrawing.type === 'short') {
                         const isLong = currentDrawing.type === 'long';
@@ -2497,7 +2502,7 @@ setAllData(validData);
             // Hold-and-drag-release (first gesture): draw anchor -> release in
             // one motion instead of only moving the aim cursor. Works for all
             // two-point tools; Long/Short risk comes from the vertical drag.
-            if (kind === 'drag' && gesture && !gesture.hadDrawing && !isSingleTapTool && e.touches.length === 0) {
+            if (kind === 'drag' && gesture && !gesture.hadDrawing && !isSingleTapTool && !isLegacyTapTapTool(activeTool) && e.touches.length === 0) {
                 const c = aimCursorRef.current;
                 if (c) {
                     const pt: any = { time: c.time, price: c.price, logical: c.logical };
@@ -3165,15 +3170,6 @@ setAllData(validData);
                                 >
                                     {selectedDrawing.isLocked ? <Lock size={16} /> : <Unlock size={16} />}
                                     <span className="text-[8px] font-bold leading-none">{selectedDrawing.isLocked ? 'Locked' : 'Lock'}</span>
-                                </button>
-                                <button
-                                    onClick={() => { duplicateSelected(); hapticTick(8); }}
-                                    title="Duplicate"
-                                    aria-label="Duplicate drawing"
-                                    className={`min-w-[44px] min-h-[44px] px-2 shrink-0 flex flex-col items-center justify-center gap-0.5 rounded-xl active:scale-95 touch-manipulation ${isDarkMode ? 'text-zinc-300 hover:bg-white/10' : 'text-slate-600 hover:bg-slate-100'}`}
-                                >
-                                    <Copy size={16} />
-                                    <span className="text-[8px] font-bold leading-none">Copy</span>
                                 </button>
                                 <button
                                     onClick={() => { deleteSelected(); setStyleDrawer(null); hapticTick(8); }}

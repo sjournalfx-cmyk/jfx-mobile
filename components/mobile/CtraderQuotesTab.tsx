@@ -1,28 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart3, Bitcoin, Check, ChevronLeft, Coins, Globe, Lock, Plus, Trash2, Zap } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { Check, ChevronLeft, Lock, Plus, Trash2, Zap } from 'lucide-react';
 import { haptic } from '../../lib/haptics';
 import { groupCtraderSymbol, bySymbolPopularity, SYMBOL_GROUP_ORDER, type CtraderSymbolGroup } from '../../lib/ctraderSymbolGroups';
 import type { CtraderQuoteSymbol } from '../../hooks/useCtraderSymbols';
 import { useCtraderSpots } from '../../hooks/useCtraderSpots';
 import { useCtraderOpenPositions } from '../../hooks/useCtraderOpenPositions';
 import { computePositionStatusBySymbol, type PositionQuoteStatus } from '../../lib/ctraderPnl';
-import {
-  CTRADER_PRICE_SCALE,
-  computeDailyChange,
-  digitsForSymbol,
-  formatRawPrice,
-  formatSignedPercent,
-  formatSignedPoints,
-  formatSpreadPoints,
-  formatTickTime,
-  getSymbolVisual,
-  isMarketClosed,
-  isTickStale,
-  parseStoredWatchlist,
-  resolveWatchlistFromStorage,
-  spreadInPoints,
-  type CtraderSpotTick,
-} from '../../lib/ctraderQuotes';
+import { parseStoredWatchlist, resolveWatchlistFromStorage } from '../../lib/ctraderQuotes';
 import { useToast } from '../ui/Toast';
 import { isRuleActive, normalizePortfolioLocks, readPortfolioLocks, writePortfolioLocks } from '../../lib/tradingLocks';
 
@@ -37,187 +21,61 @@ interface CtraderQuotesTabProps {
   ctidAccountId?: string | null;
   isDemo?: boolean;
   portfolioId?: string | null;
-  /** Currently highlighted pair (kept in sync with the sheet/trade selection). */
-  selectedSymbolId?: number | null;
   /** Fired when the add-symbols browser opens/closes (hides the tab switcher). */
   onAddingChange?: (adding: boolean) => void;
 }
 
-const digitsFor = (symbol?: CtraderQuoteSymbol | null): number => digitsForSymbol(symbol);
+const digitsFor = (symbol?: CtraderQuoteSymbol | null): number => {
+  const d = Number(symbol?.digits);
+  if (Number.isFinite(d) && d >= 0 && d <= 8) return d;
+  // Fallback matches fetchCtraderCandles precedent (JPY → 3, else 5).
+  const name = (symbol?.symbolName || '').toUpperCase().replace('/', '');
+  if (name.endsWith('JPY')) return 3;
+  if (name.includes('XAU') || name.includes('GOLD')) return 2;
+  return 5;
+};
 
-const SideLabel: Record<'bid' | 'ask', string> = { bid: 'Bid', ask: 'Ask' };
+const CTRADER_PRICE_SCALE = 100000;
 
 /**
  * MT5-style price: normal prefix + LARGE pip figures + superscript fractional
- * (e.g. 1.12|21|²). Changed digits flash green/red briefly on a tick.
+ * (e.g. 1.12|21|²). ProtoOASpotEvent values are always scaled by 10^5.
  */
-const QuotePrice: React.FC<{
-  value?: number;
-  digits: number;
-  side: 'bid' | 'ask';
-  dimmed?: boolean;
-}> = ({ value, digits, side, dimmed = false }) => {
-  const hasValue = value !== undefined && Number.isFinite(value);
-  const raw = hasValue ? (value as number) : null;
-  const fixed = raw !== null ? formatRawPrice(raw, digits) : null;
-
-  const prevFixedRef = useRef<string | null>(fixed);
-  const prevRawRef = useRef<number | null>(raw);
-  const timerRef = useRef<number | null>(null);
-  const [flash, setFlash] = useState<{ dir: 'up' | 'down'; indices: Set<number> } | null>(null);
-
-  useEffect(() => {
-    const prevFixed = prevFixedRef.current;
-    const prevRaw = prevRawRef.current;
-    if (prevFixed !== null && fixed !== null && prevFixed !== fixed && raw !== null) {
-      const changed = new Set<number>();
-      if (prevFixed.length === fixed.length) {
-        for (let i = 0; i < fixed.length; i++) {
-          if (fixed[i] !== prevFixed[i]) changed.add(i);
-        }
-      } else {
-        for (let i = 0; i < fixed.length; i++) changed.add(i);
-      }
-      const dir: 'up' | 'down' =
-        prevRaw !== null && raw < prevRaw ? 'down' : 'up';
-      setFlash({ dir, indices: changed });
-      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-      timerRef.current = window.setTimeout(() => setFlash(null), 650);
-    }
-    prevFixedRef.current = fixed;
-    prevRawRef.current = raw;
-  }, [fixed, raw]);
-
-  useEffect(() => () => {
-    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-  }, []);
-
-  if (fixed === null) {
-    return (
-      <span
-        aria-label={`${SideLabel[side]} —`}
-        data-side={side}
-        className="text-[17px] font-black tabular-nums text-zinc-700"
-      >
-        —
-      </span>
-    );
+const QuotePrice: React.FC<{ value?: number; digits: number; down: boolean }> = ({ value, digits, down }) => {
+  if (value === undefined || !Number.isFinite(value)) {
+    return <span className="text-[17px] font-black tabular-nums text-zinc-700">—</span>;
   }
-
-  const chars = fixed.split('');
-  const lastIndex = chars.length - 1;
-  const split = digits > 2;
-  const flashClass = (index: number) => {
-    if (!flash || !flash.indices.has(index)) return '';
-    return flash.dir === 'up' ? 'jfx-tick-up' : 'jfx-tick-down';
-  };
-
+  const human = value / CTRADER_PRICE_SCALE;
+  if (!Number.isFinite(human)) {
+    return <span className="text-[17px] font-black tabular-nums text-zinc-700">—</span>;
+  }
+  const fixed = human.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  const color = down ? 'text-[#e5484d]' : 'text-[#5b8def]';
+  if (digits <= 2) {
+    return <span className={`text-[17px] font-black tabular-nums ${color}`}>{fixed}</span>;
+  }
+  const prefix = fixed.slice(0, -3);
+  const big = fixed.slice(-3, -1);
+  const sup = fixed.slice(-1);
   return (
-    <span
-      aria-label={`${SideLabel[side]} ${fixed}`}
-      data-side={side}
-      data-price={fixed}
-      className={`inline-flex items-baseline tabular-nums text-zinc-100 ${dimmed ? 'opacity-40' : ''}`}
-    >
-      {chars.map((ch, index) => {
-        const isSup = split && index === lastIndex;
-        const isBig = split && index >= chars.length - 3 && index < lastIndex;
-        const sizeClass = isSup
-          ? 'text-[12px] font-black'
-          : isBig
-            ? 'text-[22px] font-black leading-none'
-            : split
-              ? 'text-[15px] font-bold'
-              : 'text-[17px] font-black';
-        const className = `${sizeClass} ${flashClass(index)}`.trim();
-        if (isSup) {
-          return (
-            <sup key={index} className={className}>
-              {ch}
-            </sup>
-          );
-        }
-        return (
-          <span key={index} className={className}>
-            {ch}
-          </span>
-        );
-      })}
+    <span className={`tabular-nums ${color}`}>
+      <span className="text-[15px] font-bold">{prefix}</span>
+      <span className="text-[22px] font-black leading-none">{big}</span>
+      <sup className="text-[12px] font-black">{sup}</sup>
     </span>
   );
 };
 
-/** Compact D1 L/H line under the prices (MT5 layout). */
+/** Compact session L/H line under the prices (MT5 layout). */
 const RangeLine: React.FC<{ lo?: number; hi?: number; digits: number }> = ({ lo, hi, digits }) => {
-  const hasRange =
-    lo !== undefined && hi !== undefined && Number.isFinite(lo) && Number.isFinite(hi);
+  if (lo === undefined || hi === undefined || !Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+  const fmt = (v: number) =>
+    (v / CTRADER_PRICE_SCALE).toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
   return (
-    <span className="block min-h-[12px] text-right text-[10px] tabular-nums text-zinc-500 leading-tight mt-0.5">
-      {hasRange ? (
-        <>L: {formatRawPrice(lo, digits)}&nbsp;&nbsp;H: {formatRawPrice(hi, digits)}</>
-      ) : null}
+    <span className="block text-right text-[10px] tabular-nums text-zinc-500 leading-tight mt-0.5">
+      L: {fmt(lo)}&nbsp;&nbsp;H: {fmt(hi)}
     </span>
   );
-};
-
-const DailyChangeLine: React.FC<{ tick?: CtraderSpotTick; digits: number }> = ({ tick, digits }) => {
-  const current = tick?.bid ?? tick?.ask;
-  const change = computeDailyChange(current, tick?.open, digits);
-  if (!change) {
-    return (
-      <span className="block h-[13px] mb-0.5 text-[10px] leading-none text-zinc-600">—</span>
-    );
-  }
-  const tone =
-    change.direction === 'up'
-      ? 'text-[#22c55e]'
-      : change.direction === 'down'
-        ? 'text-[#e5484d]'
-        : 'text-zinc-500';
-  return (
-    <span
-      data-direction={change.direction}
-      className={`block h-[13px] mb-0.5 whitespace-nowrap text-[10px] font-bold tabular-nums leading-none ${tone}`}
-    >
-      {formatSignedPercent(change.percent)} · {formatSignedPoints(change.points)}
-    </span>
-  );
-};
-
-const GenericSymbolIcon: React.FC<{ group: CtraderSymbolGroup }> = ({ group }) => {
-  const Icon =
-    group === 'Indices'
-      ? BarChart3
-      : group === 'Crypto'
-        ? Bitcoin
-        : group === 'Commodities'
-          ? Coins
-          : Globe;
-  return (
-    <span
-      className="inline-flex w-[22px] h-[22px] shrink-0 items-center justify-center rounded-full bg-white/[0.06] text-zinc-400"
-      aria-hidden="true"
-    >
-      <Icon size={13} />
-    </span>
-  );
-};
-
-const SymbolBadge: React.FC<{ symbolName: string }> = ({ symbolName }) => {
-  const visual = useMemo(() => getSymbolVisual(symbolName), [symbolName]);
-  if (visual.kind === 'forex') {
-    return (
-      <span className="relative inline-flex items-center w-[27px] h-[20px] shrink-0" aria-hidden="true">
-        <span className="absolute left-0 top-1/2 -translate-y-1/2 w-[18px] h-[18px] rounded-full bg-zinc-800 border border-white/20 flex items-center justify-center text-[9px] leading-none overflow-hidden">
-          {visual.baseFlag}
-        </span>
-        <span className="absolute left-[8px] top-1/2 -translate-y-1/2 w-[18px] h-[18px] rounded-full bg-zinc-800 border border-white/30 flex items-center justify-center text-[9px] leading-none overflow-hidden shadow-md shadow-black/40">
-          {visual.quoteFlag}
-        </span>
-      </span>
-    );
-  }
-  return <GenericSymbolIcon group={visual.group} />;
 };
 
 /**
@@ -227,42 +85,23 @@ const SymbolBadge: React.FC<{ symbolName: string }> = ({ symbolName }) => {
  */
 const SWIPE_ACTION_WIDTH = 76;
 
-export interface WatchRowProps {
+export const WatchRow: React.FC<{
   symbol: CtraderQuoteSymbol;
-  tick?: CtraderSpotTick;
+  tick?: { bid?: number; ask?: number; dir?: 'up' | 'down' | null; lo?: number; hi?: number };
   digits: number;
+  down: boolean;
   locked: boolean;
   status: PositionQuoteStatus | null;
-  selected?: boolean;
-  /** Injectable clock for deterministic closed/stale rendering in tests. */
-  now?: number;
   onOpen: () => void;
   onRemove: () => void;
-}
-
-export const WatchRow: React.FC<WatchRowProps> = ({
-  symbol: s,
-  tick,
-  digits,
-  locked,
-  status,
-  selected = false,
-  now,
-  onOpen,
-  onRemove,
-}) => {
+}> = ({ symbol: s, tick, digits, down, locked, status, onOpen, onRemove }) => {
   const [swipeX, setSwipeX] = useState(0);
   const [dragging, setDragging] = useState(false);
-  const swipeXRef = useRef(0);
-  const touchStartX = useRef<number | null>(null);
-  const touchStartY = useRef<number | null>(null);
-  const touchStartSwipeX = useRef(0);
-  const touchMoved = useRef(false);
-
-  const currentNow = now ?? Date.now();
-  const marketClosed = isMarketClosed(s.symbolName, tick, currentNow);
-  const stale = isTickStale(tick, currentNow);
-  const dimmed = marketClosed || stale;
+  const swipeXRef = React.useRef(0);
+  const touchStartX = React.useRef<number | null>(null);
+  const touchStartY = React.useRef<number | null>(null);
+  const touchStartSwipeX = React.useRef(0);
+  const touchMoved = React.useRef(false);
 
   const setSwipe = (x: number) => {
     swipeXRef.current = x;
@@ -277,19 +116,6 @@ export const WatchRow: React.FC<WatchRowProps> = ({
     if (action === 'open') onOpen();
     else onRemove();
   };
-
-  const statusTone =
-    status === 'profit'
-      ? 'bg-[#5b8def]/[0.08] border-[#5b8def]/25'
-      : status === 'loss'
-        ? 'bg-[#e5484d]/[0.08] border-[#e5484d]/25'
-        : 'bg-[#0A0A0A] border-white/[0.07]';
-  const cardTone = selected
-    ? 'bg-[#FF4F01]/10 border-[#FF4F01]/65 shadow-[0_0_0_1px_rgba(255,79,1,0.18)]'
-    : statusTone;
-
-  const spread = spreadInPoints(tick?.bid, tick?.ask, digits);
-  const tickTimeLabel = tick?.live && tick.time > 0 ? formatTickTime(tick.time) : '—';
 
   return (
     <div className="relative overflow-hidden rounded-xl">
@@ -372,64 +198,40 @@ export const WatchRow: React.FC<WatchRowProps> = ({
           }
           setSwipe(0);
         }}
-        data-testid={`watch-row-${s.symbolName}`}
-        aria-current={selected ? 'true' : undefined}
         aria-label={`${locked ? `${s.symbolName} locked by trading lock` : `Trade ${s.symbolName}`}${
-          selected ? ', selected' : ''
-        }${status ? `, open positions in ${status === 'profit' ? 'profit' : 'loss'}` : ''}`}
-        className={`relative z-10 w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border select-none touch-manipulation active:scale-[0.99] ${
-          dragging ? '' : 'transition-all duration-200'
-        } ${cardTone} ${locked ? 'opacity-50' : ''}`}
+          status ? `, open positions in ${status === 'profit' ? 'profit' : 'loss'}` : ''
+        }`}
+        className={`relative z-10 w-full flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl select-none touch-manipulation active:scale-[0.99] ${
+          dragging ? '' : 'transition-transform duration-200'
+        } ${
+          status === 'profit'
+            ? 'bg-[#5b8def]/15'
+            : status === 'loss'
+              ? 'bg-[#e5484d]/15'
+              : 'bg-[#000000]'
+        } ${locked ? 'opacity-50' : ''}`}
       >
-        {selected && (
-          <span
-            className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[#FF4F01]"
-            aria-hidden="true"
-          />
-        )}
-        <div className="min-w-0 flex-1">
-          <DailyChangeLine tick={tick} digits={digits} />
-          <div className="flex items-center gap-1.5 min-w-0">
-            <SymbolBadge symbolName={s.symbolName} />
-            {locked && <Lock size={13} className="shrink-0 text-zinc-600" />}
-            <span
-              className={`text-[17px] font-bold tracking-tight truncate ${
-                locked
-                  ? 'text-zinc-600'
-                  : selected
-                    ? 'text-white'
-                    : status === 'profit'
-                      ? 'text-[#5b8def]'
-                      : status === 'loss'
-                        ? 'text-[#e5484d]'
-                        : 'text-zinc-200'
-              }`}
-            >
-              {s.symbolName}
-            </span>
-          </div>
-        </div>
-        <div className="shrink-0 flex flex-col items-end">
-          <div className="flex items-start gap-2.5">
-            <QuotePrice value={tick?.bid} digits={digits} side="bid" dimmed={dimmed} />
-            <QuotePrice value={tick?.ask} digits={digits} side="ask" dimmed={dimmed} />
-          </div>
+        <span
+          className={`flex items-center gap-1.5 text-[17px] font-bold tracking-tight truncate ${
+            locked
+              ? 'text-zinc-600'
+              : status === 'profit'
+                ? 'text-[#5b8def]'
+                : status === 'loss'
+                  ? 'text-[#e5484d]'
+                  : 'text-zinc-200'
+          }`}
+        >
+          {locked && <Lock size={13} className="shrink-0 text-zinc-600" />}
+          {s.symbolName}
+        </span>
+        <span className="shrink-0">
+          <span className="flex items-start gap-3">
+            <QuotePrice value={tick?.bid} digits={digits} down={down} />
+            <QuotePrice value={tick?.ask} digits={digits} down={down} />
+          </span>
           <RangeLine lo={tick?.lo} hi={tick?.hi} digits={digits} />
-          <div className="mt-0.5 flex items-center justify-end gap-1.5 leading-none">
-            {marketClosed && (
-              <span
-                data-testid="market-closed"
-                className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[9px] font-bold uppercase tracking-wide"
-              >
-                Market closed
-              </span>
-            )}
-            <span className="text-[9px] tabular-nums text-zinc-500">{tickTimeLabel}</span>
-            <span className="text-[9px] tabular-nums text-zinc-500">
-              Spread {formatSpreadPoints(spread)}
-            </span>
-          </div>
-        </div>
+        </span>
       </div>
     </div>
   );
@@ -449,7 +251,6 @@ export const CtraderQuotesTab: React.FC<CtraderQuotesTabProps> = ({
   ctidAccountId,
   isDemo = true,
   portfolioId,
-  selectedSymbolId,
   onAddingChange,
 }) => {
   const { addToast } = useToast();
@@ -502,7 +303,7 @@ export const CtraderQuotesTab: React.FC<CtraderQuotesTabProps> = ({
   }, [symbols]);
 
   // Personal watchlist: persisted per cTrader account. New accounts get the
-  // default MT5-style watchlist; a deliberately stored [] stays empty.
+  // default watchlist; a deliberately stored [] stays empty.
   const numericWatchId = (() => {
     const n = Number(ctidAccountId);
     return Number.isFinite(n) && n > 0 ? n : null;
@@ -515,21 +316,12 @@ export const CtraderQuotesTab: React.FC<CtraderQuotesTabProps> = ({
       return [];
     }
   });
-  const [localSelectedId, setLocalSelectedId] = useState<number | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  React.useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 15_000);
-    return () => window.clearInterval(id);
-  }, []);
-
   React.useEffect(() => {
     try {
       setWatchlist(parseStoredWatchlist(localStorage.getItem(watchKey)) ?? []);
     } catch {
       setWatchlist([]);
     }
-    setLocalSelectedId(null);
     setAdding(false);
     onAddingChange?.(false);
   }, [watchKey]);
@@ -553,7 +345,14 @@ export const CtraderQuotesTab: React.FC<CtraderQuotesTabProps> = ({
       /* storage blocked */
     }
   }, [symbols, isLoading, watchKey]);
-
+  const persistWatchlist = (next: number[]) => {
+    setWatchlist(next);
+    try {
+      localStorage.setItem(watchKey, JSON.stringify(next));
+    } catch {
+      /* storage blocked */
+    }
+  };
   const toggleWatch = (id: number) => {
     try {
       haptic.selection();
@@ -592,18 +391,9 @@ export const CtraderQuotesTab: React.FC<CtraderQuotesTabProps> = ({
   );
   const visibleIds = useMemo(() => (adding ? [] : watchRows.map((s) => Number(s.symbolId))), [adding, watchRows]);
   const ticks = useCtraderSpots(ctidAccountId, isDemo, visibleIds);
-  const inWatchlist = (id: number | null | undefined) =>
-    id !== null && id !== undefined && watchRows.some((s) => Number(s.symbolId) === Number(id));
-  const selectedId = inWatchlist(localSelectedId)
-    ? Number(localSelectedId)
-    : inWatchlist(selectedSymbolId)
-      ? Number(selectedSymbolId)
-      : watchRows[0]
-        ? Number(watchRows[0].symbolId)
-        : null;
 
-  // Open live positions drive the row tint: net floating P&L above zero is
-  // blue (profit), below zero red (loss), no position/break-even stays dark.
+  // Open live positions drive the row colour: net floating P&L above zero is
+  // blue (profit), below zero red (loss), no position/break-even stays black.
   const { positions: openPositions } = useCtraderOpenPositions(ctidAccountId, isDemo);
   const digitsBySymbolId = useMemo(
     () => new Map<number, number>(symbols.map((s) => [Number(s.symbolId), digitsFor(s)] as [number, number])),
@@ -639,7 +429,6 @@ export const CtraderQuotesTab: React.FC<CtraderQuotesTabProps> = ({
       addToast({ type: 'error', title: 'Pair locked', message: `${name} isn't on your allowed-pairs list. Adjust in Trading Locks.`, duration: 4000 });
       return;
     }
-    setLocalSelectedId(Number(id));
     onSelect(id);
   };
 
@@ -793,6 +582,7 @@ export const CtraderQuotesTab: React.FC<CtraderQuotesTabProps> = ({
               watchRows.map((s) => {
                 const tick = ticks[String(s.symbolId)];
                 const digits = digitsFor(s);
+                const down = tick?.dir === 'down';
                 const locked = isLockedSymbol(s.symbolId);
                 const status = positionStatus[Number(s.symbolId)] ?? null;
                 return (
@@ -801,10 +591,9 @@ export const CtraderQuotesTab: React.FC<CtraderQuotesTabProps> = ({
                     symbol={s}
                     tick={tick}
                     digits={digits}
+                    down={down}
                     locked={locked}
                     status={status}
-                    selected={selectedId !== null && Number(selectedId) === Number(s.symbolId)}
-                    now={nowMs}
                     onOpen={() => pickSymbol(s.symbolId, s.symbolName)}
                     onRemove={() => toggleWatch(s.symbolId)}
                   />

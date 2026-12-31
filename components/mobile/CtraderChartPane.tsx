@@ -149,6 +149,7 @@ export const CtraderChartPane: React.FC<CtraderChartPaneProps> = ({
   const pendingRange = useRef<{ from: number; to: number } | null>(null);
   const prevTimeframe = useRef(timeframe);
   const prevSymbol = useRef(symbolName);
+  const lastBarsSigRef = useRef<string>('');
   const [surfaceSize, setSurfaceSize] = useState({ w: 0, h: 0 });
 
   const setFollow = useCallback((value: boolean) => {
@@ -252,9 +253,19 @@ export const CtraderChartPane: React.FC<CtraderChartPaneProps> = ({
     return () => ro.disconnect();
   }, []);
 
+  // Only hand bars up to the parent when the series shape changes (initial
+  // history, older bars, new bar boundary, symbol/timeframe swap). Intra-bar
+  // OHLC ticks keep updating this pane's own chart without re-rendering the
+  // whole ChartView (replay state lives in the parent and only needs bars on
+  // structure changes).
   useEffect(() => {
+    const first = bars.length > 0 ? bars[0] : null;
+    const last = bars.length > 0 ? bars[bars.length - 1] : null;
+    const sig = `${paneId}|${symbolId}|${timeframe}|${bars.length}|${first ? Number(first.time) : 0}|${last ? Number(last.time) : 0}`;
+    if (lastBarsSigRef.current === sig) return;
+    lastBarsSigRef.current = sig;
     onBars(paneId, bars);
-  }, [paneId, bars, onBars]);
+  }, [paneId, symbolId, timeframe, bars, onBars]);
 
   const setSurfaceRef = useCallback(
     (el: HTMLDivElement | null) => {

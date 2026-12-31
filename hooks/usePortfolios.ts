@@ -10,6 +10,7 @@ import {
   reassignTradePortfolioOverlay,
 } from '../services/dataService';
 import { persistentGetSync, persistentSet, persistentRemove, hydrateUserKeysFromNative } from '../lib/persistentStore';
+import { fetchActiveBoundKeyCounts, subscribeAgentKeysChanged } from '../lib/agentKeys';
 
 const cacheKey = (userId: string | null) => `jfx_portfolios_${userId || 'guest'}`;
 const activeKey = (userId: string | null) => `jfx_active_portfolio_${userId || 'guest'}`;
@@ -136,9 +137,27 @@ export const usePortfolios = (userId: string | null) => {
   });
   const [activeId, setActiveIdState] = useState<string | null>(() => readActive(userId));
   const [isLoading, setIsLoading] = useState(false);
+  const [boundKeyCounts, setBoundKeyCounts] = useState<Record<string, number>>({});
   const userRef = useRef<string | null>(userId);
   const syncedOnce = useRef(false);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const refreshBoundKeyCounts = useCallback(async () => {
+    if (!userId) {
+      setBoundKeyCounts({});
+      return;
+    }
+    const counts = await fetchActiveBoundKeyCounts();
+    if (userRef.current === userId) setBoundKeyCounts(counts);
+  }, [userId]);
+
+  useEffect(() => {
+    void refreshBoundKeyCounts();
+    const unsubscribe = subscribeAgentKeysChanged(() => {
+      void refreshBoundKeyCounts();
+    });
+    return unsubscribe;
+  }, [refreshBoundKeyCounts]);
 
   useEffect(() => {
     return () => {
@@ -407,6 +426,15 @@ export const usePortfolios = (userId: string | null) => {
       (err as any).code = 'PORTFOLIO_DEFAULT_LOCKED';
       throw err;
     }
+    // Agent portfolios with active bound API keys must be freed first so keys
+    // never silently lose their scope. Re-check live to avoid stale UI state.
+    const liveCounts = userId ? await fetchActiveBoundKeyCounts() : boundKeyCounts;
+    if (userId) setBoundKeyCounts(liveCounts);
+    if ((liveCounts[id] || 0) > 0) {
+      const err = new Error('Revoke the API key(s) bound to this Agent portfolio before deleting it.');
+      (err as any).code = 'PORTFOLIO_HAS_AGENT_KEYS';
+      throw err;
+    }
     const to = defaultId;
     if (userId) {
       try {
@@ -430,8 +458,9 @@ export const usePortfolios = (userId: string | null) => {
       } catch {}
       return nextId;
     });
+    if (userId) void refreshBoundKeyCounts();
     return { from: id, to };
-  }, [portfolios, defaultId, userId]);
+  }, [portfolios, defaultId, userId, boundKeyCounts, refreshBoundKeyCounts]);
 
   /** True when an external account is already linked to another portfolio. */
   const findLinkCollision = useCallback((provider: string, externalAccountId: string, excludeId?: string) => {
@@ -454,6 +483,8 @@ export const usePortfolios = (userId: string | null) => {
     canAdd,
     maxPortfolios: MAX_PORTFOLIOS,
     isLoading,
+    boundKeyCounts,
+    refreshBoundKeyCounts,
     setActiveId,
     addPortfolio,
     updatePortfolio,

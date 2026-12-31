@@ -47,6 +47,8 @@ interface JournalProps {
   onLogTrade?: () => void;
   /** True while the cTrader auto-import is writing trades into this portfolio. */
   ctraderImporting?: boolean;
+  /** Agent portfolio: trades are immutable; only notes/rules/chart remain editable. */
+  readOnly?: boolean;
 }
 
 interface GroupedTrade {
@@ -154,6 +156,7 @@ interface MobileTradeDetailSheetProps {
   onPreviewImage: (url: string, title: string) => void;
   onUploadImage: (trade: Trade, type: 'before' | 'after', e: React.ChangeEvent<HTMLInputElement>) => void;
   onDeleteImage: (trade: Trade, type: 'before' | 'after') => void;
+  readOnly?: boolean;
 }
 
 // Rules tab body: interactive discipline checklist for one trade.
@@ -221,7 +224,7 @@ const RulesTabBody: React.FC<{
 const MobileTradeDetailSheet: React.FC<MobileTradeDetailSheetProps> = ({
   trade, isDarkMode, userProfile, isDemoMode, onClose, onEdit, onDelete, onUpdateTrade, onViewChange,
   editingComment, onBeginCommentEdit, onSaveCommentEdit, onCancelCommentEdit, onCommentChange,
-  onPreviewImage, onUploadImage, onDeleteImage,
+  onPreviewImage, onUploadImage, onDeleteImage, readOnly = false,
 }) => {
   const [tab, setTab] = useState<DetailTab>('overview');
   const [chartSubTab, setChartSubTab] = useState<'candles' | 'screenshots'>('candles');
@@ -387,7 +390,7 @@ const MobileTradeDetailSheet: React.FC<MobileTradeDetailSheetProps> = ({
                     <div key={slot.id} className={`rounded-2xl overflow-hidden border ${isDarkMode ? 'border-zinc-800 bg-zinc-950/60' : 'border-slate-200 bg-slate-50'}`}>
                       <div className="px-3.5 py-2 border-b border-white/5 flex items-center justify-between">
                         <span className="text-[11px] font-semibold text-zinc-400">{slot.label}</span>
-                        {slot.data && (
+                        {slot.data && !readOnly && (
                           <button
                             type="button"
                             onClick={() => onDeleteImage(trade, slot.id as any)}
@@ -401,6 +404,10 @@ const MobileTradeDetailSheet: React.FC<MobileTradeDetailSheetProps> = ({
                         <button className="block w-full" onClick={() => onPreviewImage(slot.data!, `${trade.pair} - ${slot.label}`)}>
                           <img src={slot.data} alt={slot.label} className="w-full h-48 object-cover" />
                         </button>
+                      ) : readOnly ? (
+                        <div className="flex flex-col items-center justify-center h-40 opacity-40">
+                          <span className="text-[11px] font-bold uppercase tracking-widest">No {slot.label}</span>
+                        </div>
                       ) : (
                         <label className="flex flex-col items-center justify-center h-40 cursor-pointer opacity-60 hover:opacity-100 transition-opacity">
                           <span className="text-[11px] font-bold uppercase tracking-widest">{slot.label} · Tap to upload</span>
@@ -872,7 +879,7 @@ const CalendarView = ({ isDarkMode, trades, userProfile, onSelectTrade }: { isDa
 
 // Hoisted to module level: stable identity across Journal renders, so rows
 // never unmount/remount (no flash frames) and swipe state survives.
-const MobileTradeCard: React.FC<{ trade: Trade; onToggle: () => void; isSelected: boolean; onSelect: () => void; onDelete: (id: string) => void; onEdit: (trade: Trade) => void; showCheckbox: boolean; isDarkMode: boolean; currencySymbol: string }> = ({ trade, onToggle, isSelected, onSelect, onDelete, onEdit, showCheckbox, isDarkMode, currencySymbol }) => {
+const MobileTradeCard: React.FC<{ trade: Trade; onToggle: () => void; isSelected: boolean; onSelect: () => void; onDelete: (id: string) => void; onEdit: (trade: Trade) => void; showCheckbox: boolean; isDarkMode: boolean; currencySymbol: string; readOnly?: boolean }> = ({ trade, onToggle, isSelected, onSelect, onDelete, onEdit, showCheckbox, isDarkMode, currencySymbol, readOnly = false }) => {
     const [swipeX, setSwipeX] = useState(0);
     const [dragging, setDragging] = useState(false);
     // True only once the gesture is locked to the horizontal axis. Vertical
@@ -894,7 +901,7 @@ const MobileTradeCard: React.FC<{ trade: Trade; onToggle: () => void; isSelected
     return (
         <div className="relative overflow-hidden">
             {/* Swipe-right: delete */}
-            {(swiping || swipeX !== 0) && swipeX >= 0 && (
+            {!readOnly && (swiping || swipeX !== 0) && swipeX >= 0 && (
                 <div className="absolute left-0 top-0 bottom-0 w-[76px] flex items-center justify-start pl-1 z-20">
                     <button
                         aria-label="Delete trade"
@@ -909,7 +916,7 @@ const MobileTradeCard: React.FC<{ trade: Trade; onToggle: () => void; isSelected
                 </div>
             )}
             {/* Swipe-left: edit */}
-            {(swiping || swipeX !== 0) && swipeX <= 0 && (
+            {!readOnly && (swiping || swipeX !== 0) && swipeX <= 0 && (
                 <div className="absolute right-0 top-0 bottom-0 w-[76px] flex items-center justify-end pr-1 z-20">
                     <button
                         aria-label="Edit trade"
@@ -922,8 +929,9 @@ const MobileTradeCard: React.FC<{ trade: Trade; onToggle: () => void; isSelected
             )}
         <div
             onClick={() => { if (touchMoved.current) { touchMoved.current = false; return; } if (swipeX !== 0) { setSwipeX(0); return; } haptic.selection(); try { navigator.vibrate?.(10); } catch {} if (showCheckbox) { onSelect(); } else { onToggle(); } }}
-            onTouchStart={(e) => { touchStartX.current = e.touches[0].clientX; touchStartY.current = e.touches[0].clientY; touchMoved.current = false; swipeAxis.current = 'none'; setDragging(true); }}
+            onTouchStart={(e) => { if (readOnly) return; touchStartX.current = e.touches[0].clientX; touchStartY.current = e.touches[0].clientY; touchMoved.current = false; swipeAxis.current = 'none'; setDragging(true); }}
             onTouchMove={(e) => {
+                if (readOnly) return;
                 if (touchStartX.current === null || touchStartY.current === null) return;
                 const dx = e.touches[0].clientX - touchStartX.current;
                 const dy = e.touches[0].clientY - touchStartY.current;
@@ -947,6 +955,7 @@ const MobileTradeCard: React.FC<{ trade: Trade; onToggle: () => void; isSelected
                 setSwipeX(Math.max(-76, Math.min(76, dx)));
             }}
             onTouchEnd={() => {
+                if (readOnly) return;
                 const axis = swipeAxis.current;
                 touchStartX.current = null;
                 touchStartY.current = null;
@@ -1014,6 +1023,7 @@ const Journal: React.FC<JournalProps> = ({
     onSelectPortfolioId,
     onLogTrade,
     ctraderImporting = false,
+    readOnly = false,
 }) => {
     const { addToast } = useToast();
     // Empty-state "Log Trade" entry point routes through the dedicated handler
@@ -1028,6 +1038,14 @@ const Journal: React.FC<JournalProps> = ({
     const [expandedSetupIds, setExpandedSetupIds] = useState<string[]>([]);
     const [selectedIds, setSelectedIds] = useState<string[]>([]);
     useEffect(() => { if (selectedIds.length === 0) setIsLinkMode(false); }, [selectedIds.length]);
+    useEffect(() => {
+        if (!readOnly) return;
+        setSelectedIds([]);
+        setIsLinkMode(false);
+        setIsLinkModalOpen(false);
+        setEditingStrategy(null);
+        setEditingRating(null);
+    }, [readOnly]);
     const [isLinkModalOpen, setIsLinkModalOpen] = useState(false);
     const [draftSetupName, setDraftSetupName] = useState('');
     const [dateRange, setDateRange] = useState<{ start: string; end: string } | null>(null);
@@ -1213,13 +1231,15 @@ const Journal: React.FC<JournalProps> = ({
     };
 
     const handleSelectAll = () => { 
+        if (readOnly) return;
         const allTradeIds = filteredTrades.map(t => t.id);
         if (selectedIds.length === allTradeIds.length) setSelectedIds([]); 
         else setSelectedIds(allTradeIds); 
     };
 
-    const handleSelectOne = (id: string) => { if (selectedIds.includes(id)) setSelectedIds(prev => prev.filter(item => item !== id)); else setSelectedIds(prev => [...prev, id]); };
+    const handleSelectOne = (id: string) => { if (readOnly) return; if (selectedIds.includes(id)) setSelectedIds(prev => prev.filter(item => item !== id)); else setSelectedIds(prev => [...prev, id]); };
     const handleSelectSetup = (setupId: string, tradeIds: string[]) => {
+        if (readOnly) return;
         const allSelected = tradeIds.every(id => selectedIds.includes(id));
         if (allSelected) {
             setSelectedIds(prev => prev.filter(id => !tradeIds.includes(id)));
@@ -1228,10 +1248,10 @@ const Journal: React.FC<JournalProps> = ({
         }
     };
 
-    const handleBulkDelete = () => { if (selectedIds.length === 0) return; onDeleteTrades(selectedIds); setSelectedIds([]); };
+    const handleBulkDelete = () => { if (readOnly || selectedIds.length === 0) return; onDeleteTrades(selectedIds); setSelectedIds([]); };
 
     const handleLinkSelected = async () => {
-        if (selectedIds.length < 2) return;
+        if (readOnly || selectedIds.length < 2) return;
 
         const cleanSetupName = draftSetupName.trim() || buildSetupName(selectedTrades);
         const setupId = buildSetupId();
@@ -1253,7 +1273,7 @@ const Journal: React.FC<JournalProps> = ({
     };
 
     const handleDetachSelected = async () => {
-        if (selectedIds.length === 0) return;
+        if (readOnly || selectedIds.length === 0) return;
         const tradesToUpdate = selectedTrades
             .filter(t => selectedIds.includes(t.id))
             .map(t => ({
@@ -1269,6 +1289,7 @@ const Journal: React.FC<JournalProps> = ({
     };
 
     const handleBreakCluster = async (setupId: string) => {
+        if (readOnly) return;
         const tradesToUpdate = trades
             .filter(t => t.setupId === setupId)
             .map(t => ({
@@ -1284,6 +1305,7 @@ const Journal: React.FC<JournalProps> = ({
     };
 
     const handleUpload = (trade: Trade, type: 'before' | 'after', e: React.ChangeEvent<HTMLInputElement>) => {
+        if (readOnly) return;
         const file = e.target.files?.[0];
         e.target.value = '';
         if (!file) return;
@@ -1304,6 +1326,7 @@ const Journal: React.FC<JournalProps> = ({
         reader.readAsDataURL(file);
     };
     const handleDeleteImage = (trade: Trade, type: 'before' | 'after') => {
+        if (readOnly) return;
         onUpdateTrade({
             ...trade,
             [type === 'before' ? 'beforeScreenshot' : 'afterScreenshot']: undefined
@@ -1335,7 +1358,7 @@ const Journal: React.FC<JournalProps> = ({
     };
 
     const saveStrategyEdit = (trade: Trade) => {
-        if (!editingStrategy || editingStrategy.tradeId !== trade.id) return;
+        if (readOnly || !editingStrategy || editingStrategy.tradeId !== trade.id) return;
         const trimmed = editingStrategy.value.trim();
         const newStrategyTags = trimmed ? trimmed.split(',').map(s => s.trim()).filter(Boolean) : [];
         const platformTags = (trade.tags || []).filter(t => PLATFORM_TAGS.includes(t));
@@ -1347,6 +1370,7 @@ const Journal: React.FC<JournalProps> = ({
     };
 
     const saveRatingEdit = (trade: Trade, directValue?: number) => {
+        if (readOnly) return;
         const val = directValue !== undefined 
             ? directValue 
             : (editingRating?.hoverValue !== undefined ? editingRating.hoverValue : (editingRating?.value ?? trade.rating ?? 0));
@@ -1397,7 +1421,7 @@ const Journal: React.FC<JournalProps> = ({
                     </div>
                 </div>
                 <div className="flex items-center gap-2">
-                    {!isDemoMode && (
+                    {!isDemoMode && !readOnly && (
                         <button
                             onClick={() => onEditTrade(trade)}
                             className={`p-2 rounded-lg transition-all ${isDarkMode ? 'hover:bg-black text-zinc-400' : 'hover:bg-white text-slate-500 shadow-sm border border-slate-200'}`}
@@ -1530,6 +1554,7 @@ const Journal: React.FC<JournalProps> = ({
                                                         >
                                                             <Eye size={14} />
                                                         </button>
+                                                        {!readOnly && (
                                                         <button
                                                             onClick={() => handleDeleteImage(trade, slot.id as any)}
                                                             type="button"
@@ -1538,12 +1563,20 @@ const Journal: React.FC<JournalProps> = ({
                                                         >
                                                             <Trash2 size={14} />
                                                         </button>
+                        )}
                                                     </div>
                                                 )}
                                             </div>
                                             <div className="relative flex-1 min-h-0 overflow-hidden">
                                                 {slot.data ? (
                                                     <img src={slot.data} alt={slot.label} className="absolute inset-0 w-full h-full object-cover" />
+                                                ) : readOnly ? (
+                                                    <div className="absolute inset-0 flex items-center justify-center bg-black/20">
+                                                        <div className="flex flex-col items-center justify-center opacity-35 text-center">
+                                                            <ImageIcon size={18} className="mb-1.5" />
+                                                            <span className="text-[9px] font-bold uppercase tracking-wider">No Image</span>
+                                                        </div>
+                                                    </div>
                                                 ) : (
                                                     <label className="absolute inset-0 cursor-pointer flex items-center justify-center bg-black/20 hover:bg-black/30 transition-colors">
                                                         <div className="flex flex-col items-center justify-center opacity-35 text-center">
@@ -1700,7 +1733,7 @@ const Journal: React.FC<JournalProps> = ({
                             <div className={`w-0.5 flex-1 ${isLast ? 'bg-transparent' : 'bg-violet-500/40'}`} />
                         </div>
                     ) : (
-                        !isDemoMode && (
+                        !isDemoMode && !readOnly && (
                             <button onClick={() => handleSelectOne(trade.id)} className={`${selectedIds.includes(trade.id) ? 'text-indigo-500' : 'text-zinc-500 hover:text-zinc-300'}`}>
                                 {selectedIds.includes(trade.id) ? <CheckSquare size={16} /> : <Square size={16} />}
                             </button>
@@ -1728,7 +1761,7 @@ const Journal: React.FC<JournalProps> = ({
                 e.stopPropagation();
             }}
         >
-            {editingStrategy?.tradeId === trade.id ? (
+            {!readOnly && editingStrategy?.tradeId === trade.id ? (
                 <div 
                     className="flex items-center gap-1 w-full"
                     onClick={(e) => e.stopPropagation()}
@@ -1797,6 +1830,7 @@ const Journal: React.FC<JournalProps> = ({
                     >
                         {getStrategyTags(trade).length > 0 ? getStrategyTags(trade).join(', ') : 'No Strategy'}
                     </span>
+                    {!readOnly && (
                     <button
                         type="button"
                         onMouseDown={(e) => e.stopPropagation()}
@@ -1812,6 +1846,7 @@ const Journal: React.FC<JournalProps> = ({
                     >
                         <Pencil size={12} />
                     </button>
+                    )}
                 </div>
             )}
         </div>
@@ -1820,7 +1855,7 @@ const Journal: React.FC<JournalProps> = ({
             onClick={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
         >
-            {editingRating?.tradeId === trade.id ? (
+            {!readOnly && editingRating?.tradeId === trade.id ? (
                 <div 
                     className="flex items-center gap-1.5 whitespace-nowrap bg-black/60 dark:bg-black/80 px-2 py-1 rounded-xl border border-indigo-500/40 shadow-xl relative z-30"
                     onClick={(e) => e.stopPropagation()}
@@ -1894,14 +1929,15 @@ const Journal: React.FC<JournalProps> = ({
                 </div>
             ) : (
                 <div 
-                    className="flex items-center gap-1.5 group/rating cursor-pointer min-w-0"
+                    className={`flex items-center gap-1.5 group/rating min-w-0 ${readOnly ? '' : 'cursor-pointer'}`}
                     onClick={(e) => {
                         e.stopPropagation();
-                        setEditingRating({ tradeId: trade.id, value: trade.rating || 0 });
+                        if (!readOnly) setEditingRating({ tradeId: trade.id, value: trade.rating || 0 });
                     }}
-                    title="Click to edit rating"
+                    title={readOnly ? `Rating: ${trade.rating || 0}/5` : 'Click to edit rating'}
                 >
                     <ReadOnlyStarRating rating={trade.rating || 0} isDarkMode={isDarkMode} />
+                    {!readOnly && (
                     <button
                         type="button"
                         onMouseDown={(e) => {
@@ -1920,6 +1956,7 @@ const Journal: React.FC<JournalProps> = ({
                     >
                         <Pencil size={12} />
                     </button>
+                    )}
                 </div>
             )}
         </div>
@@ -1983,6 +2020,7 @@ const Journal: React.FC<JournalProps> = ({
                         onPreviewImage={(url, title) => setPreviewImage({ url, title })}
                         onUploadImage={handleUpload}
                         onDeleteImage={handleDeleteImage}
+                        readOnly={readOnly}
                     />
                 ) : null;
             })()}
@@ -2102,10 +2140,13 @@ const Journal: React.FC<JournalProps> = ({
                                 <p className="text-[12px] font-medium leading-relaxed text-zinc-500 mt-1 max-w-[32ch]">
                                     {searchTerm || dateRange 
                                         ? "Try adjusting your search or date filter." 
-                                        : activePortfolioId && activePortfolioId !== 'all'
-                                            ? `This portfolio has no trades yet. Log manual trades to get started.`
-                                            : "Try adjusting your search or date filter — or log manual trades to get started."}
+                                        : readOnly
+                                            ? "Your agent journals trades into this portfolio through its bound API key."
+                                            : activePortfolioId && activePortfolioId !== 'all'
+                                                ? `This portfolio has no trades yet. Log manual trades to get started.`
+                                                : "Try adjusting your search or date filter — or log manual trades to get started."}
                                 </p>
+                                {!readOnly && (
                                 <div className="flex flex-wrap items-center justify-center gap-2 mt-4">
                                     <button
                                         onClick={handleLogTradeNav}
@@ -2114,6 +2155,7 @@ const Journal: React.FC<JournalProps> = ({
                                         Log Trade
                                     </button>
                                 </div>
+                                )}
                             </div>
                             )
                         ) : (
@@ -2137,14 +2179,14 @@ const Journal: React.FC<JournalProps> = ({
                                             <div>
                                                 {group.trades.map((trade) => (
                                                     <div key={`mob-${group.id}-${trade.id}`}>
-                                                        <MobileTradeCard trade={trade} isDarkMode={isDarkMode} currencySymbol={userProfile?.currencySymbol || '$'} isSelected={selectedIds.includes(trade.id)} onSelect={() => handleSelectOne(trade.id)} onToggle={() => setDetailTradeId(trade.id)} onDelete={(id) => { onDeleteTrades([id]); }} onEdit={(tr) => onEditTrade(tr)} showCheckbox={isLinkMode} />
+                                                        <MobileTradeCard trade={trade} isDarkMode={isDarkMode} currencySymbol={userProfile?.currencySymbol || '$'} isSelected={selectedIds.includes(trade.id)} onSelect={() => handleSelectOne(trade.id)} onToggle={() => setDetailTradeId(trade.id)} onDelete={(id) => { onDeleteTrades([id]); }} onEdit={(tr) => onEditTrade(tr)} showCheckbox={isLinkMode} readOnly={readOnly} />
                                                     </div>
                                                 ))}
                                             </div>
                                         </div>
                                     ) : (
                                         <div key={group.id}>
-                                            <MobileTradeCard trade={group.trades[0]} isDarkMode={isDarkMode} currencySymbol={userProfile?.currencySymbol || '$'} isSelected={selectedIds.includes(group.trades[0].id)} onSelect={() => handleSelectOne(group.trades[0].id)} onToggle={() => setDetailTradeId(group.trades[0].id)} onDelete={(id) => { onDeleteTrades([id]); }} onEdit={(tr) => onEditTrade(tr)} showCheckbox={isLinkMode} />
+                                            <MobileTradeCard trade={group.trades[0]} isDarkMode={isDarkMode} currencySymbol={userProfile?.currencySymbol || '$'} isSelected={selectedIds.includes(group.trades[0].id)} onSelect={() => handleSelectOne(group.trades[0].id)} onToggle={() => setDetailTradeId(group.trades[0].id)} onDelete={(id) => { onDeleteTrades([id]); }} onEdit={(tr) => onEditTrade(tr)} showCheckbox={isLinkMode} readOnly={readOnly} />
                                         </div>
                                     )
                                 ))}
@@ -2163,9 +2205,11 @@ const Journal: React.FC<JournalProps> = ({
                     <div className="hidden sm:flex sm:flex-col flex-1 min-h-0 overflow-hidden">
                         <div className={`grid grid-cols-[40px_1.4fr_1fr_0.9fr_1.1fr_1.1fr_0.9fr_1.3fr_1.4fr_1.2fr_40px] px-6 py-4 border-b text-xs font-bold uppercase tracking-wider ${isDarkMode ? 'border-[#27272a] text-zinc-500' : 'border-slate-100 text-slate-400'}`}>
                             <div className="col-span-1 flex items-center justify-center">
+                                {!readOnly && (
                                 <button onClick={handleSelectAll} className="opacity-50 hover:opacity-100">
                                     {selectedIds.length > 0 && selectedIds.length === filteredTrades.length ? <CheckSquare size={16} /> : <Square size={16} />}
                                 </button>
+                                )}
                             </div>
                             <div className="col-span-1 pl-2">Date/Time</div>
                             <div className="col-span-1">Pair</div>
@@ -2198,8 +2242,8 @@ const Journal: React.FC<JournalProps> = ({
                                     isDarkMode={isDarkMode}
                                     type="trades"
                                     title={searchTerm || dateRange ? "No Trades Match Your Filter" : (activePortfolioName ? `No Trades in ${activePortfolioName}` : "Your Journal is Empty")}
-                                    description={searchTerm || dateRange ? "Try adjusting your search or date range to find trades." : (activePortfolioId && activePortfolioId !== 'all' ? `This portfolio (${activePortfolioName}) doesn't have any trades yet. Log manual trades to get started.` : "Start logging your trades to track your trading performance and build your trading journal.")}
-                                    action={!searchTerm && !dateRange ? {
+                                    description={searchTerm || dateRange ? "Try adjusting your search or date range to find trades." : readOnly ? "Your agent journals trades into this portfolio through its bound API key." : (activePortfolioId && activePortfolioId !== 'all' ? `This portfolio (${activePortfolioName}) doesn't have any trades yet. Log manual trades to get started.` : "Start logging your trades to track your trading performance and build your trading journal.")}
+                                    action={!readOnly && !searchTerm && !dateRange ? {
                                         label: "Log Trade",
                                         onClick: handleLogTradeNav
                                     } : undefined}
@@ -2256,9 +2300,11 @@ const Journal: React.FC<JournalProps> = ({
                                         <div key={group.id} className="mt-1 border-b dark:border-zinc-800/50 pb-1">
                                             <div className={`grid grid-cols-[40px_1.4fr_1fr_0.9fr_1.1fr_1.1fr_0.9fr_1.3fr_1.4fr_1.2fr_40px] px-2 py-4 items-center transition-all rounded-xl bg-violet-500/5 border-2 ${isExpanded ? 'border-violet-500/30' : 'border-transparent'}`}>
                                                 <div className="col-span-1 flex items-center justify-center">
+                                                    {!readOnly && (
                                                     <button onClick={() => handleSelectSetup(group.setupId!, tradeIds)} className={`${allSelected ? 'text-indigo-500' : 'text-zinc-500 hover:text-zinc-300'}`}>
                                                         {allSelected ? <CheckSquare size={16} /> : <Square size={16} />}
                                                     </button>
+                                                    )}
                                                 </div>
                                                 <div className="col-span-1 pl-2 cursor-pointer flex flex-col justify-center" onClick={() => toggleSetupExpand(group.setupId!)}>
                                                     <p className="font-bold text-sm">{group.date}</p>
@@ -2293,6 +2339,7 @@ const Journal: React.FC<JournalProps> = ({
                                                     <p className="text-[9px] font-black uppercase tracking-widest opacity-40">Cluster P&L</p>
                                                 </div>
                                                 <div className="col-span-1 flex justify-center gap-2">
+                                                    {!readOnly && (
                                                     <button 
                                                         onClick={(e) => {
                                                             e.stopPropagation();
@@ -2305,6 +2352,7 @@ const Journal: React.FC<JournalProps> = ({
                                                     >
                                                         <Unlink size={16} />
                                                     </button>
+                                                    )}
                                                     <button onClick={() => toggleSetupExpand(group.setupId!)} className={`p-1.5 rounded-full transition-all ${isExpanded ? 'rotate-180 bg-violet-500 text-white' : 'hover:bg-violet-500/20 text-violet-500'}`}>
                                                         <ChevronDown size={18} />
                                                     </button>
@@ -2336,7 +2384,7 @@ const Journal: React.FC<JournalProps> = ({
             </div>
 
             {/* Link Setup Modal — new minimal card (old modal kept below as fallback) */}
-            {isLinkModalOpen && USE_NEW_LINK_CARD && (
+            {!readOnly && isLinkModalOpen && USE_NEW_LINK_CARD && (
                 <LinkTradesCard
                     count={selectedIds.length}
                     setupName={draftSetupName}
@@ -2350,7 +2398,7 @@ const Journal: React.FC<JournalProps> = ({
                     onConfirm={handleLinkSelected}
                 />
             )}
-            {isLinkModalOpen && !USE_NEW_LINK_CARD && (
+            {!readOnly && isLinkModalOpen && !USE_NEW_LINK_CARD && (
                 <div className="fixed inset-0 z-[300] flex items-center justify-center p-6">
                     <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => { setIsLinkModalOpen(false); setSelectedIds([]); }} />
                     <div className={`relative w-full max-w-md p-8 rounded-[32px] border shadow-2xl ${isDarkMode ? 'bg-[#000000] border-zinc-800' : 'bg-white border-slate-200'}`}>

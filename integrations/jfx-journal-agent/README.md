@@ -64,6 +64,32 @@ Trades filters (open/closed + slim responses):
 curl -sS -H "X-API-Key: $JFX_KEY" "${JFX_BASE:-https://lwlikhjgwazyrahucatl.supabase.co/functions/v1/jfx-api}/v1/trades?status=open&include=candles:false&fields=id,pair,date,entry_price,exit_price,pnl,portfolio_id"
 ```
 
+## App-style chart rendering and optional monitoring
+
+Chart Render (`POST /api/charts/render`) requires `trades:read`. Use
+`style: "app"` for a portrait-friendly dark chart, with drawings and proof
+markers supplied per request:
+
+```bash
+curl -sS -H "X-API-Key: $JFX_KEY" -H "Content-Type: application/json" \
+  -d '{"symbol":"EURUSD","timeframe":"M5","style":"app",
+       "drawings":[{"type":"horizontal","p1":{"time":1736013600,"price":1.0840},
+                    "color":"#f59e0b","strokeStyle":"dashed"}],
+       "events":[{"time":1736013600,"price":1.0840,"text":"FVG touched - 14:05"}]}' \
+  "${JFX_CHARTS_URL:-https://jfx8.vercel.app/api/charts/render}" -o chart.png
+```
+
+Supported drawing tools: `trendline`, `ray`, `arrow`, `rect`, `horizontal`,
+`vertical`, `long`, `short`, and `text` (`channel`, `fib`, `measure` are
+excluded). `trades`/`executions` add Entry/Exit evidence. Drawings are not
+persisted, and the chart endpoint does not monitor levels or trade. Optional
+monitoring is performed by the agent: poll `/api/ctrader/candles`, apply the
+user's touch/confirmation rule, then re-render with a dated `events` marker.
+Use `/api/ctrader/trade` only when the user explicitly authorized execution
+(`trades:write`). Optional helper: `examples/monitor-level.sh EURUSD M5 1.0840`
+(`TOUCH_MODE=touch|close`, `STOP_ON_HIT=1`); it only prints alerts and never
+trades. Full details: `docs/CHARTS-API.md`.
+
 ## Scopes
 
 In Settings → Developer Tools when creating a key:

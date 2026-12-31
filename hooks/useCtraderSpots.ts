@@ -24,6 +24,18 @@ if (typeof window !== 'undefined') {
 
 const D1_PERIOD = 12;
 const SEED_LOOKBACK_MS = 14 * 24 * 60 * 60 * 1000;
+// Coalesce incoming ticks into ~25fps state updates. Sub-second majors can
+// push many SPOT_EVENT frames per frame; updating React once per tick made
+// every consumer (Quotes, Chart, Positions, Quick Trade) re-render dozens of
+// times a second.
+const TICK_BATCH_MS = 40;
+
+interface PendingTick {
+  bid?: unknown;
+  ask?: unknown;
+  timestamp?: unknown;
+  receivedAt: number;
+}
 
 /**
  * Live spot prices for a batch of symbols. Subscribes to the given ids and
@@ -66,6 +78,33 @@ export const useCtraderSpots = (
     let alive = true;
     let release: (() => void) | null = null;
     const cacheKey = spotKey(validAccountId, isDemo);
+
+    let pending = new Map<string, PendingTick>();
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const flushPending = () => {
+      flushTimer = null;
+      if (!alive || pending.size === 0) return;
+      const batch = pending;
+      pending = new Map();
+      setTicks((prev) => {
+        let next = prev;
+        for (const [key, raw] of batch) {
+          const nextTick = mergeSpotTick(prev[key], {
+            bid: raw.bid,
+            ask: raw.ask,
+            timestamp: raw.timestamp,
+            now: raw.receivedAt,
+          });
+          if (!nextTick) continue;
+          if (next === prev) next = { ...prev };
+          next[key] = nextTick;
+        }
+        if (next === prev) return prev;
+        spotCache.set(cacheKey, next);
+        return next;
+      });
+    };
 
     // Seed D1 OHLC metadata for symbols that have not been seeded yet. This
     // only fills daily L/H/open — bid and ask stay undefined until a real
@@ -118,14 +157,18 @@ export const useCtraderSpots = (
           (sid, { bid, ask, timestamp }) => {
             if (!alive) return;
             const key = String(sid);
-            const receivedAt = Date.now();
-            setTicks((prev) => {
-              const nextTick = mergeSpotTick(prev[key], { bid, ask, timestamp, now: receivedAt });
-              if (!nextTick) return prev;
-              const next = { ...prev, [key]: nextTick };
-              spotCache.set(cacheKey, next);
-              return next;
+            const prevPending = pending.get(key);
+            // Keep the latest defined bid/ask independently within the batch;
+            // mergeSpotTick preserves missing sides from the previous tick.
+            pending.set(key, {
+              bid: bid !== undefined && bid !== null && bid !== '' ? bid : prevPending?.bid,
+              ask: ask !== undefined && ask !== null && ask !== '' ? ask : prevPending?.ask,
+              timestamp: timestamp !== undefined && timestamp !== null && timestamp !== '' ? timestamp : prevPending?.timestamp,
+              receivedAt: Date.now(),
             });
+            if (flushTimer === null) {
+              flushTimer = setTimeout(flushPending, TICK_BATCH_MS);
+            }
           }
         );
         if (!alive) handle.release();
@@ -139,6 +182,11 @@ export const useCtraderSpots = (
 
     return () => {
       alive = false;
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      pending = new Map();
       if (release) {
         release();
         release = null;

@@ -6,6 +6,8 @@ interface CtraderQuoteSheetProps {
   onNewOrder: () => void;
   onChart: () => void;
   onClose: () => void;
+  /** Agent portfolios: chart only, no order entry. */
+  readOnly?: boolean;
 }
 
 /**
@@ -21,6 +23,7 @@ export const CtraderQuoteSheet: React.FC<CtraderQuoteSheetProps> = ({
   onNewOrder,
   onChart,
   onClose,
+  readOnly = false,
 }) => {
   const press = (fn: () => void) => () => {
     try {
@@ -44,13 +47,15 @@ export const CtraderQuoteSheet: React.FC<CtraderQuoteSheetProps> = ({
         <div className="px-5 pt-2 pb-1">
           <p className="text-[15px] font-bold text-zinc-400">{symbolName}</p>
         </div>
-        <button
-          type="button"
-          onClick={press(onNewOrder)}
-          className="w-full text-left px-5 py-4 text-[17px] font-medium text-zinc-100 active:bg-white/10 transition-colors touch-manipulation"
-        >
-          New Order
-        </button>
+        {!readOnly && (
+          <button
+            type="button"
+            onClick={press(onNewOrder)}
+            className="w-full text-left px-5 py-4 text-[17px] font-medium text-zinc-100 active:bg-white/10 transition-colors touch-manipulation"
+          >
+            New Order
+          </button>
+        )}
         <button
           type="button"
           onClick={press(onChart)}

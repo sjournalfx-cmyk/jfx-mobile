@@ -4,7 +4,7 @@ import {
   LayoutDashboard, PlusCircle, History, BarChart2,
   Target, StickyNote,
   Workflow, ChevronRight, CandlestickChart, LogOut,
-  Settings, Link, Activity, Lock, Bell, X, CheckCircle2, AlertCircle, AlertTriangle, Info, Trash2, Globe, Medal, UserCircle
+  Settings, Link, Activity, Lock, Bell, X, CheckCircle2, AlertCircle, AlertTriangle, Info, Trash2, Globe, Medal, UserCircle, Bot
  } from 'lucide-react';
 import {
   IconPower,
@@ -51,7 +51,7 @@ interface SidebarProps {
    * Manual portfolios. Omitted (undefined) leaves the item enabled so the
    * sidebar still works in any context that has no portfolio store wired.
    */
-  activePortfolioSource?: 'manual' | 'ctrader' | 'bridge';
+  activePortfolioSource?: 'manual' | 'ctrader' | 'bridge' | 'agent';
 }
 
 const Sidebar: React.FC<SidebarProps> = ({
@@ -66,7 +66,9 @@ const Sidebar: React.FC<SidebarProps> = ({
   offlineQueueCount = 0,
   isDemoMode = false,
   onToggleDemoMode,
+  activePortfolioSource,
 }) => {
+  const isAgentPortfolio = activePortfolioSource === 'agent';
   const [isExpanded, setIsExpanded] = useState(false);
   const [showNotifications, setShowNotifications] = useState(false);
   const notificationRef = useRef<HTMLDivElement>(null);
@@ -122,7 +124,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   ];
 
   const filteredMenuItems = menuItems.filter(item => {
-    if (item.id === 'log-trade' && !isBasicTier) return false;
+    if (item.id === 'log-trade' && (!isBasicTier || isAgentPortfolio)) return false;
 
     return true;
   });
@@ -258,6 +260,15 @@ const Sidebar: React.FC<SidebarProps> = ({
         >
           {isDemoMode ? 'Exit Demo' : 'Try Demo'}
         </button>
+        {isAgentPortfolio && (
+          <div
+            title="Agent portfolio — read-only trades"
+            className={`mt-1.5 inline-flex items-center gap-1 rounded-full border border-[#FF4F01]/30 bg-[#FF4F01]/10 px-2 py-0.5 text-[8px] font-black uppercase tracking-widest text-[#FF4F01] ${isExpanded ? '' : 'px-1.5'}`}
+          >
+            <Bot size={10} className="shrink-0" />
+            {isExpanded && <span>Agent</span>}
+          </div>
+        )}
       </div>
 
       {/* Main Navigation */}

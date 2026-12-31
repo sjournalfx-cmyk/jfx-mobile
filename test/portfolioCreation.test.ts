@@ -3,6 +3,7 @@ import {
   viewAfterPortfolioCreate,
   findReusableCtraderPortfolio,
   nextCtraderPortfolioName,
+  nextAgentPortfolioName,
 } from '../lib/portfolioCreation';
 import type { Portfolio } from '../types';
 import { DESKTOP_BRIDGE_ENABLED } from '../config/features';
@@ -24,6 +25,10 @@ describe('viewAfterPortfolioCreate', () => {
   it('keeps manual portfolios in place', () => {
     expect(viewAfterPortfolioCreate('manual')).toBeNull();
     expect(viewAfterPortfolioCreate(undefined)).toBeNull();
+  });
+
+  it('routes agent portfolios to Home', () => {
+    expect(viewAfterPortfolioCreate('agent')).toBe('dashboard');
   });
 
   it('keeps the bridge jump gated behind the feature flag', () => {
@@ -72,5 +77,17 @@ describe('nextCtraderPortfolioName', () => {
       portfolio({ name: 'ctrader 2' }),
     ];
     expect(nextCtraderPortfolioName(list2)).toBe('cTrader 3');
+  });
+});
+
+describe('nextAgentPortfolioName', () => {
+  it('uses the bare name when free', () => {
+    expect(nextAgentPortfolioName([portfolio()])).toBe('Agent');
+  });
+
+  it('increments past taken names (case-insensitive)', () => {
+    expect(nextAgentPortfolioName([portfolio({ name: 'agent' })])).toBe('Agent 2');
+    const list2 = [portfolio({ name: 'Agent' }), portfolio({ name: 'Agent 2' })];
+    expect(nextAgentPortfolioName(list2)).toBe('Agent 3');
   });
 });

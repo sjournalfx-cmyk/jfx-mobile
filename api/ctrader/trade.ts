@@ -173,6 +173,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     'get_portfolios', 'portfolios',
     'check_auth', 'auth_status',
     'account_summary', 'get_trader',
+    'snapshot', 'live_snapshot',
   ]);
   const isReadAction = READ_ACTIONS.has(action) || req.method === 'GET';
   const isBrowserProxy = action === 'proxy' || action === 'stream_spots';
@@ -648,6 +649,45 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     // -------------------------------------------------------------------------
+    // LIVE SNAPSHOT — trader + reconcile + unrealized PnL over ONE session.
+    // Mirrors the production Rust handler so local dev has the same single
+    // round-trip live refresh.
+    // -------------------------------------------------------------------------
+    if (action === 'snapshot' || action === 'live_snapshot') {
+      const account = { ctidTraderAccountId: accountId };
+      const [traderRes, reconcileRes, pnlRes] = await Promise.allSettled([
+        session.send(PT.TRADER_REQ, account),
+        session.send(PT.RECONCILE_REQ, account),
+        session.send(PT.GET_POSITION_UNREALIZED_PNL_REQ, account),
+      ]);
+      // Reconcile is the load-bearing payload; trader and PnL are best-effort
+      // (same tolerance as the client's Promise.all wrappers).
+      if (reconcileRes.status === 'rejected') throw reconcileRes.reason;
+      const reconcile = reconcileRes.value || {};
+      const traderRaw = traderRes.status === 'fulfilled' ? traderRes.value : null;
+      const trader = traderRaw ? (traderRaw.trader ?? traderRaw) : null;
+      const pnl = pnlRes.status === 'fulfilled' ? pnlRes.value : { positionUnrealizedPnL: [] };
+      const rawDigits = trader?.moneyDigits;
+      const moneyDigits = rawDigits !== undefined && rawDigits !== null
+        && Number.isFinite(Number(rawDigits))
+        && Number(rawDigits) >= 0 && Number(rawDigits) <= 12
+        ? Number(rawDigits)
+        : 2;
+      session.close();
+      await auditLog(200);
+      res.status(200).json({
+        ok: true,
+        accountId,
+        isDemo,
+        moneyDigits,
+        trader,
+        reconcile,
+        positionUnrealizedPnL: pnl,
+      });
+      return;
+    }
+
+    // -------------------------------------------------------------------------
     // READ-ONLY PROXY — browser/mobile queries (writes blocked here).
     // -------------------------------------------------------------------------
     if (action === 'proxy') {
@@ -701,10 +741,46 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return;
       }
 
-      await session.send(PT.SUBSCRIBE_SPOTS_REQ, {
-        ctidTraderAccountId: accountId,
-        symbolId: symbolIds,
+      // Subscribe to the session's event stream BEFORE sending
+      // SUBSCRIBE_SPOTS_REQ: the broker starts pushing SPOT_EVENT frames as
+      // soon as it processes the subscribe, and attaching the listener
+      // afterwards dropped the first ticks. Frames that arrive before the SSE
+      // headers are ready are buffered and flushed right after `ready`.
+      const backlog: Array<{ event: string; data: unknown }> = [];
+      let writeEvent: ((event: string, data: unknown) => void) | null = null;
+      const activeSession = session;
+      session = null; // Ownership transferred to SSE close handler.
+      const detach = activeSession.onEvent((payloadType: number, payload: Record<string, any>) => {
+        let event = '';
+        if (payloadType === PT.SPOT_EVENT) {
+          const sid = Number(payload?.symbolId);
+          if (!symbolIds.includes(sid)) return;
+          event = 'spot';
+        } else if (payloadType === PT.EXECUTION_EVENT) {
+          event = 'execution';
+        } else if (payloadType === PT.ORDER_ERROR_EVENT) {
+          event = 'order_error';
+        } else if (payloadType === PT.TRADER_UPDATE_EVENT) {
+          event = 'trader_update';
+        } else if (payloadType === PT.ERROR_RES) {
+          event = 'error';
+        } else {
+          return;
+        }
+        if (writeEvent) writeEvent(event, payload);
+        else if (backlog.length < 256) backlog.push({ event, data: payload });
       });
+
+      try {
+        await activeSession.send(PT.SUBSCRIBE_SPOTS_REQ, {
+          ctidTraderAccountId: accountId,
+          symbolId: symbolIds,
+        });
+      } catch (e) {
+        detach();
+        activeSession.close();
+        throw e;
+      }
 
       res.status(200);
       res.setHeader('Content-Type', 'text/event-stream');
@@ -712,32 +788,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       res.setHeader('Connection', 'keep-alive');
       if (typeof (res as any).flushHeaders === 'function') (res as any).flushHeaders();
 
-      const writeEvent = (event: string, data: unknown) => {
+      writeEvent = (event: string, data: unknown) => {
         if ((res as any).writableEnded) return;
         res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
       };
 
       writeEvent('ready', { accountId, isDemo, symbolIds });
-
-      const activeSession = session;
-      session = null; // Ownership transferred to SSE close handler.
-      const detach = activeSession.onEvent((payloadType: number, payload: Record<string, any>) => {
-        if (payloadType === PT.SPOT_EVENT) {
-          const sid = Number(payload?.symbolId);
-          if (symbolIds.includes(sid)) writeEvent('spot', payload);
-        } else if (payloadType === PT.EXECUTION_EVENT) {
-          writeEvent('execution', payload);
-        } else if (payloadType === PT.ORDER_ERROR_EVENT) {
-          writeEvent('order_error', payload);
-        } else if (payloadType === PT.TRADER_UPDATE_EVENT) {
-          writeEvent('trader_update', payload);
-        } else if (payloadType === PT.ERROR_RES) {
-          writeEvent('error', payload);
-        }
-      });
+      for (const item of backlog.splice(0)) writeEvent(item.event, item.data);
 
       const keepalive = setInterval(() => {
-        writeEvent('keepalive', {});
+        writeEvent!('keepalive', {});
       }, 10_000);
 
       await new Promise<void>((resolve) => {

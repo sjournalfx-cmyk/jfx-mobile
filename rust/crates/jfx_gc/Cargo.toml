@@ -1,0 +1,21 @@
+# Pure garbage-collection / cache-eviction core for JFX Mobile (WASM),
+# matching the standalone layout of rust/crates/jfx_stats:
+#   wasm-pack build --target web rust/crates/jfx_gc
+# Output lands in rust/crates/jfx_gc/pkg (consumed via rust/wasm/jfxGc.ts).
+[workspace]
+
+[package]
+name = "jfx_gc"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.74"
+description = "Pure TTL expiration, LRU eviction, and stale-key pruning core for JFX Mobile. No I/O, no DOM."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "0.2"

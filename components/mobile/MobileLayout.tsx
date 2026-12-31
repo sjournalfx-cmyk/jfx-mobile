@@ -5,7 +5,7 @@ import { type PsychologyInsightsEntry } from '../../lib/psychologyInsights';
 import { MobileTopHeader, HomeSubTab } from './MobileTopHeader';
 import { MobileDashboardView } from './views/MobileDashboardView';
 import { MobileAnalyticsView } from './views/MobileAnalyticsView';
-import { MobileNav } from '../ui/MobileNav';
+import { MobileNav, AgentMobileNav, type AgentMobileTab } from '../ui/MobileNav';
 import { MobileDrawer } from './MobileDrawer';
 import { MobilePortfoliosView } from './MobilePortfoliosView';
 import { MobilePortfolioSheet } from './MobilePortfolioSheet';
@@ -16,6 +16,8 @@ import LogTrade from '../LogTrade';
 import { NoConnectionState } from '../log-trade/NoConnectionState';
 import { CtraderLogTradeTabs } from './CtraderLogTradeTabs';
 import { CtraderAccountCard } from './CtraderAccountCard';
+import { AgentHome } from './AgentHome';
+import { AgentRiskView } from './AgentRiskView';
 import { useCtraderSymbols } from '../../hooks/useCtraderSymbols';
 import EASetup from '../EASetup';
 import AIChat from '../AIChat';
@@ -72,6 +74,7 @@ interface MobileLayoutProps {
   defaultPortfolioId?: string | null;
   canAddPortfolio?: boolean;
   tradeCounts?: Record<string, number>;
+  boundKeyCounts?: Record<string, number>;
   onSelectPortfolioId?: (id: string) => void;
   onAddPortfolio?: (input: { name: string; description?: string; purpose?: Portfolio['purpose']; source?: Portfolio['source']; startingBalance?: number; currency?: string }) => Promise<Portfolio>;
   onRemovePortfolio?: (id: string) => Promise<void>;
@@ -142,6 +145,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   defaultPortfolioId,
   canAddPortfolio = true,
   tradeCounts,
+  boundKeyCounts,
   onSelectPortfolioId,
   onAddPortfolio,
   onRemovePortfolio,
@@ -200,6 +204,25 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   // Settings floating save button: bumped by the FAB, consumed by <Settings saveSignal>.
   const [settingsSaveSignal, setSettingsSaveSignal] = useState(0);
   const [settingsTab, setSettingsTab] = useState('profile');
+  // Deep-link from Agent Home into Settings → Developer Tools → API keys.
+  // Cleared on leaving Settings so normal opens keep their own tab.
+  const [apiKeyDeepLink, setApiKeyDeepLink] = useState<{
+    portfolioId: string | null;
+    create: boolean;
+    nonce: number;
+  } | null>(null);
+  const openApiKeys = useCallback(
+    (create: boolean, portfolioId: string | null) => {
+      setApiKeyDeepLink({ portfolioId, create, nonce: Date.now() });
+      setSettingsTab('developer-tools');
+      setIsDrawerOpen(false);
+      onViewChange('settings');
+    },
+    [onViewChange],
+  );
+  useEffect(() => {
+    if (currentView !== 'settings' && apiKeyDeepLink) setApiKeyDeepLink(null);
+  }, [currentView, apiKeyDeepLink]);
   const openPortfoliosPage = (create = false) => {
     if (create) setPortfolioCreateSignal(s => s + 1);
     onViewChange('portfolios');
@@ -265,6 +288,17 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   // via the Log Trade / Trade tab switcher. Bridge stays connector-only.
   const showLogTrade = activeSource === 'manual' || activeSource === 'ctrader';
   const isCtraderPortfolio = activeSource === 'ctrader';
+  const isAgentPortfolio = activeSource === 'agent';
+  // Agent portfolios have their own bottom nav (Home / Agents / Risk / Logs / More).
+  const [agentTab, setAgentTab] = useState<AgentMobileTab>('home');
+  useEffect(() => {
+    setAgentTab('home');
+  }, [activePortfolioId, isAgentPortfolio]);
+  useEffect(() => {
+    if (currentView !== 'dashboard') setAgentTab('home');
+  }, [currentView]);
+  // Agent portfolios keep Chart + History, but never Trade / Log.
+  const showChartTab = showLogTrade || isAgentPortfolio;
   const { symbols: ctraderSymbols, isDemo: ctraderIsDemo } = useCtraderSymbols(ctraderAccountId);
   // The portfolio we are currently linking (only non-manual actives need a connect screen).
   const linkPortfolio = activePortfolio && activeSource !== 'manual' ? activePortfolio : null;
@@ -274,8 +308,12 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   const handleCreatePortfolio: typeof onAddPortfolio = async (input) => {
     if (!onAddPortfolio) throw new Error('Portfolios unavailable right now.');
     const created = await onAddPortfolio(input);
-    const nextView = viewAfterPortfolioCreate(created.source || 'manual');
-    if (nextView) onViewChange(nextView);
+    // Agent portfolios stay inside AgentPortfolioOnboarding (Steps 3→4→5)
+    // until the user finishes or cancels — don't unmount it by navigating early.
+    if ((created.source || 'manual') !== 'agent') {
+      const nextView = viewAfterPortfolioCreate(created.source || 'manual');
+      if (nextView) onViewChange(nextView);
+    }
     return created;
   };
 
@@ -376,6 +414,14 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   useEffect(() => {
     if (currentView !== 'log-trade' && currentView !== 'add-trade') setLogTradeEntry(null);
   }, [currentView]);
+  // Agent portfolios are read-only in the app: no log-trade/trade screens.
+  useEffect(() => {
+    if (!isAgentPortfolio) return;
+    if (currentView === 'log-trade' || currentView === 'add-trade' || currentView === 'trade') {
+      setLogTradeEntry(null);
+      onViewChange('dashboard');
+    }
+  }, [isAgentPortfolio, currentView, onViewChange]);
   // True while a Backtest Lab chart is open (welcome menu dismissed).
   // Hides the global MobileDock so the in-chart replay dock replaces it.
   // Reset when leaving the lab so the dock reappears elsewhere.
@@ -408,17 +454,19 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   return (
     <div className="flex flex-col h-screen w-full bg-[#000000] text-zinc-100 overflow-hidden overflow-x-hidden select-none safe-area-inset-top">
       
-      {/* 1. Mobile Top Header — hidden on AI chat and Backtest Lab (it has its own header) */}
-      {isHomeView && (
+      {/* 1. Mobile Top Header — hidden on AI chat, Backtest Lab, and Agent Home (it has its own gradient header) */}
+      {isHomeView && !isAgentPortfolio && (
         <MobileTopHeader
           activeMainTab={isHomeView ? 'home' : 'backtest-lab'}
           homeSubTab={homeSubTab}
           onHomeSubTabChange={setHomeSubTab}
           portfolioName={displayPortfolioName}
+          portfolioSource={activeSource}
           onOpenDrawer={() => setIsDrawerOpen(true)}
           onOpenPortfolioSheet={() => setIsPortfolioSheetOpen(true)}
           onOpenFilter={() => setIsFilterModalOpen(true)}
           currencySymbol={userProfile?.currencySymbol || '$'}
+          hideSubTabs={isAgentPortfolio}
         />
       )}
 
@@ -432,8 +480,46 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
         }}
         className={`flex-1 overflow-y-auto overflow-x-hidden no-scrollbar overscroll-y-contain ${isAiChatView || isLogTradeView || isTradeView ? 'overflow-hidden' : isChartView || isBacktestLabView ? 'overflow-hidden flex flex-col' : ''}`}
       >
+        {/* AGENT HOME VIEW — orange/blue gradient hero, Freeze toggle, activity card */}
+        {isHomeView && isAgentPortfolio && agentTab === 'home' && activePortfolio && (
+          <AgentHome
+            portfolio={activePortfolio}
+            userProfile={userProfile}
+            trades={filteredTrades}
+            onOpenDrawer={() => setIsDrawerOpen(true)}
+            onOpenPortfolioSheet={() => setIsPortfolioSheetOpen(true)}
+            onCreateApiKey={() => openApiKeys(true, activePortfolio.id)}
+            onManageKeys={() => openApiKeys(false, activePortfolio.id)}
+            onLinkAccount={() => onViewChange('ea-setup')}
+            onLinkPortfolioAccount={onLinkPortfolioAccount}
+            onOpenLocks={() => {
+              setDisciplineTab('locks');
+              onViewChange('discipline');
+            }}
+            onOpenHistory={() => onViewChange('history')}
+          />
+        )}
+
+        {/* AGENT RISK VIEW — daily loss buffer, guardrails, sessions, limits, symbols */}
+        {isHomeView && isAgentPortfolio && agentTab === 'risk' && activePortfolio && (
+          <AgentRiskView
+            portfolio={activePortfolio}
+            userProfile={userProfile}
+            trades={filteredTrades}
+            onOpenChecklist={() => {
+              setDisciplineTab('rules');
+              onViewChange('discipline');
+            }}
+          />
+        )}
+
+        {/* AGENT PLACEHOLDER PAGES — blank black pages for Agents / Logs / More */}
+        {isHomeView && isAgentPortfolio && agentTab !== 'home' && agentTab !== 'risk' && (
+          <div className="flex-1 min-h-full bg-black" />
+        )}
+
         {/* HOME VIEW */}
-        {isHomeView && (
+        {isHomeView && !isAgentPortfolio && (
           <>
             {homeSubTab === 'dashboard' && (
               <MobileDashboardView
@@ -502,7 +588,9 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
 
         {/* CHART VIEW — cTrader live charts + Quotes switcher (replaces old Log Trade for cTrader users) */}
         {/* CHART VIEW — cTrader: Quotes + Live Chart; Manual: Backtest Lab */}
-        {isChartView && !isCtraderPortfolio && (
+        {/* Agent with a linked cTrader account gets the live Quotes + chart (read-only);
+            an unlinked Agent portfolio (and Manual) gets Backtest Lab. */}
+        {isChartView && !isCtraderPortfolio && !(isAgentPortfolio && ctraderAccountId) && (
           <div className="flex-1 min-h-0 w-full flex flex-col overflow-hidden">
             <Suspense fallback={<BrandedLoader />}>
               <BacktestLab isDarkMode={true} userProfile={userProfile} onUpdateProfile={onUpdateProfile} onChartOpenChange={setIsBacktestChartOpen} />
@@ -518,7 +606,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
           </div>
         )}
 
-        {isCtraderPortfolio && !!ctraderAccountId && (isChartView || visitedViews.chart) && (
+        {(isCtraderPortfolio || isAgentPortfolio) && !!ctraderAccountId && (isChartView || visitedViews.chart) && (
           <div className={isChartView ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
             <CtraderLogTradeTabs
               ctidAccountId={ctraderAccountId}
@@ -528,6 +616,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               onDetailOpenChange={isChartView ? setIsTradeDetailOpen : undefined}
               portfolioId={activePortfolioId}
               timezone={userProfile?.timezone}
+              readOnly={isAgentPortfolio}
             />
           </div>
         )}
@@ -554,7 +643,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
         )}
 
         {/* ADD / LOG TRADE VIEW — for manual/default portfolios (dedicated manual logging form) */}
-        {(currentView === 'log-trade' || currentView === 'add-trade') && (
+        {!isAgentPortfolio && (currentView === 'log-trade' || currentView === 'add-trade') && (
           <div className="flex-1 min-h-0 flex flex-col">
             {isCtraderPortfolio ? (
               ctraderAccountId ? (
@@ -637,14 +726,17 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               defaultPortfolioId={defaultPortfolioId || null}
               canAddPortfolio={canAddPortfolio}
               tradeCounts={tradeCounts}
+              boundKeyCounts={boundKeyCounts}
               startCreatingSignal={portfolioCreateSignal}
               onSelectPortfolioId={(id) => {
                 onSelectPortfolioId?.(id);
                 // Non-manual portfolios own their connection: tapping one opens
                 // its scoped connector (cTrader / Bridge) instead of the
                 // dashboard, so users never wonder where "connect" went.
+                // Agent portfolios land on their Home status/activity view.
                 const picked = (portfolios || []).find(p => p.id === id);
-                if (picked && (picked.source || 'manual') !== 'manual') {
+                const pickedSource = picked?.source || 'manual';
+                if (picked && (pickedSource === 'ctrader' || pickedSource === 'bridge')) {
                   onViewChange('ea-setup');
                 } else {
                   onViewChange('dashboard');
@@ -652,6 +744,11 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               }}
               onAddPortfolio={handleCreatePortfolio || (async () => { throw new Error('Portfolios unavailable right now.'); })}
               onRemovePortfolio={onRemovePortfolio || (async () => { throw new Error('Portfolios unavailable right now.'); })}
+              onLinkCtrader={(created) => {
+                onSelectPortfolioId?.(created.id);
+                onViewChange('ea-setup');
+              }}
+              onLinkPortfolioAccount={onLinkPortfolioAccount}
               onBack={() => onViewChange('dashboard')}
             />
           </div>
@@ -671,6 +768,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
               onViewChange={onViewChange}
               offlineQueue={offlineQueue}
               isDemoMode={isDemoMode}
+              readOnly={isAgentPortfolio}
               portfolios={portfolios}
               activePortfolioId={activePortfolioId}
               defaultPortfolioId={defaultPortfolioId}
@@ -775,7 +873,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
                       aria-controls={`discipline-panel-${id}`}
                       onClick={() => { try { haptic.selection(); } catch {} setDisciplineTab(id); }}
                       className={`py-2.5 rounded-lg flex items-center justify-center gap-1.5 text-[11px] font-black uppercase tracking-widest touch-manipulation transition-colors ${
-                        active ? 'bg-[#FF4F01]/15 text-[#FF4F01] border border-[#FF4F01]/35 backdrop-blur-md' : 'bg-white/[0.04] text-zinc-500 border border-transparent'
+                        active ? 'bg-[#FF4F01]/15 text-[#FF4F01] backdrop-blur-md' : 'bg-white/[0.04] text-zinc-500 border border-transparent'
                       }`}
                     >
                       <Icon size={13} strokeWidth={2.5} /> {label}
@@ -838,7 +936,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
                 totalImages={totalImages}
                 tradesCount={tradesCount}
                 onDeduplicate={onDeduplicate}
-                initialTab={settingsInitialTab}
+                initialTab={apiKeyDeepLink ? 'developer-tools' : settingsInitialTab}
                 saveSignal={settingsSaveSignal}
                 onSettingsTabChange={setSettingsTab}
                 migrationVersion={migrationVersion}
@@ -848,6 +946,9 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
                 defaultPortfolioId={defaultPortfolioId}
                 canAddPortfolio={canAddPortfolio}
                 tradeCounts={tradeCounts}
+                boundKeyCounts={boundKeyCounts}
+                apiKeysCreateSignal={apiKeyDeepLink?.create ? apiKeyDeepLink.nonce : 0}
+                apiKeysPortfolioId={apiKeyDeepLink?.portfolioId ?? null}
                 onSelectPortfolioId={onSelectPortfolioId}
                 onAddPortfolio={onAddPortfolio}
                 onRemovePortfolio={onRemovePortfolio}
@@ -883,6 +984,20 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
 
       {/* 3. Bottom Navigation Bar — hidden on AI chat, while a Backtest chart is open (replay dock replaces it), while an analytics fullscreen overlay is open, and while the cTrader trade detail owns the screen */}
       {!isAiChatView && !isWidgetFullscreenOpen && !isTradeDetailOpen && currentView !== 'discipline' && !(isBacktestLabView && isBacktestChartOpen) && !(isChartView && isBacktestChartOpen) && !(isChartView && isTradeDetailOpen) && (
+      isAgentPortfolio ? (
+        <AgentMobileNav
+          activeTab={currentView === 'dashboard' ? agentTab : 'home'}
+          onChange={(tab) => {
+            if (tab === 'home') {
+              setAgentTab('home');
+              onViewChange('dashboard');
+            } else {
+              setAgentTab(tab);
+              onViewChange('dashboard');
+            }
+          }}
+        />
+      ) : (
       <MobileNav
         currentView={currentView}
         onViewChange={(newView) => {
@@ -892,12 +1007,13 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
           else onViewChange(newView);
         }}
         onOpenQuickLog={() => setIsQuickLogOpen(true)}
-        showChartTab={showLogTrade}
+        showChartTab={showChartTab}
         showTradeTab={isCtraderPortfolio && !!ctraderAccountId}
-        showManualLogTab={!isCtraderPortfolio}
+        showManualLogTab={!isCtraderPortfolio && !isAgentPortfolio}
         onSaveSettings={currentView === 'settings' && settingsTab !== 'security' && settingsTab !== 'developer-tools' ? () => setSettingsSaveSignal((s) => s + 1) : undefined}
         hideFab={currentView === 'settings' && (settingsTab === 'security' || settingsTab === 'developer-tools')}
       />
+      )
       )}
 
       {/* 4. Slide-Out Menu Drawer */}
@@ -922,6 +1038,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
         defaultPortfolioId={defaultPortfolioId}
         canAddPortfolio={canAddPortfolio}
         tradeCounts={tradeCounts}
+        boundKeyCounts={boundKeyCounts}
         onSelectPortfolioId={onSelectPortfolioId}
         onAddPortfolio={onAddPortfolio}
         onRemovePortfolio={onRemovePortfolio}
@@ -939,7 +1056,11 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
         tradeCounts={tradeCounts}
         balances={portfolioBalances}
         currencySymbol={userProfile?.currencySymbol || '$'}
-        onSelect={(id) => onSelectPortfolioId?.(id)}
+        onSelect={(id) => {
+          onSelectPortfolioId?.(id);
+          const picked = (portfolios || []).find(p => p.id === id);
+          if ((picked?.source || 'manual') === 'agent') onViewChange('dashboard');
+        }}
         onManagePortfolios={() => {
           setIsPortfolioSheetOpen(false);
           onViewChange('portfolios');
@@ -955,22 +1076,24 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
         onApplyFilters={setFilters}
       />
 
-      {/* 7. Quick Log Modal */}
-      <QuickLogModal
-        isOpen={isQuickLogOpen}
-        onClose={() => setIsQuickLogOpen(false)}
-        onSave={async (t) => {
-          const rawOutcome = await onAddTrade(t);
-          const outcome = (rawOutcome === undefined ? 'saved' : rawOutcome) as import('../../lib/saveReceipt').AddTradeOutcome;
-          // A blocked or failed save keeps the form open so the trade is
-          // never silently abandoned behind a closed modal.
-          if (outcome === 'blocked-limit' || outcome === 'failed') return outcome;
-          setIsQuickLogOpen(false);
-          return outcome;
-        }}
-        isDarkMode={true}
-        currencySymbol={userProfile?.currencySymbol || '$'}
-      />
+      {/* 7. Quick Log Modal — Agent portfolios are read-only (no trade logging) */}
+      {!isAgentPortfolio && (
+        <QuickLogModal
+          isOpen={isQuickLogOpen}
+          onClose={() => setIsQuickLogOpen(false)}
+          onSave={async (t) => {
+            const rawOutcome = await onAddTrade(t);
+            const outcome = (rawOutcome === undefined ? 'saved' : rawOutcome) as import('../../lib/saveReceipt').AddTradeOutcome;
+            // A blocked or failed save keeps the form open so the trade is
+            // never silently abandoned behind a closed modal.
+            if (outcome === 'blocked-limit' || outcome === 'failed') return outcome;
+            setIsQuickLogOpen(false);
+            return outcome;
+          }}
+          isDarkMode={true}
+          currencySymbol={userProfile?.currencySymbol || '$'}
+        />
+      )}
 
     </div>
   );

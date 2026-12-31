@@ -195,18 +195,6 @@ body { background: var(--jfx-bg); color: var(--jfx-text); font-family: 'Inter', 
 }
 .animate-sheet-fade { animation: sheet-fade 0.2s ease-out; }
 
-/* Watchlist tick flash — changed digits briefly green/red, then back to neutral */
-@keyframes jfx-tick-up {
-  0% { color: #22c55e; text-shadow: 0 0 8px rgba(34, 197, 94, 0.55); }
-  100% { color: #f4f4f5; text-shadow: none; }
-}
-@keyframes jfx-tick-down {
-  0% { color: #e5484d; text-shadow: 0 0 8px rgba(229, 72, 77, 0.55); }
-  100% { color: #f4f4f5; text-shadow: none; }
-}
-.jfx-tick-up { animation: jfx-tick-up 0.65s ease-out; }
-.jfx-tick-down { animation: jfx-tick-down 0.65s ease-out; }
-
 /* Landing page marquee animation */
 @keyframes marquee {
   0% { transform: translateX(0); }

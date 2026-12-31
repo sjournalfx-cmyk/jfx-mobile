@@ -17,8 +17,39 @@ export interface LiveCandlesState {
 
 const HISTORY_COUNT = 2000;
 const OLDER_CHUNK = 1000;
-const FLUSH_MS = 250;
+const FLUSH_MS = 80;
 const TOPUP_INTERVAL_MS = 30_000;
+/** Reopening/switching back within this window renders cached bars with no refetch. */
+const HISTORY_FRESH_MS = 15_000;
+
+interface HistoryCacheEntry {
+  bars: Candle[];
+  fetchedAt: number;
+}
+
+// Module-level history cache: reopening the chart or switching timeframe
+// back and forth shows bars instantly instead of a blank loading overlay,
+// and revalidates in the background once the entry is stale.
+const historyCache = new Map<string, HistoryCacheEntry>();
+
+export function clearLiveCandleHistoryCache(): void {
+  historyCache.clear();
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('ctrader_auth_logout', () => {
+    clearLiveCandleHistoryCache();
+  });
+}
+
+const persistHistoryCache = (key: string, bars: Candle[], fetchedAt?: number): void => {
+  if (!key) return;
+  const prev = historyCache.get(key);
+  historyCache.set(key, {
+    bars,
+    fetchedAt: fetchedAt ?? prev?.fetchedAt ?? 0,
+  });
+};
 
 /** No tick for longer than this (per timeframe) counts as stale/delayed. */
 const staleAfterMs = (timeframe: string): number => {
@@ -29,7 +60,7 @@ const staleAfterMs = (timeframe: string): number => {
 /**
  * Live candles for one symbol: trendbar history over the connected browser
  * WS + a spot-driven live tail (mid price, bucketed on local arrival time —
- * the broker sends no tick timestamps). Throttled emissions (~4fps) keep
+ * the broker sends no tick timestamps). Throttled emissions (~12fps) keep
  * the canvas smooth on sub-second majors.
  */
 export const useLiveCandles = (
@@ -50,25 +81,33 @@ export const useLiveCandles = (
       : null;
   const validSymbolId =
     symbolId !== null && Number.isFinite(Number(symbolId)) ? Number(symbolId) : null;
+  const subKey = `${validAccountId ?? ''}|${isDemo ? 'd' : 'l'}|${validSymbolId ?? ''}|${timeframe}`;
+  const historyKey =
+    validAccountId !== null && validSymbolId !== null
+      ? `${validAccountId}:${isDemo ? 1 : 0}:${validSymbolId}:${String(timeframe || '').toUpperCase()}`
+      : '';
 
-  const [bars, setBars] = useState<Candle[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const initialCache = historyKey ? historyCache.get(historyKey) : undefined;
+  const [bars, setBars] = useState<Candle[]>(() => initialCache?.bars ?? []);
+  const [isLoading, setIsLoading] = useState(() => !(initialCache && initialCache.bars.length > 0));
   const [error, setError] = useState<string | null>(null);
   const [lastTickAt, setLastTickAt] = useState(0);
   const [staleTick, setStaleTick] = useState(0);
 
-  const barsRef = useRef<Candle[]>([]);
+  const barsRef = useRef<Candle[]>(initialCache?.bars ?? []);
   const flushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadSeq = useRef(0);
-  const historyLoadedAtRef = useRef(0);
+  const historyLoadedAtRef = useRef(initialCache?.fetchedAt ?? 0);
+  const activeCacheKeyRef = useRef(historyKey);
   const [isLoadingOlder, setIsLoadingOlder] = useState(false);
   const loadingOlderRef = useRef(false);
   const hasMoreOlderRef = useRef(true);
-  const subKey = `${validAccountId ?? ''}|${isDemo ? 'd' : 'l'}|${validSymbolId ?? ''}|${timeframe}`;
 
   const flush = useCallback(() => {
     flushTimer.current = null;
-    setBars(barsRef.current);
+    const current = barsRef.current;
+    persistHistoryCache(activeCacheKeyRef.current, current);
+    setBars(current);
     setLastTickAt(Date.now());
   }, []);
 
@@ -77,19 +116,51 @@ export const useLiveCandles = (
     flushTimer.current = setTimeout(flush, FLUSH_MS);
   }, [flush]);
 
-  const loadHistory = useCallback(async () => {
+  const loadHistory = useCallback(async (force: boolean = false) => {
     const seq = ++loadSeq.current;
-    if (validAccountId === null || validSymbolId === null) {
+    if (validAccountId === null || validSymbolId === null || !historyKey) {
       barsRef.current = [];
       setBars([]);
       setError('No cTrader account selected.');
       setIsLoading(false);
       return;
     }
-    setIsLoading(true);
-    setError(null);
-    historyLoadedAtRef.current = 0;
+    const keyChanged = activeCacheKeyRef.current !== historyKey;
+    activeCacheKeyRef.current = historyKey;
+    loadingOlderRef.current = false;
+    setIsLoadingOlder(false);
     hasMoreOlderRef.current = true;
+
+    const cached = historyCache.get(historyKey);
+    const now = Date.now();
+    if (cached && cached.bars.length > 0 && !force && now - cached.fetchedAt < HISTORY_FRESH_MS) {
+      barsRef.current = cached.bars;
+      setBars(cached.bars);
+      historyLoadedAtRef.current = cached.fetchedAt || now;
+      setError(null);
+      setIsLoading(false);
+      return;
+    }
+
+    if (cached && cached.bars.length > 0) {
+      // Render the cached history immediately; revalidate below without
+      // blanking the chart behind a loading overlay.
+      barsRef.current = cached.bars;
+      setBars(cached.bars);
+      historyLoadedAtRef.current = cached.fetchedAt || now;
+      setIsLoading(false);
+    } else {
+      // Never leave the previous symbol/timeframe's bars on screen under the
+      // new chart while its own history loads.
+      if (keyChanged) {
+        barsRef.current = [];
+        setBars([]);
+      }
+      setIsLoading(true);
+      historyLoadedAtRef.current = 0;
+    }
+    setError(null);
+
     try {
       const svc = await import('../services/ctraderService');
       if (loadSeq.current !== seq) return;
@@ -100,17 +171,21 @@ export const useLiveCandles = (
       const clean = Array.isArray(data) ? data : [];
       barsRef.current = clean.slice(-MAX_HISTORY_BARS);
       setBars(barsRef.current);
-      historyLoadedAtRef.current = Date.now();
+      const fetchedAt = Date.now();
+      historyLoadedAtRef.current = fetchedAt;
+      persistHistoryCache(historyKey, barsRef.current, fetchedAt);
       if (clean.length === 0) setError('No candles returned for this symbol.');
     } catch (e: any) {
       if (loadSeq.current !== seq) return;
-      barsRef.current = [];
-      setBars([]);
+      if (!(cached && cached.bars.length > 0)) {
+        barsRef.current = [];
+        setBars([]);
+      }
       setError(e?.message || 'Failed to load chart.');
     } finally {
       if (loadSeq.current === seq) setIsLoading(false);
     }
-  }, [validAccountId, validSymbolId, symbolName, timeframe, isDemo]);
+  }, [validAccountId, validSymbolId, symbolName, timeframe, isDemo, historyKey]);
 
   // History (re)load on account/symbol/timeframe/env change.
   useEffect(() => {
@@ -143,6 +218,7 @@ export const useLiveCandles = (
       }
       const prevLen = barsRef.current.length;
       barsRef.current = mergeHistory(barsRef.current, clean, MAX_HISTORY_BARS);
+      persistHistoryCache(activeCacheKeyRef.current, barsRef.current, Date.now());
       setBars(barsRef.current);
       return barsRef.current.length - prevLen;
     } catch {
@@ -223,6 +299,7 @@ export const useLiveCandles = (
           if (loadSeq.current !== seq) return;
           if (Array.isArray(tail) && tail.length > 0) {
             barsRef.current = mergeHistory(barsRef.current, tail, MAX_HISTORY_BARS);
+            persistHistoryCache(activeCacheKeyRef.current, barsRef.current, Date.now());
             setBars(barsRef.current);
           }
         } catch {
@@ -245,5 +322,9 @@ export const useLiveCandles = (
   const freshnessAnchor = Math.max(lastTickAt, historyLoadedAtRef.current);
   const isStale = freshnessAnchor !== 0 && Date.now() - freshnessAnchor > staleAfterMs(timeframe);
 
-  return { bars, isLoading, error, lastTickAt, isStale, reload: loadHistory, loadOlderBars, isLoadingOlder };
+  const reload = useCallback(() => {
+    void loadHistory(true);
+  }, [loadHistory]);
+
+  return { bars, isLoading, error, lastTickAt, isStale, reload, loadOlderBars, isLoadingOlder };
 };
